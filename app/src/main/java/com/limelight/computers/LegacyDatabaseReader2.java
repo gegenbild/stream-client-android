@@ -26,7 +26,7 @@ public class LegacyDatabaseReader2 {
         details.name = c.getString(1);
         details.localAddress = new ComputerDetails.AddressTuple(c.getString(2), NvHTTP.DEFAULT_HTTP_PORT);
         details.remoteAddress = new ComputerDetails.AddressTuple(c.getString(3), NvHTTP.DEFAULT_HTTP_PORT);
-        details.manualAddress = new ComputerDetails.AddressTuple(c.getString(4), NvHTTP.DEFAULT_HTTP_PORT);
+        details.manualAddresses.add(new ComputerDetails.AddressTuple(c.getString(4), NvHTTP.DEFAULT_HTTP_PORT));
         details.macAddress = c.getString(5);
 
         // This column wasn't always present in the old schema

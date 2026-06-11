@@ -4,7 +4,9 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.LinkedBlockingQueue;
 
@@ -100,7 +102,7 @@ public class AddComputerManually extends AppCompatActivity {
         }
     }
 
-    private Uri parseRawUserInputToUri(String rawUserInput) {
+    public static Uri parseRawUserInputToUri(String rawUserInput) {
         // Try adding a scheme and parsing the remaining input.
         // This handles input like 127.0.0.1:47989, [::1], [::1]:47989, and 127.0.0.1.
         Uri uri = Uri.parse("art://" + rawUserInput);
@@ -118,6 +120,38 @@ public class AddComputerManually extends AppCompatActivity {
         return null;
     }
 
+    public static List<ComputerDetails.AddressTuple> parseRawUserInputToAddressList(String rawUserInput) {
+        ArrayList<ComputerDetails.AddressTuple> addresses = new ArrayList<>();
+        String[] rawAddresses = rawUserInput.split("[\\r\\n]+", -1);
+        for (String rawAddress : rawAddresses) {
+            rawAddress = rawAddress.trim();
+            if (rawAddress.isEmpty()) {
+                continue;
+            }
+
+            Uri uri = parseRawUserInputToUri(rawAddress);
+            if (uri == null || uri.getHost() == null || uri.getHost().isEmpty()) {
+                throw new IllegalArgumentException("Invalid address");
+            }
+
+            int port = uri.getPort();
+            if (port == -1) {
+                port = NvHTTP.DEFAULT_HTTP_PORT;
+            }
+
+            ComputerDetails.AddressTuple address = new ComputerDetails.AddressTuple(uri.getHost(), port);
+            if (!addresses.contains(address)) {
+                addresses.add(address);
+            }
+        }
+
+        if (addresses.isEmpty()) {
+            throw new IllegalArgumentException("No addresses");
+        }
+
+        return addresses;
+    }
+
     private void doAddPc(String rawUserInput) throws InterruptedException {
         boolean wrongSiteLocal = false;
         boolean invalidInput = false;
@@ -127,29 +161,20 @@ public class AddComputerManually extends AppCompatActivity {
         SpinnerDialog dialog = SpinnerDialog.displayDialog(this, getResources().getString(R.string.title_add_pc),
             getResources().getString(R.string.msg_add_pc), false);
 
-        Uri uri = parseRawUserInputToUri(rawUserInput);
+        final Uri uri = rawUserInput.contains("\n") || rawUserInput.contains("\r") ? null : parseRawUserInputToUri(rawUserInput);
         try {
             ComputerDetails details = new ComputerDetails();
-
-            // Check if we parsed a host address successfully
-            if (uri != null && uri.getHost() != null && !uri.getHost().isEmpty()) {
-                String host = uri.getHost();
-                int port = uri.getPort();
-
-                // If a port was not specified, use the default
-                if (port == -1) {
-                    port = NvHTTP.DEFAULT_HTTP_PORT;
+            details.manualAddresses = parseRawUserInputToAddressList(rawUserInput);
+            success = managerBinder.addComputerBlocking(details);
+            if (!success){
+                boolean foundWrongSiteLocal = false;
+                for (ComputerDetails.AddressTuple address : details.manualAddresses) {
+                    if (isWrongSubnetSiteLocalAddress(address.address)) {
+                        foundWrongSiteLocal = true;
+                        break;
+                    }
                 }
-
-                details.manualAddress = new ComputerDetails.AddressTuple(host, port);
-                success = managerBinder.addComputerBlocking(details);
-                if (!success){
-                    wrongSiteLocal = isWrongSubnetSiteLocalAddress(host);
-                }
-            } else {
-                // Invalid user input
-                success = false;
-                invalidInput = true;
+                wrongSiteLocal = foundWrongSiteLocal;
             }
         } catch (InterruptedException e) {
             // Propagate the InterruptedException to the caller for proper handling
@@ -202,13 +227,13 @@ public class AddComputerManually extends AppCompatActivity {
                         AddComputerManually.this.finish();
                     }
 
-                    String pin = uri.getQueryParameter("pin");
-                    String passphrase = uri.getQueryParameter("passphrase");
+                    String pin = uri != null ? uri.getQueryParameter("pin") : null;
+                    String passphrase = uri != null ? uri.getQueryParameter("passphrase") : null;
                     if (pin != null && passphrase != null) {
                         Intent intent = new Intent(AddComputerManually.this, PcView.class);
                         intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK | Intent.FLAG_ACTIVITY_NEW_TASK);
                         intent.putExtra("hostname", uri.getHost());
-                        intent.putExtra("port", uri.getPort());
+                        intent.putExtra("port", uri.getPort() == -1 ? NvHTTP.DEFAULT_HTTP_PORT : uri.getPort());
                         intent.putExtra("pin", pin);
                         intent.putExtra("passphrase", passphrase);
 

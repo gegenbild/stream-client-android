@@ -58,7 +58,9 @@ public class LegacyDatabaseReader {
 
         // On older versions of Moonlight, this is typically where manual addresses got stored,
         // so let's initialize it just to be safe.
-        details.manualAddress = details.remoteAddress;
+        if (details.remoteAddress != null) {
+            details.manualAddresses.add(details.remoteAddress);
+        }
 
         details.macAddress = c.getString(4);
 

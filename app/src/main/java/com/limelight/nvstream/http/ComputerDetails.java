@@ -3,6 +3,7 @@ package com.limelight.nvstream.http;
 import androidx.annotation.NonNull;
 
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -65,7 +66,7 @@ public class ComputerDetails {
     public String name;
     public AddressTuple localAddress;
     public AddressTuple remoteAddress;
-    public AddressTuple manualAddress;
+    public List<AddressTuple> manualAddresses = new ArrayList<>();
     public AddressTuple ipv6Address;
     public String macAddress;
     public X509Certificate serverCert;
@@ -109,6 +110,9 @@ public class ComputerDetails {
         else if (activeAddress != null) {
             return activeAddress.port;
         }
+        else if (!manualAddresses.isEmpty()) {
+            return manualAddresses.get(0).port;
+        }
         else if (ipv6Address != null) {
             return ipv6Address.port;
         }
@@ -141,8 +145,15 @@ public class ComputerDetails {
             // port to the current remote address. We may have tried to guess it previously.
             this.remoteAddress.port = details.externalPort;
         }
-        if (details.manualAddress != null) {
-            this.manualAddress = details.manualAddress;
+        if (details.manualAddresses != null && !details.manualAddresses.isEmpty()) {
+            if (this.manualAddresses == null) {
+                this.manualAddresses = new ArrayList<>();
+            }
+            for (AddressTuple address : details.manualAddresses) {
+                if (!this.manualAddresses.contains(address)) {
+                    this.manualAddresses.add(address);
+                }
+            }
         }
         if (details.ipv6Address != null) {
             this.ipv6Address = details.ipv6Address;
@@ -229,7 +240,7 @@ public class ComputerDetails {
                 "Local Address: " + localAddress + "\n" +
                 "Remote Address: " + remoteAddress + "\n" +
                 "IPv6 Address: " + ipv6Address + "\n" +
-                "Manual Address: " + manualAddress + "\n" +
+                "Manual Addresses: " + manualAddresses + "\n" +
                 "MAC Address: " + macAddress + "\n" +
                 "Pair State: " + pairState + "\n" +
                 "Running Game ID: " + runningGameId + "\n" +

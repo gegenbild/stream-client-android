@@ -136,6 +136,7 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
     private final static int GAMESTREAM_EOL_ID = 11;
     private final static int OPEN_MANAGEMENT_PAGE_ID = 20;
     private final static int PAIR_ID_OTP = 21;
+    private final static int EDIT_ADDRESSES_ID = 22;
 
     private void initializeViews() {
         setContentView(R.layout.activity_pc_view);
@@ -454,9 +455,10 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
             menu.add(Menu.NONE, FULL_APP_LIST_ID, 4, getResources().getString(R.string.pcview_menu_app_list));
         }
 
-        menu.add(Menu.NONE, TEST_NETWORK_ID, 5, getResources().getString(R.string.pcview_menu_test_network));
-        menu.add(Menu.NONE, DELETE_ID, 6, getResources().getString(R.string.pcview_menu_delete_pc));
-        menu.add(Menu.NONE, VIEW_DETAILS_ID, 7,  getResources().getString(R.string.pcview_menu_details));
+        menu.add(Menu.NONE, EDIT_ADDRESSES_ID, 5, getResources().getString(R.string.pcview_menu_edit_addresses));
+        menu.add(Menu.NONE, TEST_NETWORK_ID, 6, getResources().getString(R.string.pcview_menu_test_network));
+        menu.add(Menu.NONE, DELETE_ID, 7, getResources().getString(R.string.pcview_menu_delete_pc));
+        menu.add(Menu.NONE, VIEW_DETAILS_ID, 8,  getResources().getString(R.string.pcview_menu_details));
     }
 
     @Override
@@ -623,6 +625,59 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
             }
             doPair(computer, pin, passphrase);
             dialog.dismiss(); // Manually dismiss the dialog if the input is valid
+        });
+    }
+
+    private String manualAddressesToInputText(ComputerDetails computer) {
+        StringBuilder builder = new StringBuilder();
+        for (ComputerDetails.AddressTuple address : computer.manualAddresses) {
+            if (builder.length() != 0) {
+                builder.append('\n');
+            }
+            builder.append(address.toString());
+        }
+        return builder.toString();
+    }
+
+    private void doEditAddresses(final ComputerDetails computer) {
+        Context context = PcView.this;
+        EditText addressesInput = new EditText(context);
+        addressesInput.setSingleLine(false);
+        addressesInput.setMinLines(3);
+        addressesInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        addressesInput.setHint(R.string.pcview_edit_addresses_hint);
+        addressesInput.setText(manualAddressesToInputText(computer));
+
+        int padding = (int) (24 * getResources().getDisplayMetrics().density);
+        LinearLayout layout = new LinearLayout(context);
+        layout.setPadding(padding, 0, padding, 0);
+        layout.addView(addressesInput, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        AlertDialog dialog = new AlertDialog.Builder(context)
+                .setTitle(R.string.pcview_menu_edit_addresses)
+                .setMessage(R.string.pcview_edit_addresses_message)
+                .setView(layout)
+                .setPositiveButton(getString(R.string.proceed), null)
+                .setNegativeButton(getString(R.string.cancel), (d, which) -> d.dismiss())
+                .create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                computer.manualAddresses = AddComputerManually.parseRawUserInputToAddressList(addressesInput.getText().toString());
+                if (managerBinder == null || !managerBinder.updateComputer(computer)) {
+                    Toast.makeText(context, getResources().getString(R.string.error_manager_not_running), Toast.LENGTH_LONG).show();
+                    return;
+                }
+
+                updateComputer(computer);
+                Toast.makeText(context, getResources().getString(R.string.pcview_edit_addresses_success), Toast.LENGTH_SHORT).show();
+                dialog.dismiss();
+                startComputerUpdates();
+            } catch (IllegalArgumentException e) {
+                Toast.makeText(context, getResources().getString(R.string.addpc_unknown_host), Toast.LENGTH_LONG).show();
+            }
         });
     }
 
@@ -798,6 +853,10 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
 
             case VIEW_DETAILS_ID:
                 Dialog.displayDialog(PcView.this, getResources().getString(R.string.title_details), computer.details.toString(), false);
+                return true;
+
+            case EDIT_ADDRESSES_ID:
+                doEditAddresses(computer.details);
                 return true;
 
             case TEST_NETWORK_ID:

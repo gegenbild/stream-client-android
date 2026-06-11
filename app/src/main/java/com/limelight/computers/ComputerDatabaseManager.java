@@ -19,11 +19,12 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteException;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 public class ComputerDatabaseManager {
-    private static final String COMPUTER_DB_NAME = "computers4.db";
+    private static final String COMPUTER_DB_NAME = "computers5.db";
     private static final String COMPUTER_TABLE_NAME = "Computers";
     private static final String COMPUTER_UUID_COLUMN_NAME = "UUID";
     private static final String COMPUTER_NAME_COLUMN_NAME = "ComputerName";
@@ -66,19 +67,6 @@ public class ComputerDatabaseManager {
                 COMPUTER_TABLE_NAME, COMPUTER_UUID_COLUMN_NAME, COMPUTER_NAME_COLUMN_NAME,
                 ADDRESSES_COLUMN_NAME, MAC_ADDRESS_COLUMN_NAME, SERVER_CERT_COLUMN_NAME));
 
-        // Move all computers from the old DB (if any) to the new one
-        List<ComputerDetails> oldComputers = LegacyDatabaseReader.migrateAllComputers(c);
-        for (ComputerDetails computer : oldComputers) {
-            updateComputer(computer);
-        }
-        oldComputers = LegacyDatabaseReader2.migrateAllComputers(c);
-        for (ComputerDetails computer : oldComputers) {
-            updateComputer(computer);
-        }
-        oldComputers = LegacyDatabaseReader3.migrateAllComputers(c);
-        for (ComputerDetails computer : oldComputers) {
-            updateComputer(computer);
-        }
     }
 
     public void deleteComputer(ComputerDetails details) {
@@ -107,6 +95,35 @@ public class ComputerDatabaseManager {
                 address.getString(AddressFields.ADDRESS), address.getInt(AddressFields.PORT));
     }
 
+    public static JSONArray tuplesToJson(List<ComputerDetails.AddressTuple> tuples) throws JSONException {
+        JSONArray json = new JSONArray();
+        if (tuples == null) {
+            return json;
+        }
+
+        for (ComputerDetails.AddressTuple tuple : tuples) {
+            json.put(tupleToJson(tuple));
+        }
+
+        return json;
+    }
+
+    public static List<ComputerDetails.AddressTuple> tuplesFromJson(JSONObject json, String name) throws JSONException {
+        LinkedList<ComputerDetails.AddressTuple> tuples = new LinkedList<>();
+        if (!json.has(name)) {
+            return tuples;
+        }
+
+        JSONArray addresses = json.getJSONArray(name);
+        for (int i = 0; i < addresses.length(); i++) {
+            JSONObject address = addresses.getJSONObject(i);
+            tuples.add(new ComputerDetails.AddressTuple(
+                    address.getString(AddressFields.ADDRESS), address.getInt(AddressFields.PORT)));
+        }
+
+        return tuples;
+    }
+
     public boolean updateComputer(ComputerDetails details) {
         ContentValues values = new ContentValues();
         values.put(COMPUTER_UUID_COLUMN_NAME, details.uuid);
@@ -116,7 +133,7 @@ public class ComputerDatabaseManager {
             JSONObject addresses = new JSONObject();
             addresses.put(AddressFields.LOCAL, tupleToJson(details.localAddress));
             addresses.put(AddressFields.REMOTE, tupleToJson(details.remoteAddress));
-            addresses.put(AddressFields.MANUAL, tupleToJson(details.manualAddress));
+            addresses.put(AddressFields.MANUAL, tuplesToJson(details.manualAddresses));
             addresses.put(AddressFields.IPv6, tupleToJson(details.ipv6Address));
             values.put(ADDRESSES_COLUMN_NAME, addresses.toString());
         } catch (JSONException e) {
@@ -147,7 +164,7 @@ public class ComputerDatabaseManager {
             JSONObject addresses = new JSONObject(c.getString(2));
             details.localAddress = tupleFromJson(addresses, AddressFields.LOCAL);
             details.remoteAddress = tupleFromJson(addresses, AddressFields.REMOTE);
-            details.manualAddress = tupleFromJson(addresses, AddressFields.MANUAL);
+            details.manualAddresses = tuplesFromJson(addresses, AddressFields.MANUAL);
             details.ipv6Address = tupleFromJson(addresses, AddressFields.IPv6);
         } catch (JSONException e) {
             throw new RuntimeException(e);

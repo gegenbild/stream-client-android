@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.util.LinkedList;
+import java.util.List;
 import java.util.Scanner;
 
 import com.limelight.LimeLog;
@@ -67,10 +69,13 @@ public class WakeOnLanSender {
             // Try all resolved remote and local addresses and broadcast addresses.
             // The broadcast address is required to avoid stale ARP cache entries
             // making the sleeping machine unreachable.
-            for (ComputerDetails.AddressTuple address : new ComputerDetails.AddressTuple[] {
-                    computer.localAddress, computer.remoteAddress,
-                    computer.manualAddress, computer.ipv6Address,
-            }) {
+            List<ComputerDetails.AddressTuple> addresses = new LinkedList<>();
+            addresses.add(computer.localAddress);
+            addresses.add(computer.remoteAddress);
+            addresses.addAll(computer.manualAddresses);
+            addresses.add(computer.ipv6Address);
+
+            for (ComputerDetails.AddressTuple address : addresses) {
                 if (address == null) {
                     continue;
                 }

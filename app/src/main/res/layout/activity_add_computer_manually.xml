@@ -30,9 +30,10 @@
         android:layout_alignParentLeft="true"
         android:layout_alignParentStart="true"
         android:ems="10"
-        android:singleLine="true"
+        android:minLines="3"
+        android:maxLines="6"
         android:preferKeepClear="true"
-        android:inputType="textNoSuggestions"
+        android:inputType="textMultiLine|textNoSuggestions"
         android:hint="@string/ip_hint" >
         
         <requestFocus />

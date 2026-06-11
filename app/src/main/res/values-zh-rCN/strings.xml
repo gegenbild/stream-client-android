@@ -44,9 +44,13 @@
     <string name="pcview_menu_unpair_pc"> 取消配对 </string>
     <string name="pcview_menu_send_wol"> 发送 Wake-On-LAN 请求 </string>
     <string name="pcview_menu_delete_pc"> 删除电脑 </string>
+    <string name="pcview_menu_edit_addresses">编辑主机地址</string>
     <string name="pcview_menu_details"> 查看详情 </string>
     <string name="pcview_menu_open_management_page">打开服务端配置</string>
     <string name="pcview_error_no_management_url">无法打开服务端配置，找不到服务端地址。</string>
+    <string name="pcview_edit_addresses_message">每行输入一个地址。可用 host:port 或 [IPv6]:port 指定自定义端口。</string>
+    <string name="pcview_edit_addresses_hint">192.168.1.10\nexample.com:47989</string>
+    <string name="pcview_edit_addresses_success">主机地址已更新</string>
     <!-- Pair messages -->
     <string name="pairing"> 配对中…… </string>
     <string name="pair_pc_confirm_title">与 PC 配对</string>

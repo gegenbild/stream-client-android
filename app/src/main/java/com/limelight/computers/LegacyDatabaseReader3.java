@@ -58,7 +58,10 @@ public class LegacyDatabaseReader3 {
 
         details.localAddress = splitAddressToTuple(readNonEmptyString(addresses[0]));
         details.remoteAddress = splitAddressToTuple(readNonEmptyString(addresses[1]));
-        details.manualAddress = splitAddressToTuple(readNonEmptyString(addresses[2]));
+        ComputerDetails.AddressTuple manualAddress = splitAddressToTuple(readNonEmptyString(addresses[2]));
+        if (manualAddress != null) {
+            details.manualAddresses.add(manualAddress);
+        }
         details.ipv6Address = splitAddressToTuple(readNonEmptyString(addresses[3]));
 
         // External port is persisted in the remote address field

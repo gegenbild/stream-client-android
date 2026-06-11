@@ -31,11 +31,15 @@
     <string name="pcview_menu_unpair_pc">Unpair</string>
     <string name="pcview_menu_send_wol">Send Wake-On-LAN request</string>
     <string name="pcview_menu_delete_pc">Delete PC</string>
+    <string name="pcview_menu_edit_addresses">Edit Host Addresses</string>
     <string name="pcview_menu_test_network">Test Network Connection</string>
     <string name="pcview_menu_details">View Details</string>
     <string name="pcview_menu_eol">NVIDIA GameStream End-of-Service</string>
     <string name="pcview_menu_open_management_page">Go to Server Config</string>
     <string name="pcview_error_no_management_url">Cannot open server config page, cannot find server address.</string>
+    <string name="pcview_edit_addresses_message">Enter one address per line. You can include a custom port with host:port or [IPv6]:port.</string>
+    <string name="pcview_edit_addresses_hint">192.168.1.10\nexample.com:47989</string>
+    <string name="pcview_edit_addresses_success">Host addresses updated</string>
 
     <!-- Network test strings -->
     <string name="nettest_title_waiting">Testing Network Connection</string>
