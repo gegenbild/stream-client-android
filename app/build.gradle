@@ -22,6 +22,10 @@ android {
 
     buildFeatures {
         buildConfig = true
+        // AGP 9 disables resValue (per-buildType/flavor custom resource values)
+        // by default. Re-enable it since this project uses resValue for app labels
+        // and obtainium URLs in build types and product flavors.
+        resValues = true
     }
 
     productFlavors {
@@ -101,7 +105,7 @@ android {
             resValue "string", "app_label_game", "Diana (Game)"
 
             minifyEnabled true
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         release {
             // To whomever is releasing/using an APK in release mode with
@@ -140,7 +144,7 @@ android {
             resValue "string", "app_label_game", "Artemis (Game)"
 
             minifyEnabled true
-            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
 
