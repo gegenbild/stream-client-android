@@ -87,6 +87,12 @@ public class ComputerDetails {
     public boolean vDisplaySupported = false;
     public boolean vDisplayDriverReady = false;
 
+    // Per-display streaming: physical display names the host advertises in
+    // /serverinfo ServerHostDisplayList. A client may pass one of these back as
+    // the targetDisplay launch/resume parameter to stream that specific display.
+    // Empty/null list means the host didn't advertise displays (legacy).
+    public List<String> hostDisplayList = new ArrayList<>();
+
     // Server commands
     public List<String> serverCommands;
 
@@ -174,6 +180,8 @@ public class ComputerDetails {
 
         this.vDisplayDriverReady = details.vDisplayDriverReady;
         this.vDisplaySupported = details.vDisplaySupported;
+
+        this.hostDisplayList = details.hostDisplayList;
 
         this.serverCommands = details.serverCommands;
     }

@@ -1,7 +1,9 @@
 package com.limelight.utils;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
@@ -93,6 +95,12 @@ public class ServerHelper {
     public static Intent createStartIntent(Activity parent, NvApp app, ComputerDetails computer,
                                            ComputerManagerService.ComputerManagerBinder managerBinder,
                                            boolean withVDisplay) {
+        return createStartIntent(parent, app, computer, managerBinder, withVDisplay, "");
+    }
+
+    public static Intent createStartIntent(Activity parent, NvApp app, ComputerDetails computer,
+                                           ComputerManagerService.ComputerManagerBinder managerBinder,
+                                           boolean withVDisplay, String targetDisplay) {
         Intent gameIntent = null;
         PreferenceConfiguration prefConfig = PreferenceConfiguration.readPreferences(parent);
         // Try to add secondary DisplayContext if supported and connected
@@ -113,6 +121,7 @@ public class ServerHelper {
         gameIntent.putExtra(Game.EXTRA_PC_UUID, computer.uuid);
         gameIntent.putExtra(Game.EXTRA_PC_NAME, computer.name);
         gameIntent.putExtra(Game.EXTRA_VDISPLAY, withVDisplay);
+        gameIntent.putExtra(Game.EXTRA_TARGET_DISPLAY, targetDisplay);
         gameIntent.putExtra(Game.EXTRA_SERVER_COMMANDS, (ArrayList<String>) computer.serverCommands);
 
         try {
@@ -145,13 +154,60 @@ public class ServerHelper {
             ComputerManagerService.ComputerManagerBinder managerBinder,
             boolean withVDisplay
     ) {
+        doStart(parent, app, computer, managerBinder, withVDisplay, "");
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.O)
+    public static void doStart(
+            Activity parent,
+            NvApp app,
+            ComputerDetails computer,
+            ComputerManagerService.ComputerManagerBinder managerBinder,
+            boolean withVDisplay, String targetDisplay
+    ) {
         if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null) {
             Toast.makeText(parent, parent.getString(R.string.pair_pc_offline), Toast.LENGTH_SHORT).show();
             return;
         }
 
-        Intent intent = createStartIntent(parent, app, computer, managerBinder, withVDisplay);
+        Intent intent = createStartIntent(parent, app, computer, managerBinder, withVDisplay, targetDisplay);
         parent.startActivity(intent);
+    }
+
+    // Starts streaming an app, prompting the user to pick which host physical display
+    // to capture when the host advertises more than one display and virtual display is
+    // not requested. Falls back to a direct start (legacy default-display behavior) when
+    // the host advertises zero or one display, or when the user is using virtual display.
+    public static void promptTargetDisplayAndStart(
+            final Activity parent,
+            final NvApp app,
+            final ComputerDetails computer,
+            final ComputerManagerService.ComputerManagerBinder managerBinder,
+            final boolean withVDisplay
+    ) {
+        if (withVDisplay || computer.hostDisplayList == null || computer.hostDisplayList.size() <= 1) {
+            doStart(parent, app, computer, managerBinder, withVDisplay);
+            return;
+        }
+
+        final String[] items = new String[computer.hostDisplayList.size() + 1];
+        for (int i = 0; i < computer.hostDisplayList.size(); i++) {
+            items[i] = computer.hostDisplayList.get(i);
+        }
+        // Last entry: host default (no targetDisplay sent), preserves legacy behavior.
+        items[items.length - 1] = parent.getString(R.string.target_display_default);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(parent);
+        builder.setTitle(R.string.target_display_prompt_title);
+        builder.setSingleChoiceItems(items, items.length - 1, new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                dialog.dismiss();
+                String targetDisplay = (which == items.length - 1) ? "" : items[which];
+                doStart(parent, app, computer, managerBinder, withVDisplay, targetDisplay);
+            }
+        });
+        builder.show();
     }
 
     public static void doNetworkTest(final Activity parent) {

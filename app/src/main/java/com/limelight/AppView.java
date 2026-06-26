@@ -765,7 +765,7 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
                                 null
                         );
                     } else {
-                        ServerHelper.doStart(AppView.this, app.app, computer, managerBinder, prefConfig.useVirtualDisplay);
+                        ServerHelper.promptTargetDisplayAndStart(AppView.this, app.app, computer, managerBinder, prefConfig.useVirtualDisplay);
                     }
                 }
             }

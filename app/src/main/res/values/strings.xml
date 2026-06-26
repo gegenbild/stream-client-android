@@ -745,4 +745,8 @@
 
     <string name="title_checkbox_full_screen">Enable Full Screen</string>
     <string name="summary_checkbox_full_screen">Hide system bars with immersive mode</string>
+
+    <!-- Per-display streaming: lets the user pick which host physical display to capture. -->
+    <string name="target_display_prompt_title">Select host display to stream</string>
+    <string name="target_display_default">Host default</string>
 </resources>

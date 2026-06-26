@@ -15,6 +15,12 @@ public class StreamConfiguration {
     private float refreshRate;
     private float launchRefreshRate;
     private boolean virtualDisplay;
+    // Name of the host physical display to stream (as advertised in the
+    // host's /serverinfo ServerHostDisplayList, e.g. "HDMI-A-1"). Empty
+    // means the host selects the display using its default logic. Mutually
+    // exclusive with virtualDisplay: when virtualDisplay is requested the
+    // host creates a virtual display and targetDisplay is ignored.
+    private String targetDisplay;
     private int resolutionScaleFactor;
     private int clientRefreshRateX100;
     private int bitrate;
@@ -63,6 +69,11 @@ public class StreamConfiguration {
 
         public StreamConfiguration.Builder setVirtualDisplay(boolean enable) {
             config.virtualDisplay = enable;
+            return this;
+        }
+
+        public StreamConfiguration.Builder setTargetDisplay(String display) {
+            config.targetDisplay = display;
             return this;
         }
 
@@ -159,6 +170,7 @@ public class StreamConfiguration {
         this.refreshRate = 60;
         this.launchRefreshRate = 60;
         this.virtualDisplay = false;
+        this.targetDisplay = "";
         this.resolutionScaleFactor = 100;
         this.bitrate = 10000;
         this.maxPacketSize = 1024;
@@ -196,6 +208,8 @@ public class StreamConfiguration {
     }
 
     public boolean getVirtualDisplay() { return virtualDisplay; }
+
+    public String getTargetDisplay() { return targetDisplay; }
 
     public int getResolutionScaleFactor() { return resolutionScaleFactor; }
     

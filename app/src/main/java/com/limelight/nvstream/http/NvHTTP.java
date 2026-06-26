@@ -434,6 +434,8 @@ public class NvHTTP {
             details.vDisplayDriverReady = getServerVDisplayDriverReady(serverInfo);
         }
 
+        details.hostDisplayList = getServerHostDisplayList(serverInfo);
+
         details.serverCommands = getServerCmds(serverInfo);
 
         details.pairState = getPairState(serverInfo);
@@ -563,6 +565,26 @@ public class NvHTTP {
         }
 
         return driverReady.equals("true");
+    }
+
+    // Returns the host's available physical display names (as advertised in the
+    // /serverinfo ServerHostDisplayList element, comma-separated). One of these
+    // names can be passed back as the targetDisplay launch/resume parameter to
+    // stream that specific display. Returns an empty list if the host didn't
+    // advertise any displays (e.g. older Sunshine, or before the encoder is probed).
+    public List<String> getServerHostDisplayList(String serverInfo) throws XmlPullParserException, IOException {
+        String joined = getXmlString(serverInfo, "ServerHostDisplayList", false);
+        if (joined == null || joined.isEmpty()) {
+            return new ArrayList<>();
+        }
+        String[] parts = joined.split(",");
+        List<String> result = new ArrayList<>(parts.length);
+        for (String p : parts) {
+            if (!p.isEmpty()) {
+                result.add(p);
+            }
+        }
+        return result;
     }
 
     public List<String> getServerCmds(String serverInfo) throws XmlPullParserException, IOException {
@@ -885,6 +907,13 @@ public class NvHTTP {
             "&rikeyid="+context.riKeyId +
             (!enableHdr ? "" : "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0") +
             "&virtualDisplay=" + (context.streamConfig.getVirtualDisplay() ? 1 : 0) +
+            // Per-display streaming: request a specific host physical display by name
+            // (as advertised in /serverinfo ServerHostDisplayList). Only sent when the
+            // client actually picked a display and is NOT using virtualDisplay, since
+            // the two are mutually exclusive (virtualDisplay asks the host to create a
+            // new virtual display, targetDisplay asks it to capture an existing one).
+            (context.streamConfig.getVirtualDisplay() || context.streamConfig.getTargetDisplay() == null || context.streamConfig.getTargetDisplay().isEmpty() ?
+                    "" : "&targetDisplay=" + context.streamConfig.getTargetDisplay()) +
             "&localAudioPlayMode=" + (context.streamConfig.getPlayLocalAudio() ? 1 : 0) +
             "&surroundAudioInfo=" + context.streamConfig.getAudioConfiguration().getSurroundAudioInfo() +
             "&remoteControllersBitmap=" + context.streamConfig.getAttachedGamepadMask() +
