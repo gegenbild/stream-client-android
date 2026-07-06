@@ -2,6 +2,7 @@ package com.limelight;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 
@@ -65,6 +66,8 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
     private SpinnerDialog blockingLoadSpinner;
     private String lastRawApplist;
     private int lastRunningAppId;
+    private String lastHostDisplayListFingerprint = "";
+    private List<NvApp> lastParsedAppList = new ArrayList<>();
     private boolean suspendGridUpdates;
     private boolean inForeground;
     private boolean showHiddenApps;
@@ -244,12 +247,16 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
 
                 // App list is the same or empty
                 if (details.rawAppList == null || details.rawAppList.equals(lastRawApplist)) {
+                    String hostDisplayListFingerprint = getHostDisplayListFingerprint(details);
 
-                    // Let's check if the running app ID changed
-                    if (details.runningGameId != lastRunningAppId) {
+                    // Let's check if the running app ID or physical output list changed.
+                    if (details.runningGameId != lastRunningAppId ||
+                            !hostDisplayListFingerprint.equals(lastHostDisplayListFingerprint)) {
                         // Update the currently running game using the app ID
                         lastRunningAppId = details.runningGameId;
+                        lastHostDisplayListFingerprint = hostDisplayListFingerprint;
                         updateUiWithServerinfo(details);
+                        updateOutputTargets(details);
                     }
 
                     return;
@@ -257,6 +264,7 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
 
                 lastRunningAppId = details.runningGameId;
                 lastRawApplist = details.rawAppList;
+                lastHostDisplayListFingerprint = getHostDisplayListFingerprint(details);
 
                 try {
                     updateUiWithAppList(NvHTTP.getAppListByReader(new StringReader(details.rawAppList)));
@@ -449,6 +457,12 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
 
         menu.setHeaderTitle(selectedApp.app.getAppName());
 
+        if (selectedApp.isOutputTarget()) {
+            menu.add(Menu.NONE, START_OR_RESUME_ID, 1, getResources().getString(R.string.applist_menu_start_primarydisplay));
+            menu.add(Menu.NONE, VIEW_DETAILS_ID, 4, getResources().getString(R.string.applist_menu_details));
+            return;
+        }
+
         if (lastRunningAppId == 0) {
             if (prefConfig.useVirtualDisplay) {
                 menu.add(Menu.NONE, START_OR_RESUME_ID, 1, getResources().getString(R.string.applist_menu_start_primarydisplay));
@@ -536,6 +550,11 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
 
             case START_OR_RESUME_ID:
             case START_WITH_VDISPLAY: {
+                if (app.isOutputTarget()) {
+                    startOutputTarget(app);
+                    return true;
+                }
+
                 boolean withVDiaplay = itemId == START_WITH_VDISPLAY;
                 if (withVDiaplay && !(computer.vDisplaySupported && computer.vDisplayDriverReady)) {
                     UiHelper.displayVdisplayConfirmationDialog(
@@ -632,6 +651,14 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
                 for (int i = 0; i < appGridAdapter.getCount(); i++) {
                     AppObject existingApp = (AppObject) appGridAdapter.getItem(i);
 
+                    if (existingApp.isOutputTarget()) {
+                        if (existingApp.isRunning) {
+                            existingApp.isRunning = false;
+                            updated = true;
+                        }
+                        continue;
+                    }
+
                     // There can only be one or zero apps running.
                     if (existingApp.isRunning &&
                             existingApp.app.getAppId() == details.runningGameId) {
@@ -665,6 +692,7 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
             @Override
             public void run() {
                 boolean updated = false;
+                lastParsedAppList = new ArrayList<>(appList);
 
                 // First handle app updates and additions
                 for (NvApp app : appList) {
@@ -673,6 +701,10 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
                     // Try to update an existing app in the list first
                     for (int i = 0; i < appGridAdapter.getCount(); i++) {
                         AppObject existingApp = (AppObject) appGridAdapter.getItem(i);
+                        if (existingApp.isOutputTarget()) {
+                            continue;
+                        }
+
                         if (existingApp.app.getAppId() == app.getAppId()) {
                             // Found the app; update its properties
                             if (!existingApp.app.getAppName().equals(app.getAppName())) {
@@ -704,6 +736,11 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
                     boolean foundExistingApp = false;
                     AppObject existingApp = (AppObject) appGridAdapter.getItem(i);
 
+                    if (existingApp.isOutputTarget()) {
+                        i++;
+                        continue;
+                    }
+
                     // Check if this app is in the latest list
                     for (NvApp app : appList) {
                         if (existingApp.app.getAppId() == app.getAppId()) {
@@ -727,11 +764,106 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
                     i++;
                 }
 
+                if (syncOutputTargets(computer)) {
+                    updated = true;
+                }
+
                 if (updated) {
                     appGridAdapter.notifyDataSetChanged();
                 }
             }
         });
+    }
+
+    private String getHostDisplayListFingerprint(ComputerDetails details) {
+        if (details.hostDisplayList == null || details.hostDisplayList.isEmpty()) {
+            return "";
+        }
+
+        StringBuilder builder = new StringBuilder();
+        for (String display : details.hostDisplayList) {
+            if (display != null && !display.isEmpty()) {
+                builder.append(display).append('\n');
+            }
+        }
+        return builder.toString();
+    }
+
+    private NvApp findAppById(List<NvApp> appList, int appId) {
+        if (appId == 0) {
+            return null;
+        }
+
+        for (NvApp app : appList) {
+            if (app.getAppId() == appId) {
+                return app;
+            }
+        }
+
+        return null;
+    }
+
+    private NvApp selectLaunchAppForOutput(List<NvApp> appList) {
+        NvApp runningApp = findAppById(appList, lastRunningAppId);
+        if (runningApp != null) {
+            return runningApp;
+        }
+
+        if (lastRunningAppId != 0) {
+            return new NvApp("app", null, lastRunningAppId, false);
+        }
+
+        if (!appList.isEmpty()) {
+            return appList.get(0);
+        }
+
+        return null;
+    }
+
+    private void updateOutputTargets(final ComputerDetails details) {
+        AppView.this.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (syncOutputTargets(details)) {
+                    appGridAdapter.notifyDataSetChanged();
+                }
+            }
+        });
+    }
+
+    private boolean syncOutputTargets(ComputerDetails details) {
+        if (details == null || details.hostDisplayList == null || details.hostDisplayList.isEmpty()) {
+            return appGridAdapter.removeOutputTargetsNotIn(new HashSet<String>());
+        }
+
+        HashSet<String> expectedDisplays = new HashSet<>();
+        NvApp launchApp = selectLaunchAppForOutput(lastParsedAppList);
+        if (launchApp == null) {
+            return appGridAdapter.removeOutputTargetsNotIn(expectedDisplays);
+        }
+
+        boolean updated = false;
+        int outputIndex = 0;
+        for (String display : details.hostDisplayList) {
+            if (display == null || display.isEmpty()) {
+                continue;
+            }
+
+            expectedDisplays.add(display);
+
+            NvApp outputApp = new NvApp(display, launchApp.getAppUUID(), launchApp.getAppId(), launchApp.isHdrSupported());
+            outputApp.setAppIndex(-100000 + outputIndex);
+            if (appGridAdapter.upsertOutputTarget(new AppObject(outputApp, display))) {
+                updated = true;
+            }
+            outputIndex++;
+        }
+
+        return appGridAdapter.removeOutputTargetsNotIn(expectedDisplays) || updated;
+    }
+
+    private void startOutputTarget(AppObject app) {
+        ServerHelper.doStart(AppView.this, app.app, computer, managerBinder, false, app.targetDisplay);
     }
 
     @Override
@@ -748,6 +880,11 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
             public void onItemClick(AdapterView<?> arg0, View arg1, int pos,
                                     long id) {
                 AppObject app = (AppObject) appGridAdapter.getItem(pos);
+
+                if (app.isOutputTarget()) {
+                    startOutputTarget(app);
+                    return;
+                }
 
                 // Only open the context menu if something is running, otherwise start it
                 if (lastRunningAppId != 0) {
@@ -777,14 +914,24 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
 
     public static class AppObject {
         public final NvApp app;
+        public final String targetDisplay;
         public boolean isRunning;
         public boolean isHidden;
 
         public AppObject(NvApp app) {
+            this(app, null);
+        }
+
+        public AppObject(NvApp app, String targetDisplay) {
             if (app == null) {
                 throw new IllegalArgumentException("app must not be null");
             }
             this.app = app;
+            this.targetDisplay = targetDisplay;
+        }
+
+        public boolean isOutputTarget() {
+            return targetDisplay != null && !targetDisplay.isEmpty();
         }
 
         @Override

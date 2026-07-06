@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.view.Display;
@@ -36,6 +37,8 @@ import java.util.ArrayList;
 
 public class ServerHelper {
     public static final String CONNECTION_TEST_SERVER = "android.conntest.moonlight-stream.org";
+
+    private static final String TARGET_DISPLAY_PREFS = "target_display_prefs";
 
     public static ComputerDetails.AddressTuple getCurrentAddressFromComputer(ComputerDetails computer) throws IOException {
         if (computer.activeAddress == null) {
@@ -92,10 +95,61 @@ public class ServerHelper {
         return display;
     }
 
+    private static String getTargetDisplayPrefKey(ComputerDetails computer, NvApp app) {
+        String computerId = computer.uuid;
+        if (computerId == null || computerId.isEmpty()) {
+            computerId = computer.name;
+        }
+
+        String appId = null;
+        if (app.getAppId() != 0) {
+            appId = String.valueOf(app.getAppId());
+        }
+        if ((appId == null || appId.isEmpty()) && app.getAppUUID() != null && !app.getAppUUID().isEmpty()) {
+            appId = app.getAppUUID();
+        }
+        if ((appId == null || appId.isEmpty()) && app.getAppName() != null) {
+            appId = app.getAppName();
+        }
+
+        return computerId + ":" + appId;
+    }
+
+    private static boolean isHostDisplayAvailable(ComputerDetails computer, String targetDisplay) {
+        if (targetDisplay == null || targetDisplay.isEmpty()) {
+            return true;
+        }
+
+        return computer.hostDisplayList != null && computer.hostDisplayList.contains(targetDisplay);
+    }
+
+    private static String getRememberedTargetDisplay(Context context, ComputerDetails computer, NvApp app, boolean withVDisplay) {
+        if (withVDisplay) {
+            return "";
+        }
+
+        SharedPreferences prefs = context.getSharedPreferences(TARGET_DISPLAY_PREFS, Context.MODE_PRIVATE);
+        String targetDisplay = prefs.getString(getTargetDisplayPrefKey(computer, app), "");
+        return isHostDisplayAvailable(computer, targetDisplay) ? targetDisplay : "";
+    }
+
+    private static void rememberTargetDisplay(Context context, ComputerDetails computer, NvApp app, boolean withVDisplay, String targetDisplay) {
+        if (withVDisplay) {
+            return;
+        }
+
+        String resolvedTargetDisplay = targetDisplay == null ? "" : targetDisplay;
+        context.getSharedPreferences(TARGET_DISPLAY_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(getTargetDisplayPrefKey(computer, app), resolvedTargetDisplay)
+                .apply();
+    }
+
     public static Intent createStartIntent(Activity parent, NvApp app, ComputerDetails computer,
                                            ComputerManagerService.ComputerManagerBinder managerBinder,
                                            boolean withVDisplay) {
-        return createStartIntent(parent, app, computer, managerBinder, withVDisplay, "");
+        return createStartIntent(parent, app, computer, managerBinder, withVDisplay,
+                getRememberedTargetDisplay(parent, computer, app, withVDisplay));
     }
 
     public static Intent createStartIntent(Activity parent, NvApp app, ComputerDetails computer,
@@ -110,6 +164,7 @@ public class ServerHelper {
             gameIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         }
         if(gameIntent == null) gameIntent = new Intent(parent, Game.class);
+        String resolvedTargetDisplay = withVDisplay || targetDisplay == null ? "" : targetDisplay;
         gameIntent.putExtra(Game.EXTRA_HOST, computer.activeAddress.address);
         gameIntent.putExtra(Game.EXTRA_PORT, computer.activeAddress.port);
         gameIntent.putExtra(Game.EXTRA_HTTPS_PORT, computer.httpsPort);
@@ -121,7 +176,7 @@ public class ServerHelper {
         gameIntent.putExtra(Game.EXTRA_PC_UUID, computer.uuid);
         gameIntent.putExtra(Game.EXTRA_PC_NAME, computer.name);
         gameIntent.putExtra(Game.EXTRA_VDISPLAY, withVDisplay);
-        gameIntent.putExtra(Game.EXTRA_TARGET_DISPLAY, targetDisplay);
+        gameIntent.putExtra(Game.EXTRA_TARGET_DISPLAY, resolvedTargetDisplay);
         gameIntent.putExtra(Game.EXTRA_SERVER_COMMANDS, (ArrayList<String>) computer.serverCommands);
 
         try {
@@ -154,7 +209,8 @@ public class ServerHelper {
             ComputerManagerService.ComputerManagerBinder managerBinder,
             boolean withVDisplay
     ) {
-        doStart(parent, app, computer, managerBinder, withVDisplay, "");
+        doStart(parent, app, computer, managerBinder, withVDisplay,
+                getRememberedTargetDisplay(parent, computer, app, withVDisplay));
     }
 
     @RequiresApi(api = Build.VERSION_CODES.O)
@@ -170,7 +226,9 @@ public class ServerHelper {
             return;
         }
 
-        Intent intent = createStartIntent(parent, app, computer, managerBinder, withVDisplay, targetDisplay);
+        String resolvedTargetDisplay = isHostDisplayAvailable(computer, targetDisplay) ? targetDisplay : "";
+        rememberTargetDisplay(parent, computer, app, withVDisplay, resolvedTargetDisplay);
+        Intent intent = createStartIntent(parent, app, computer, managerBinder, withVDisplay, resolvedTargetDisplay);
         parent.startActivity(intent);
     }
 
@@ -197,9 +255,20 @@ public class ServerHelper {
         // Last entry: host default (no targetDisplay sent), preserves legacy behavior.
         items[items.length - 1] = parent.getString(R.string.target_display_default);
 
+        String rememberedTargetDisplay = getRememberedTargetDisplay(parent, computer, app, withVDisplay);
+        int checkedItem = items.length - 1;
+        if (!rememberedTargetDisplay.isEmpty()) {
+            for (int i = 0; i < computer.hostDisplayList.size(); i++) {
+                if (rememberedTargetDisplay.equals(computer.hostDisplayList.get(i))) {
+                    checkedItem = i;
+                    break;
+                }
+            }
+        }
+
         AlertDialog.Builder builder = new AlertDialog.Builder(parent);
         builder.setTitle(R.string.target_display_prompt_title);
-        builder.setSingleChoiceItems(items, items.length - 1, new DialogInterface.OnClickListener() {
+        builder.setSingleChoiceItems(items, checkedItem, new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
                 dialog.dismiss();

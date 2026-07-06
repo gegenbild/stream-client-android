@@ -21,6 +21,7 @@ import com.limelight.preferences.PreferenceConfiguration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -57,7 +58,7 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
             // Reconstruct the itemList with the new hidden app set
             itemList.clear();
             for (AppView.AppObject app : allApps) {
-                app.isHidden = hiddenAppIds.contains(app.app.getAppId());
+                app.isHidden = !app.isOutputTarget() && hiddenAppIds.contains(app.app.getAppId());
 
                 if (!app.isHidden || showHiddenApps) {
                     itemList.add(app);
@@ -67,7 +68,7 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         else {
             // Just update the isHidden state to show the correct UI indication
             for (AppView.AppObject app : allApps) {
-                app.isHidden = hiddenAppIds.contains(app.app.getAppId());
+                app.isHidden = !app.isOutputTarget() && hiddenAppIds.contains(app.app.getAppId());
             }
         }
 
@@ -126,6 +127,10 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         Collections.sort(list, new Comparator<AppView.AppObject>() {
             @Override
             public int compare(AppView.AppObject lhs, AppView.AppObject rhs) {
+                if (lhs.isOutputTarget() != rhs.isOutputTarget()) {
+                    return lhs.isOutputTarget() ? -1 : 1;
+                }
+
                 int lIndex = lhs.app.getAppIndex();
                 int rIndex = rhs.app.getAppIndex();
                 if (lIndex == rIndex) {
@@ -139,7 +144,7 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
     public void addApp(AppView.AppObject app) {
         // Update hidden state
-        app.isHidden = hiddenAppIds.contains(app.app.getAppId());
+        app.isHidden = !app.isOutputTarget() && hiddenAppIds.contains(app.app.getAppId());
 
         // Always add the app to the all apps list
         allApps.add(app);
@@ -147,8 +152,10 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
         // Add the app to the adapter data if it's not hidden
         if (showHiddenApps || !app.isHidden) {
-            // Queue a request to fetch this bitmap into cache
-            loader.queueCacheLoad(app.app);
+            if (!app.isOutputTarget()) {
+                // Queue a request to fetch this bitmap into cache
+                loader.queueCacheLoad(app.app);
+            }
 
             // Add the app to our sorted list
             itemList.add(app);
@@ -161,6 +168,69 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         allApps.remove(app);
     }
 
+    public boolean upsertOutputTarget(AppView.AppObject app) {
+        for (AppView.AppObject existingApp : allApps) {
+            if (existingApp.isOutputTarget() &&
+                    existingApp.targetDisplay.equals(app.targetDisplay) &&
+                    existingApp.app.getAppId() == app.app.getAppId() &&
+                    existingApp.app.getAppName().equals(app.app.getAppName())) {
+                return false;
+            }
+        }
+
+        removeOutputTarget(app.targetDisplay);
+        addApp(app);
+        return true;
+    }
+
+    private boolean removeOutputTarget(String targetDisplay) {
+        boolean changed = false;
+
+        Iterator<AppView.AppObject> allIt = allApps.iterator();
+        while (allIt.hasNext()) {
+            AppView.AppObject app = allIt.next();
+            if (app.isOutputTarget() && app.targetDisplay.equals(targetDisplay)) {
+                allIt.remove();
+                changed = true;
+            }
+        }
+
+        Iterator<AppView.AppObject> itemIt = itemList.iterator();
+        while (itemIt.hasNext()) {
+            AppView.AppObject app = itemIt.next();
+            if (app.isOutputTarget() && app.targetDisplay.equals(targetDisplay)) {
+                itemIt.remove();
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
+    public boolean removeOutputTargetsNotIn(Set<String> targetDisplays) {
+        boolean changed = false;
+
+        Iterator<AppView.AppObject> allIt = allApps.iterator();
+        while (allIt.hasNext()) {
+            AppView.AppObject app = allIt.next();
+            if (app.isOutputTarget() && !targetDisplays.contains(app.targetDisplay)) {
+                allIt.remove();
+                changed = true;
+            }
+        }
+
+        Iterator<AppView.AppObject> itemIt = itemList.iterator();
+        while (itemIt.hasNext()) {
+            AppView.AppObject app = itemIt.next();
+            if (app.isOutputTarget() && !targetDisplays.contains(app.targetDisplay)) {
+                itemIt.remove();
+                changed = true;
+            }
+        }
+
+        return changed;
+    }
+
     @Override
     public void clear() {
         super.clear();
@@ -169,6 +239,15 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
     @Override
     public void populateView(View parentView, ImageView imgView, RelativeLayout gridMask, ProgressBar prgView, TextView txtView, ImageView overlayView, AppView.AppObject obj) {
+        if (obj.isOutputTarget()) {
+            imgView.setImageResource(R.drawable.no_app_image);
+            txtView.setText(obj.app.getAppName());
+            overlayView.setVisibility(View.GONE);
+            gridMask.setBackgroundColor(0x00000000);
+            parentView.setAlpha(1.0f);
+            return;
+        }
+
         // Let the cached asset loader handle it
         loader.populateImageView(obj.app, imgView, txtView);
 
