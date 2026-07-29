@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <activity
+            android:name=".PairingInvitationActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/pairing_invitation_title"
+            android:noHistory="true"
+            android:resizeableActivity="true"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data
+                    android:host="pair"
+                    android:pathPrefix="/v1/"
+                    android:scheme="sunshine" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".PairingInvitationReviewActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="@string/pairing_invitation_title"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:taskAffinity="" />
+    </application>
+</manifest>

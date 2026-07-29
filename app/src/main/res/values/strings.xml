@@ -749,4 +749,30 @@
     <!-- Per-display streaming: lets the user pick which host physical display to capture. -->
     <string name="target_display_prompt_title">Select host display to stream</string>
     <string name="target_display_default">Host default</string>
+
+    <!-- Protocol-v1 invitation review. The complete invitation and secret are never displayed. -->
+    <string name="pairing_invitation_title">Secure Sunshine pairing</string>
+    <string name="pairing_invitation_intro">Review the Host identity and route before Artemis makes any network connection.</string>
+    <string name="pairing_invitation_host_id_value">Host ID: %1$s</string>
+    <string name="pairing_invitation_host_identity_value">Host identity (SHA-256 short): %1$s</string>
+    <string name="pairing_invitation_port_value">UDP port: %1$d</string>
+    <string name="pairing_invitation_route_value">Route: %1$s (%2$s)</string>
+    <string name="pairing_invitation_route_manual">Route: manual address required</string>
+    <string name="pairing_invitation_route_hint">Host name, IPv4, or IPv6 address</string>
+    <string name="pairing_invitation_route_source_explicit">trusted Host record</string>
+    <string name="pairing_invitation_route_source_hint">invitation hint</string>
+    <string name="pairing_invitation_route_source_manual">manual</string>
+    <string name="pairing_invitation_review_warning">Confirm that the Host ID and short identity fingerprint match Sunshine. Artemis will not connect until you confirm.</string>
+    <string name="pairing_invitation_connecting">Establishing an identity-pinned QUIC connection and activating the client credential…</string>
+    <string name="pairing_invitation_success">Secure pairing complete. The Host identity and client credential binding have been saved for authenticated QUIC sessions.</string>
+    <string name="pairing_invitation_success_existing">This exact secure Host binding was already saved and has been revalidated.</string>
+    <string name="pairing_invitation_failed">Secure pairing failed closed. No Host binding was activated. Reopen a fresh invitation to try again.</string>
+    <string name="pairing_invitation_invalid">This is not a valid canonical Sunshine pairing invitation.</string>
+    <string name="pairing_invitation_reopen">This process-local pairing session no longer exists. Reopen the original invitation to start again.</string>
+    <string name="pairing_invitation_unavailable">Secure QUIC pairing is unavailable in this Artemis build.</string>
+    <string name="pairing_invitation_restoring">Restoring this process-local pairing session…</string>
+    <string name="pairing_invitation_route_invalid">Enter a valid DNS name, IPv4 address, or IPv6 address.</string>
+    <string name="pairing_invitation_confirm">Confirm and pair</string>
+    <string name="pairing_invitation_cancel">Cancel</string>
+    <string name="pairing_invitation_done">Done</string>
 </resources>
