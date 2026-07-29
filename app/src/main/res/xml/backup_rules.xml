@@ -2,4 +2,9 @@
 <full-backup-content>
     <!-- Don't sync preferences because it often contains device-specific data -->
     <exclude domain="sharedpref" path="."/>
+    <!-- This record is unusable without its non-exportable Android Keystore credential. -->
+    <exclude domain="database" path="host-security-v1.db"/>
+    <exclude domain="database" path="host-security-v1.db-journal"/>
+    <exclude domain="database" path="host-security-v1.db-shm"/>
+    <exclude domain="database" path="host-security-v1.db-wal"/>
 </full-backup-content>

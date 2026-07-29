@@ -13,6 +13,7 @@ android {
 
         versionName "20.2.6"
         versionCode = 57
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
         ndk.debugSymbolLevel = 'FULL'
@@ -192,4 +193,8 @@ dependencies {
     testImplementation 'androidx.test:core:1.7.0'
     testImplementation 'org.robolectric:robolectric:4.16'
     testImplementation 'org.mockito:mockito-core:5.19.0'
+
+    // Physical-device tests for Android Keystore-backed client credentials
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
 }

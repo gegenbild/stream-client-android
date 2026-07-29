@@ -28,6 +28,11 @@ LOCAL_SRC_FILES := moonlight-common-c/src/AudioStream.c \
                    moonlight-common-c/src/SimpleStun.c \
                    moonlight-common-c/src/VideoDepacketizer.c \
                    moonlight-common-c/src/VideoStream.c \
+                   moonlight-common-c/src/protocol/client_proof.c \
+                   moonlight-common-c/src/protocol/control.c \
+                   moonlight-common-c/src/protocol/media.c \
+                   moonlight-common-c/src/protocol/pairing.c \
+                   moonlight-common-c/src/protocol/wire.c \
                    moonlight-common-c/reedsolomon/rs.c \
                    moonlight-common-c/enet/callbacks.c \
                    moonlight-common-c/enet/compress.c \
@@ -39,11 +44,13 @@ LOCAL_SRC_FILES := moonlight-common-c/src/AudioStream.c \
                    moonlight-common-c/enet/unix.c \
                    moonlight-common-c/enet/win32.c \
                    simplejni.c \
+                   protocol_v1_jni.c \
                    callbacks.c \
                    minisdl.c \
 
 
 LOCAL_C_INCLUDES := $(LOCAL_PATH)/moonlight-common-c/enet/include \
+                    $(LOCAL_PATH)/moonlight-common-c/include \
                     $(LOCAL_PATH)/moonlight-common-c/reedsolomon \
                     $(LOCAL_PATH)/moonlight-common-c/src \
 
