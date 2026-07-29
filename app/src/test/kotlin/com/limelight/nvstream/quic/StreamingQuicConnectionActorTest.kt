@@ -5,6 +5,8 @@ import com.limelight.nvstream.quic.transport.QuicTransport
 import com.limelight.nvstream.quic.transport.QuicTransportConfig
 import com.limelight.nvstream.quic.transport.QuicTransportEvent
 import com.limelight.nvstream.quic.transport.QuicTransportListener
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Arrays
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
@@ -60,6 +62,135 @@ class StreamingQuicConnectionActorTest {
     }
 
     /**
+     * Verifies fragmented GET_HOST_INFO is correlated, durably persisted, and acknowledged only
+     * after the updater commits while raw callback bytes retain their original boundaries.
+     */
+    @Test
+    fun hostInfoPersistsBeforeTypedAcknowledgement() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val response =
+                HostInfoResponse(
+                    3,
+                    fixture.hostId,
+                    "Sunshine test".toByteArray(),
+                    "2026.7.30".toByteArray(),
+                    47989,
+                    0x3f,
+                    8,
+                    5,
+                    0x3f,
+                    2,
+                    HostSecurityBinding.VISIBILITY_SHARED,
+                )
+            fixture.controlCodec.hostInfoResponse = response
+
+            assertEquals(
+                3L,
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    ByteArray(0),
+                ),
+            )
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            fixture.transport.emitSendComplete(2)
+            val frame = controlResponseFrame(0x0200, 3, byteArrayOf(7))
+            fixture.transport.emitData(122, frame.copyOfRange(0, 11))
+            fixture.transport.emitData(133, frame.copyOfRange(11, frame.size))
+
+            assertTrue(waitUntil { fixture.hostInfoUpdates.size == 1 })
+            assertEquals(2L, fixture.persistedGeneration.get())
+            assertEquals(0x3fL, fixture.persistedAcl.get())
+            assertEquals(
+                HostSecurityBinding.VISIBILITY_SHARED,
+                fixture.persistedVisibility.get(),
+            )
+            assertEquals(
+                3L,
+                fixture.hostInfoUpdates
+                    .single()
+                    .response.correlationId,
+            )
+            assertEquals(2, fixture.controlData.size)
+            assertArrayEquals(frame.copyOfRange(0, 11), fixture.controlData[0].copyData())
+            assertArrayEquals(
+                frame.copyOfRange(11, frame.size),
+                fixture.controlData[1].copyData(),
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies unknown response correlation fails before schema decode or durable mutation.
+     */
+    @Test
+    fun unknownHostInfoCorrelationFailsClosed() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            assertEquals(3L, fixture.actor.sendControlRequest(0x0200, ByteArray(0)))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+
+            fixture.transport.emitData(
+                122,
+                controlResponseFrame(0x0200, 4, byteArrayOf(7)),
+            )
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertNull(fixture.persistedGeneration.get())
+            assertTrue(fixture.hostInfoUpdates.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies GET_HOST_INFO cannot switch the cryptographic Host after authenticated admission.
+     */
+    @Test
+    fun hostInfoHostIdMismatchFailsBeforePersistence() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val wrongHostId = fixture.hostId.clone().also { it[15] = 99 }
+            fixture.controlCodec.hostInfoResponse =
+                HostInfoResponse(
+                    3,
+                    wrongHostId,
+                    "Impostor".toByteArray(),
+                    "2026.7.30".toByteArray(),
+                    47989,
+                    0x3f,
+                    8,
+                    5,
+                    0x3f,
+                    2,
+                    HostSecurityBinding.VISIBILITY_SHARED,
+                )
+            assertEquals(3L, fixture.actor.sendControlRequest(0x0200, ByteArray(0)))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            fixture.transport.emitData(
+                122,
+                controlResponseFrame(0x0200, 3, byteArrayOf(7)),
+            )
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertNull(fixture.persistedGeneration.get())
+            assertTrue(fixture.hostInfoUpdates.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
      * Verifies a native callback containing the complete admission response and ordinary Control
      * bytes publishes READY before exposing the suffix at its absolute stream offset.
      */
@@ -104,27 +235,66 @@ class StreamingQuicConnectionActorTest {
             fixture.transport.emitData(0, ByteArray(122))
             assertTrue(waitUntil { fixture.ready.get() != null })
 
-            fixture.transport.emitData(122, byteArrayOf(1, 2, 3))
-            fixture.transport.emitData(125, byteArrayOf(4, 5), fin = true)
+            val request = pingRequestFrame(1, byteArrayOf(4, 5))
+            fixture.transport.emitData(122, request.copyOfRange(0, 3))
+            fixture.transport.emitData(
+                125,
+                request.copyOfRange(3, request.size),
+                fin = true,
+            )
 
             assertTrue(waitUntil { fixture.controlData.size == 2 })
             val first = fixture.controlData[0]
             val second = fixture.controlData[1]
             assertEquals(122L, first.offset)
-            assertArrayEquals(byteArrayOf(1, 2, 3), first.copyData())
+            assertArrayEquals(request.copyOfRange(0, 3), first.copyData())
             assertFalse(first.fin)
             assertEquals(125L, second.offset)
-            assertArrayEquals(byteArrayOf(4, 5), second.copyData())
+            assertArrayEquals(request.copyOfRange(3, request.size), second.copyData())
             assertTrue(second.fin)
+            assertEquals(1, fixture.hostPingRequests.size)
+            assertEquals(1L, fixture.hostPingRequests.single().correlationId)
+            assertArrayEquals(
+                byteArrayOf(4, 5),
+                fixture.hostPingRequests.single().copyToken(),
+            )
+            assertTrue(fixture.actor.sendPingResponse(1, byteArrayOf(4, 5)))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
             assertEquals(
                 listOf(
                     StreamingConnectionEvent.Ready::class.java,
                     StreamingConnectionEvent.ControlData::class.java,
+                    StreamingConnectionEvent.HostPingRequest::class.java,
                     StreamingConnectionEvent.ControlData::class.java,
                 ),
                 fixture.events.map { it.javaClass },
             )
             assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies Host request correlations use an independent but strictly monotonic namespace.
+     */
+    @Test
+    fun duplicateHostPingCorrelationFailsClosed() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val first = pingRequestFrame(1, ByteArray(0))
+            val duplicate = pingRequestFrame(1, byteArrayOf(7))
+            fixture.transport.emitData(122, first)
+            assertTrue(waitUntil { fixture.hostPingRequests.size == 1 })
+            fixture.transport.emitData(122L + first.size, duplicate)
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertEquals(1, fixture.hostPingRequests.size)
         } finally {
             fixture.close()
         }
@@ -571,7 +741,7 @@ class StreamingQuicConnectionActorTest {
      * while protocol correlations remain independent from native completion tags.
      */
     @Test
-    fun readyListenerCanReentrantlyQueueRequestAndPingResponse() {
+    fun readyListenerCanQueueRequestButCannotAnswerUnknownPing() {
         val fixture = Fixture()
         val requestCorrelation = AtomicReference<Long?>()
         val pingAccepted = AtomicBoolean(false)
@@ -593,18 +763,15 @@ class StreamingQuicConnectionActorTest {
 
             fixture.becomeReady()
 
-            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
             assertEquals(3L, requestCorrelation.get())
-            assertTrue(pingAccepted.get())
-            assertEquals(listOf(1L, 2L, 3L), fixture.transport.sends.map { it.tag })
+            assertFalse(pingAccepted.get())
+            assertEquals(listOf(1L, 2L), fixture.transport.sends.map { it.tag })
             assertArrayEquals(
                 byteArrayOf(7, 8),
                 fixture.controlCodec.requestPayloads.single(),
             )
-            assertArrayEquals(
-                byteArrayOf(4, 5, 6),
-                fixture.controlCodec.pingTokens.single(),
-            )
+            assertTrue(fixture.controlCodec.pingTokens.isEmpty())
             assertNull(fixture.failed.get())
         } finally {
             fixture.close()
@@ -657,6 +824,11 @@ class StreamingQuicConnectionActorTest {
 
             fixture.becomeReady()
             assertFalse(fixture.actor.sendPingResponse(0, byteArrayOf()))
+            fixture.transport.emitData(
+                122,
+                pingRequestFrame(Long.MIN_VALUE, ByteArray(0)),
+            )
+            assertTrue(waitUntil { fixture.hostPingRequests.size == 1 })
             assertTrue(
                 fixture.actor.sendPingResponse(
                     Long.MIN_VALUE,
@@ -730,6 +902,19 @@ class StreamingQuicConnectionActorTest {
         val fixture = Fixture(maximumControlPayload = 10)
         try {
             fixture.becomeReady()
+            val exact = pingRequestFrame(1, byteArrayOf(8, 9))
+            val oversized = pingRequestFrame(2, byteArrayOf(8, 9))
+            fixture.transport.emitData(122, exact)
+            fixture.transport.emitData(122L + exact.size, oversized)
+            assertTrue(waitUntil { fixture.hostPingRequests.size == 2 })
+
+            assertFalse(
+                fixture.actor.sendPingResponse(
+                    1,
+                    byteArrayOf(8, 7),
+                ),
+            )
+            assertTrue(fixture.controlCodec.encodedReferences.isEmpty())
 
             assertTrue(
                 fixture.actor.sendPingResponse(
@@ -737,15 +922,22 @@ class StreamingQuicConnectionActorTest {
                     byteArrayOf(8, 9),
                 ),
             )
+            fixture.controlCodec.pingFrameSizeOverride = 35
             assertFalse(
                 fixture.actor.sendPingResponse(
                     2,
-                    byteArrayOf(8, 9, 10),
+                    byteArrayOf(8, 9),
                 ),
             )
 
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
             assertEquals(34, fixture.transport.sends.last().data.size)
+            val accepted = fixture.controlCodec.encodedReferences[0]
+            val acceptedSend =
+                fixture.transport.sends
+                    .last()
+            fixture.transport.emitSendComplete(acceptedSend.tag)
+            assertTrue(waitUntil { accepted.all { it == 0.toByte() } })
             assertTrue(
                 fixture.controlCodec.encodedReferences[1].all {
                     it == 0.toByte()
@@ -768,6 +960,11 @@ class StreamingQuicConnectionActorTest {
             fixture.becomeReady()
             fixture.controlCodec.requestFrameSizeOverride = 23
             fixture.controlCodec.pingFrameSizeOverride = 7
+            fixture.transport.emitData(
+                122,
+                pingRequestFrame(1, ByteArray(0)),
+            )
+            assertTrue(waitUntil { fixture.hostPingRequests.size == 1 })
 
             assertNull(
                 fixture.actor.sendControlRequest(
@@ -973,12 +1170,12 @@ class StreamingQuicConnectionActorTest {
             assertEquals(
                 (3L..10L).toList(),
                 (1..8).map {
-                    countFixture.actor.sendControlRequest(0x0200, byteArrayOf(it.toByte()))
+                    countFixture.actor.sendControlRequest(0x0002, byteArrayOf(it.toByte()))
                 },
             )
             assertNull(
                 countFixture.actor.sendControlRequest(
-                    0x0200,
+                    0x0002,
                     byteArrayOf(99),
                 ),
             )
@@ -992,9 +1189,12 @@ class StreamingQuicConnectionActorTest {
                     }
                 },
             )
+            val response = controlResponseFrame(0x0002, 6, ByteArray(0))
+            countFixture.transport.emitData(122, response)
+            assertTrue(waitUntil { countFixture.controlData.size == 1 })
             assertEquals(
                 12L,
-                countFixture.actor.sendControlRequest(0x0200, byteArrayOf(11)),
+                countFixture.actor.sendControlRequest(0x0002, byteArrayOf(11)),
             )
             assertNull(countFixture.failed.get())
         } finally {
@@ -1462,11 +1662,10 @@ class StreamingQuicConnectionActorTest {
     }
 
     /**
-     * Verifies FIN completion cannot imply graceful shutdown while an earlier write still owns
-     * native-completion budget, because MsQuic completions need not follow submission order.
+     * Verifies Host FIN fails closed while a Client request still awaits its correlated response.
      */
     @Test
-    fun finCompletionBeforeEarlierRequestDoesNotPermitGracefulClose() {
+    fun finWithUnansweredRequestFailsClosed() {
         val fixture = Fixture()
         try {
             fixture.becomeReady()
@@ -1480,14 +1679,10 @@ class StreamingQuicConnectionActorTest {
             assertTrue(fixture.actor.finishControlStream())
             assertTrue(waitUntil { fixture.transport.sends.size == 3 })
             fixture.transport.emitData(122, ByteArray(0), fin = true)
-            assertTrue(waitUntil { fixture.controlData.singleOrNull()?.fin == true })
-
-            fixture.transport.emitSendComplete(3)
-            fixture.transport.emitClosed()
 
             assertTrue(waitUntil { fixture.failed.get() != null })
             assertEquals(
-                StreamingConnectionFailure.TRANSPORT_CLOSED,
+                StreamingConnectionFailure.PROTOCOL_FAILED,
                 requireNotNull(fixture.failed.get()).reason,
             )
             assertNull(fixture.closed.get())
@@ -1588,10 +1783,15 @@ class StreamingQuicConnectionActorTest {
         val closed = AtomicReference<StreamingConnectionEvent.Closed?>()
         val failed = AtomicReference<StreamingConnectionEvent.Failed?>()
         val controlData = CopyOnWriteArrayList<StreamingConnectionEvent.ControlData>()
+        val hostInfoUpdates = CopyOnWriteArrayList<StreamingConnectionEvent.HostInfoUpdated>()
+        val hostPingRequests = CopyOnWriteArrayList<StreamingConnectionEvent.HostPingRequest>()
         val events = CopyOnWriteArrayList<StreamingConnectionEvent>()
         val actorFatalFailure = AtomicReference<Throwable?>()
         val scheduler = ScheduledThreadPoolExecutor(1)
         val controlCodec = FakeControlCodec()
+        val persistedGeneration = AtomicReference<Long?>()
+        val persistedAcl = AtomicReference<Long?>()
+        val persistedVisibility = AtomicReference<Int?>()
         val readyAction = AtomicReference<(() -> Unit)?>(null)
         val readyActionCompleted =
             AtomicReference<java.util.concurrent.CountDownLatch?>(null)
@@ -1608,6 +1808,8 @@ class StreamingQuicConnectionActorTest {
                     when (it) {
                         is StreamingConnectionEvent.Ready -> ready.set(it)
                         is StreamingConnectionEvent.ControlData -> controlData.add(it)
+                        is StreamingConnectionEvent.HostInfoUpdated -> hostInfoUpdates.add(it)
+                        is StreamingConnectionEvent.HostPingRequest -> hostPingRequests.add(it)
                         is StreamingConnectionEvent.Closed -> closed.set(it)
                         is StreamingConnectionEvent.Failed -> failed.set(it)
                     }
@@ -1625,6 +1827,23 @@ class StreamingQuicConnectionActorTest {
                 },
                 codec,
                 controlCodec,
+                authorizationUpdater =
+                    ObservedAuthorizationUpdater {
+                        updatedHostId,
+                        generation,
+                        acl,
+                        visibility,
+                        ->
+                        assertArrayEquals(hostId, updatedHostId)
+                        persistedGeneration.set(generation)
+                        persistedAcl.set(acl)
+                        persistedVisibility.set(visibility)
+                        binding.withObservedAuthorization(
+                            generation,
+                            acl,
+                            visibility,
+                        )
+                    },
                 actorQueueCapacity = actorQueueCapacity,
                 connectionTimeoutMillis = connectionTimeoutMillis,
                 admissionTimeoutMillis = timeoutMillis,
@@ -1920,6 +2139,7 @@ class StreamingQuicConnectionActorTest {
         var pingFrameSizeOverride: Int? = null
         var requestAction: ((Long) -> Unit)? = null
         var pingAction: ((Long) -> Unit)? = null
+        var hostInfoResponse: HostInfoResponse? = null
 
         override fun encodeRequest(
             messageType: Int,
@@ -1959,6 +2179,13 @@ class StreamingQuicConnectionActorTest {
                 encodedReferences.add(it)
             }
         }
+
+        override fun decodeHostInfoResponse(responseFrame: ByteArray): HostInfoResponse {
+            require(responseFrame.size >= 24)
+            return requireNotNull(hostInfoResponse) {
+                "Fake GET_HOST_INFO response is unavailable"
+            }
+        }
     }
 
     /**
@@ -1967,6 +2194,61 @@ class StreamingQuicConnectionActorTest {
     private class TestVirtualMachineError : VirtualMachineError()
 
     private companion object {
+        fun controlResponseFrame(
+            messageType: Int,
+            correlationId: Long,
+            payload: ByteArray,
+        ): ByteArray =
+            controlFrame(
+                messageType = messageType,
+                flags = 1,
+                correlationId = correlationId,
+                payload = payload,
+            )
+
+        fun pingRequestFrame(
+            correlationId: Long,
+            token: ByteArray,
+        ): ByteArray {
+            val payload =
+                if (token.isEmpty()) {
+                    ByteArray(0)
+                } else {
+                    ByteBuffer
+                        .allocate(8 + token.size)
+                        .order(ByteOrder.BIG_ENDIAN)
+                        .putShort(1)
+                        .putShort(0)
+                        .putInt(token.size)
+                        .put(token)
+                        .array()
+                }
+            return controlFrame(
+                messageType = 0x0002,
+                flags = 0,
+                correlationId = correlationId,
+                payload = payload,
+            )
+        }
+
+        fun controlFrame(
+            messageType: Int,
+            flags: Int,
+            correlationId: Long,
+            payload: ByteArray,
+        ): ByteArray =
+            ByteBuffer
+                .allocate(24 + payload.size)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putInt(0x53514d31)
+                .putShort(messageType.toShort())
+                .putShort(flags.toShort())
+                .putInt(payload.size)
+                .putInt(0)
+                .putLong(correlationId)
+                .put(payload)
+                .array()
+
         fun actorExecutor(actor: StreamingQuicConnectionActor): Executor =
             actor.javaClass.getDeclaredField("executor").run {
                 isAccessible = true

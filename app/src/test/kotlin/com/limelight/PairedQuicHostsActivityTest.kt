@@ -50,7 +50,7 @@ class PairedQuicHostsActivityTest {
                     .toString()
             assertTrue(intro.contains("control channel"))
             assertTrue(intro.contains("media streaming is not connected"))
-            assertTrue(intro.contains("not a Host acknowledgement"))
+            assertTrue(intro.contains("only after the correlated response"))
             assertEquals(
                 View.VISIBLE,
                 activity.findViewById<View>(R.id.paired_quic_hosts_title).visibility,
@@ -71,8 +71,9 @@ class PairedQuicHostsActivityTest {
                             "sunshine.local",
                             47989,
                             PairedQuicHostConnectionState.READY,
-                            PairedQuicHostPingState.ACCEPTED_LOCALLY,
+                            PairedQuicHostInfoProbeState.ACCEPTED_LOCALLY,
                             41,
+                            null,
                             null,
                             null,
                         ),
@@ -97,7 +98,7 @@ class PairedQuicHostsActivityTest {
             assertTrue(state.contains("READY"))
             assertTrue(state.contains("Media streaming is not connected"))
             assertTrue(ping.contains("accepted by the local send queue"))
-            assertTrue(ping.contains("not a Host acknowledgement"))
+            assertTrue(ping.contains("waiting for the Host response"))
         } finally {
             controller.pause().stop().destroy()
             val application =

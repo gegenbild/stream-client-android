@@ -1,6 +1,8 @@
 package com.limelight
 
 import com.limelight.nvstream.jni.ProtocolV1Bridge
+import com.limelight.nvstream.quic.HostInfoResponse
+import com.limelight.nvstream.quic.HostSecurityBinding
 import com.limelight.nvstream.quic.PairedHostEndpoint
 import com.limelight.nvstream.quic.StreamingConnectionFailure
 import com.limelight.nvstream.quic.StreamingSessionEvent
@@ -21,7 +23,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Exercises paired Host presentation, READY/PING races, failure mapping, and handle ownership.
+ * Exercises paired Host presentation, authenticated metadata races, failure mapping, and handle
+ * ownership.
  */
 class PairedQuicHostsControllerTest {
     /**
@@ -61,10 +64,10 @@ class PairedQuicHostsControllerTest {
     }
 
     /**
-     * Verifies READY queues one exact empty PING and reports only local send acceptance.
+     * Verifies READY queues one exact empty GET_HOST_INFO and reports only local acceptance.
      */
     @Test
-    fun readyQueuesOneCanonicalEmptyPing() {
+    fun readyQueuesOneCanonicalEmptyHostInfo() {
         val handle = FakeHandle(correlationId = 41L)
         val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(handle))
         val models = ArrayList<PairedQuicHostsModel>()
@@ -83,13 +86,22 @@ class PairedQuicHostsControllerTest {
             gateway.emit(StreamingSessionState.READY)
 
             assertEquals(1, handle.sendCalls.get())
-            assertEquals(ProtocolV1Bridge.MESSAGE_PING, handle.lastMessageType)
+            assertEquals(ProtocolV1Bridge.MESSAGE_GET_HOST_INFO, handle.lastMessageType)
             assertArrayEquals(ByteArray(0), handle.lastPayload)
             val ready = models.last().hosts.single()
             assertEquals(PairedQuicHostConnectionState.READY, ready.connectionState)
-            assertEquals(PairedQuicHostPingState.ACCEPTED_LOCALLY, ready.pingState)
-            assertEquals(41L, ready.pingCorrelationId)
+            assertEquals(PairedQuicHostInfoProbeState.ACCEPTED_LOCALLY, ready.hostInfoProbeState)
+            assertEquals(41L, ready.hostInfoCorrelationId)
+            assertNull(ready.hostInfo)
             assertNull(ready.failure)
+
+            val response = hostInfoResponse(41)
+            gateway.emitHostInfo(response)
+            val authenticated = models.last().hosts.single()
+            assertEquals(PairedQuicHostInfoProbeState.AUTHENTICATED, authenticated.hostInfoProbeState)
+            assertEquals(41L, authenticated.hostInfoCorrelationId)
+            assertEquals("Sunshine test", requireNotNull(authenticated.hostInfo).displayName)
+            assertEquals(0, handle.closeCalls.get())
         } finally {
             controller.close()
         }
@@ -97,10 +109,11 @@ class PairedQuicHostsControllerTest {
     }
 
     /**
-     * Verifies synchronous READY publication before Started returns still sends exactly one probe.
+     * Verifies synchronous READY publication before Started returns still fails closed when the
+     * required Host-information request cannot enter the local send queue.
      */
     @Test
-    fun synchronousReadyBeforeHandleReturnStillQueuesPing() {
+    fun synchronousReadyBeforeHandleReturnRejectsFailedProbe() {
         val handle = FakeHandle(correlationId = null)
         val gateway =
             FakeGateway(
@@ -115,9 +128,92 @@ class PairedQuicHostsControllerTest {
 
             assertEquals(1, handle.sendCalls.get())
             val ready = models.last().hosts.single()
-            assertEquals(PairedQuicHostConnectionState.READY, ready.connectionState)
-            assertEquals(PairedQuicHostPingState.REJECTED_LOCALLY, ready.pingState)
-            assertNull(ready.pingCorrelationId)
+            assertEquals(PairedQuicHostConnectionState.FAILED, ready.connectionState)
+            assertEquals(PairedQuicHostInfoProbeState.REJECTED_LOCALLY, ready.hostInfoProbeState)
+            assertNull(ready.hostInfoCorrelationId)
+            assertEquals(PairedQuicHostFailure.HOST_INFO_FAILED, ready.failure)
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies a current Host PING is echoed through the exact READY handle and local rejection
+     * fails the attempt closed.
+     */
+    @Test
+    fun hostPingEchoUsesCurrentHandleAndRejectsFailClosed() {
+        val acceptedHandle = FakeHandle(correlationId = 41L, pingAccepted = true)
+        val acceptedGateway =
+            FakeGateway(startResult = StreamingSessionStartResult.Started(acceptedHandle))
+        val acceptedController = PairedQuicHostsController(acceptedGateway) { }
+        try {
+            acceptedController.refresh()
+            acceptedController.testSecureConnection(HOST_ID_TEXT)
+            acceptedGateway.emit(StreamingSessionState.READY)
+            acceptedGateway.emitHostPing(7, byteArrayOf(9, 8, 7))
+
+            assertEquals(1, acceptedHandle.pingCalls.get())
+            assertEquals(7L, acceptedHandle.lastPingCorrelation)
+            assertArrayEquals(byteArrayOf(9, 8, 7), acceptedHandle.lastPingToken)
+            assertEquals(
+                PairedQuicHostConnectionState.READY,
+                acceptedController.model.hosts
+                    .single()
+                    .connectionState,
+            )
+        } finally {
+            acceptedController.close()
+        }
+
+        val rejectedHandle = FakeHandle(correlationId = 41L, pingAccepted = false)
+        val rejectedGateway =
+            FakeGateway(startResult = StreamingSessionStartResult.Started(rejectedHandle))
+        val rejectedController = PairedQuicHostsController(rejectedGateway) { }
+        try {
+            rejectedController.refresh()
+            rejectedController.testSecureConnection(HOST_ID_TEXT)
+            rejectedGateway.emit(StreamingSessionState.READY)
+            rejectedGateway.emitHostPing(8, ByteArray(0))
+
+            val failed = rejectedController.model.hosts.single()
+            assertEquals(PairedQuicHostConnectionState.FAILED, failed.connectionState)
+            assertEquals(PairedQuicHostFailure.CONTROL_PROBE_FAILED, failed.failure)
+            assertEquals(1, rejectedHandle.closeCalls.get())
+        } finally {
+            rejectedController.close()
+        }
+    }
+
+    /**
+     * Verifies a typed persisted response racing inside the local send call is deferred until the
+     * returned correlation is installed, then becomes the authenticated acknowledgement.
+     */
+    @Test
+    fun hostInfoResponseBeforeSendReturnsStillCorrelates() {
+        val handle = FakeHandle(correlationId = 41L)
+        val gateway =
+            FakeGateway(
+                startResult = StreamingSessionStartResult.Started(handle),
+                stateBeforeStartReturn = StreamingSessionState.READY,
+            )
+        handle.sendAction = {
+            gateway.emitHostInfo(hostInfoResponse(41))
+        }
+        val controller = PairedQuicHostsController(gateway) { }
+        try {
+            controller.refresh()
+            controller.testSecureConnection(HOST_ID_TEXT)
+
+            val authenticated = controller.model.hosts.single()
+            assertEquals(
+                PairedQuicHostInfoProbeState.AUTHENTICATED,
+                authenticated.hostInfoProbeState,
+            )
+            assertEquals(41L, authenticated.hostInfoCorrelationId)
+            assertEquals("Sunshine test", requireNotNull(authenticated.hostInfo).displayName)
+            assertEquals(0, handle.closeCalls.get())
         } finally {
             controller.close()
         }
@@ -153,7 +249,7 @@ class PairedQuicHostsControllerTest {
                 val failed = models.last().hosts.single()
                 assertEquals(PairedQuicHostConnectionState.FAILED, failed.connectionState)
                 assertEquals(expectedFailure, failed.failure)
-                assertEquals(PairedQuicHostPingState.NOT_SENT, failed.pingState)
+                assertEquals(PairedQuicHostInfoProbeState.NOT_SENT, failed.hostInfoProbeState)
             } finally {
                 controller.close()
             }
@@ -429,10 +525,38 @@ class PairedQuicHostsControllerTest {
                     StreamingSessionSnapshot(
                         HOST_ID_TEXT,
                         state,
-                        null,
+                        if (state == StreamingSessionState.READY) 41L else null,
                         null,
                         failure,
                     ),
+                ),
+            )
+        }
+
+        fun emitHostInfo(
+            response: HostInfoResponse,
+            generation: Long = 41,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.HostInfoUpdated(
+                    HOST_ID_TEXT,
+                    generation,
+                    response,
+                ),
+            )
+        }
+
+        fun emitHostPing(
+            correlationId: Long,
+            token: ByteArray,
+            generation: Long = 41,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.HostPingRequest(
+                    HOST_ID_TEXT,
+                    generation,
+                    correlationId,
+                    token,
                 ),
             )
         }
@@ -445,6 +569,7 @@ class PairedQuicHostsControllerTest {
      */
     private class FakeHandle(
         private val correlationId: Long?,
+        private val pingAccepted: Boolean = false,
     ) : StreamingSessionHandle {
         override val snapshot =
             StreamingSessionSnapshot(
@@ -455,9 +580,13 @@ class PairedQuicHostsControllerTest {
                 null,
             )
         val sendCalls = AtomicInteger()
+        val pingCalls = AtomicInteger()
         val closeCalls = AtomicInteger()
         var lastMessageType = -1
         var lastPayload = ByteArray(0)
+        var lastPingCorrelation = -1L
+        var lastPingToken = ByteArray(0)
+        var sendAction: (() -> Unit)? = null
 
         override fun sendControlRequest(
             messageType: Int,
@@ -466,13 +595,19 @@ class PairedQuicHostsControllerTest {
             sendCalls.incrementAndGet()
             lastMessageType = messageType
             lastPayload = payload.clone()
+            sendAction?.invoke()
             return correlationId
         }
 
         override fun sendPingResponse(
             correlationId: Long,
             token: ByteArray,
-        ): Boolean = false
+        ): Boolean {
+            pingCalls.incrementAndGet()
+            lastPingCorrelation = correlationId
+            lastPingToken = token.clone()
+            return pingAccepted
+        }
 
         override fun finishControlStream(): Boolean = false
 
@@ -484,5 +619,23 @@ class PairedQuicHostsControllerTest {
     private companion object {
         val HOST_ID = ByteArray(16) { (it + 1).toByte() }
         const val HOST_ID_TEXT = "01020304-0506-0708-090a-0b0c0d0e0f10"
+
+        fun hostInfoResponse(
+            correlationId: Long,
+            hostId: ByteArray = HOST_ID,
+        ): HostInfoResponse =
+            HostInfoResponse(
+                correlationId,
+                hostId,
+                "Sunshine test".toByteArray(),
+                "2026.7.30".toByteArray(),
+                47989,
+                0x3f,
+                8,
+                5,
+                0x7f,
+                2,
+                HostSecurityBinding.VISIBILITY_SHARED,
+            )
     }
 }

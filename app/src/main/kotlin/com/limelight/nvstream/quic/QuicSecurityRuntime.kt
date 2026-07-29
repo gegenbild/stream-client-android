@@ -974,6 +974,20 @@ class QuicSecurityRuntime private constructor(
                             softwareVersionUtf8,
                             streamingProofScheduler,
                             listener,
+                            authorizationUpdater =
+                                ObservedAuthorizationUpdater {
+                                    hostId,
+                                    generation,
+                                    acl,
+                                    visibility,
+                                    ->
+                                    store.updateObservedAuthorization(
+                                        hostId,
+                                        generation,
+                                        acl,
+                                        visibility,
+                                    )
+                                },
                         )
                     object : StreamingSessionActor {
                         override fun start(): Boolean = actor.start()

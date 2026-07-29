@@ -1,6 +1,7 @@
 package com.limelight
 
 import com.limelight.nvstream.jni.ProtocolV1Bridge
+import com.limelight.nvstream.quic.HostInfoResponse
 import com.limelight.nvstream.quic.PairedHostEndpoint
 import com.limelight.nvstream.quic.QuicSecurityRuntime
 import com.limelight.nvstream.quic.StreamingConnectionFailure
@@ -11,6 +12,8 @@ import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
 import java.io.Closeable
 import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.ArrayDeque
 import java.util.Arrays
 import java.util.LinkedHashMap
 import java.util.UUID
@@ -33,16 +36,19 @@ internal enum class PairedQuicHostConnectionState {
 }
 
 /**
- * Local queue result for the one canonical empty PING request sent after admission.
+ * Authentication state for the one empty GET_HOST_INFO request sent after admission.
  */
-internal enum class PairedQuicHostPingState {
-    /** No PING has been attempted because the connection is not READY. */
+internal enum class PairedQuicHostInfoProbeState {
+    /** No Host-information request has been attempted because the connection is not READY. */
     NOT_SENT,
 
-    /** The READY handle accepted the request into its bounded local send queue. */
+    /** The READY handle accepted the request locally; no Host acknowledgement exists yet. */
     ACCEPTED_LOCALLY,
 
-    /** The READY handle rejected the request before native completion. */
+    /** The correlated Host response was validated and committed to durable security state. */
+    AUTHENTICATED,
+
+    /** The READY handle rejected the request before native completion and failed closed. */
     REJECTED_LOCALLY,
 }
 
@@ -67,6 +73,12 @@ internal enum class PairedQuicHostFailure {
 
     /** A started session closed before the Activity deliberately stopped it. */
     SESSION_CLOSED,
+
+    /** The authenticated Host-information request was rejected or failed validation. */
+    HOST_INFO_FAILED,
+
+    /** A valid Host PING could not be echoed on the exact current READY handle. */
+    CONTROL_PROBE_FAILED,
 }
 
 /**
@@ -76,9 +88,11 @@ internal enum class PairedQuicHostFailure {
  * @property routeHost Current durable canonical routing host.
  * @property quicPort Current durable QUIC UDP port.
  * @property connectionState Current authenticated connection-test state.
- * @property pingState Local canonical empty-PING queue result.
- * @property pingCorrelationId Correlation ID allocated locally when [pingState] is
- * [PairedQuicHostPingState.ACCEPTED_LOCALLY].
+ * @property hostInfoProbeState Authenticated Host-information request state.
+ * @property hostInfoCorrelationId Correlation ID allocated locally when [hostInfoProbeState] is
+ * [PairedQuicHostInfoProbeState.ACCEPTED_LOCALLY] or
+ * [PairedQuicHostInfoProbeState.AUTHENTICATED].
+ * @property hostInfo Persisted authenticated Host metadata only after a valid response.
  * @property failure Stable controller failure category when [connectionState] is
  * [PairedQuicHostConnectionState.FAILED].
  * @property transportFailure Sanitized transport failure when [failure] is
@@ -89,8 +103,9 @@ internal data class PairedQuicHostModel(
     val routeHost: String,
     val quicPort: Int,
     val connectionState: PairedQuicHostConnectionState,
-    val pingState: PairedQuicHostPingState,
-    val pingCorrelationId: Long?,
+    val hostInfoProbeState: PairedQuicHostInfoProbeState,
+    val hostInfoCorrelationId: Long?,
+    val hostInfo: HostInfoResponse?,
     val failure: PairedQuicHostFailure?,
     val transportFailure: StreamingConnectionFailure?,
 )
@@ -151,9 +166,10 @@ internal class RuntimePairedQuicHostsGateway(
 /**
  * Lifecycle owner and Android-free presentation controller for paired QUIC connection tests.
  *
- * <p>Exactly one canonical empty PING request is queued after a session reaches READY. A non-null
- * correlation ID means only that the bounded local send path accepted the request; it is never
- * represented as a Host response or a media-stream result.
+ * <p>Exactly one canonical empty GET_HOST_INFO request is queued after a session reaches READY.
+ * Local queue acceptance remains a pending state. The controller publishes authenticated Host
+ * metadata only from a correlated typed runtime event emitted after durable authorization
+ * persistence. This probe does not start media streaming or replace the paired network route.
  *
  * @param gateway Runtime boundary.
  * @param onModelChanged Observer invoked with immutable screen snapshots.
@@ -174,7 +190,10 @@ internal class PairedQuicHostsController(
     ) {
         var attempt = 0L
         var handle: StreamingSessionHandle? = null
-        var pingAttempted = false
+        var hostInfoAttempted = false
+        var readyGeneration: Long? = null
+        var deferredHostInfo: StreamingSessionEvent.HostInfoUpdated? = null
+        val deferredHostPings = ArrayDeque<StreamingSessionEvent.HostPingRequest>()
     }
 
     private val lock = Any()
@@ -244,7 +263,8 @@ internal class PairedQuicHostsController(
                                 endpoint.routeHost,
                                 endpoint.quicPort,
                                 PairedQuicHostConnectionState.NOT_TESTED,
-                                PairedQuicHostPingState.NOT_SENT,
+                                PairedQuicHostInfoProbeState.NOT_SENT,
+                                null,
                                 null,
                                 null,
                                 null,
@@ -409,12 +429,16 @@ internal class PairedQuicHostsController(
             oldHandle = entry.handle
             entry.handle = null
             entry.attempt = nextAttempt++
-            entry.pingAttempted = false
+            entry.hostInfoAttempted = false
+            entry.readyGeneration = null
+            entry.deferredHostInfo = null
+            entry.deferredHostPings.clear()
             entry.model =
                 entry.model.copy(
                     connectionState = PairedQuicHostConnectionState.STARTING,
-                    pingState = PairedQuicHostPingState.NOT_SENT,
-                    pingCorrelationId = null,
+                    hostInfoProbeState = PairedQuicHostInfoProbeState.NOT_SENT,
+                    hostInfoCorrelationId = null,
+                    hostInfo = null,
                     failure = null,
                     transportFailure = null,
                 )
@@ -493,65 +517,106 @@ internal class PairedQuicHostsController(
         attempt: Long,
         event: StreamingSessionEvent,
     ) {
-        if (event !is StreamingSessionEvent.StateChanged) {
-            return
-        }
-        var handleToProbe: StreamingSessionHandle? = null
-        val published =
-            synchronized(lock) {
-                if (!isCurrentLocked(entry, attempt)) {
-                    return
-                }
-                when (event.snapshot.state) {
-                    StreamingSessionState.STARTING -> {
-                        entry.model =
-                            entry.model.copy(
-                                connectionState = PairedQuicHostConnectionState.STARTING,
-                            )
-                    }
-
-                    StreamingSessionState.READY -> {
-                        entry.model =
-                            entry.model.copy(
-                                connectionState = PairedQuicHostConnectionState.READY,
-                                failure = null,
-                                transportFailure = null,
-                            )
-                        if (!entry.pingAttempted && entry.handle != null) {
-                            entry.pingAttempted = true
-                            handleToProbe = entry.handle
+        when (event) {
+            is StreamingSessionEvent.StateChanged -> {
+                var handleToProbe: StreamingSessionHandle? = null
+                val published =
+                    synchronized(lock) {
+                        if (!isCurrentLocked(entry, attempt)) {
+                            return
                         }
-                    }
+                        when (event.snapshot.state) {
+                            StreamingSessionState.STARTING -> {
+                                entry.model =
+                                    entry.model.copy(
+                                        connectionState =
+                                            PairedQuicHostConnectionState.STARTING,
+                                    )
+                            }
 
-                    StreamingSessionState.FAILED -> {
-                        entry.handle = null
-                        entry.model =
-                            entry.model.copy(
-                                connectionState = PairedQuicHostConnectionState.FAILED,
-                                pingState = PairedQuicHostPingState.NOT_SENT,
-                                pingCorrelationId = null,
-                                failure = PairedQuicHostFailure.SESSION_FAILED,
-                                transportFailure = event.snapshot.failure,
-                            )
-                    }
+                            StreamingSessionState.READY -> {
+                                entry.readyGeneration = event.snapshot.generation
+                                entry.model =
+                                    entry.model.copy(
+                                        connectionState = PairedQuicHostConnectionState.READY,
+                                        failure = null,
+                                        transportFailure = null,
+                                    )
+                                if (!entry.hostInfoAttempted && entry.handle != null) {
+                                    entry.hostInfoAttempted = true
+                                    handleToProbe = entry.handle
+                                }
+                            }
 
-                    StreamingSessionState.CLOSED -> {
-                        entry.handle = null
-                        entry.model =
-                            entry.model.copy(
-                                connectionState = PairedQuicHostConnectionState.FAILED,
-                                pingState = PairedQuicHostPingState.NOT_SENT,
-                                pingCorrelationId = null,
-                                failure = PairedQuicHostFailure.SESSION_CLOSED,
-                                transportFailure = null,
-                            )
+                            StreamingSessionState.FAILED -> {
+                                entry.handle = null
+                                entry.readyGeneration = null
+                                entry.deferredHostInfo = null
+                                entry.deferredHostPings.clear()
+                                entry.model =
+                                    entry.model.copy(
+                                        connectionState = PairedQuicHostConnectionState.FAILED,
+                                        hostInfoProbeState = PairedQuicHostInfoProbeState.NOT_SENT,
+                                        hostInfoCorrelationId = null,
+                                        hostInfo = null,
+                                        failure = PairedQuicHostFailure.SESSION_FAILED,
+                                        transportFailure = event.snapshot.failure,
+                                    )
+                            }
+
+                            StreamingSessionState.CLOSED -> {
+                                entry.handle = null
+                                entry.readyGeneration = null
+                                entry.deferredHostInfo = null
+                                entry.deferredHostPings.clear()
+                                entry.model =
+                                    entry.model.copy(
+                                        connectionState = PairedQuicHostConnectionState.FAILED,
+                                        hostInfoProbeState = PairedQuicHostInfoProbeState.NOT_SENT,
+                                        hostInfoCorrelationId = null,
+                                        hostInfo = null,
+                                        failure = PairedQuicHostFailure.SESSION_CLOSED,
+                                        transportFailure = null,
+                                    )
+                            }
+                        }
+                        rebuildModelLocked(loadFailed = false)
                     }
+                onModelChanged(published)
+                handleToProbe?.let {
+                    queueEmptyHostInfo(entry, attempt, it)
                 }
-                rebuildModelLocked(loadFailed = false)
             }
-        onModelChanged(published)
-        handleToProbe?.let {
-            queueEmptyPing(entry, attempt, it)
+
+            is StreamingSessionEvent.HostInfoUpdated -> {
+                var handleToClose: StreamingSessionHandle? = null
+                val published =
+                    synchronized(lock) {
+                        if (!isCurrentLocked(entry, attempt)) {
+                            return
+                        }
+                        if (entry.hostInfoAttempted &&
+                            entry.model.hostInfoCorrelationId == null
+                        ) {
+                            entry.deferredHostInfo = event
+                            return
+                        }
+                        if (!acceptHostInfoLocked(entry, event)) {
+                            handleToClose = failHostInfoLocked(entry)
+                        }
+                        rebuildModelLocked(loadFailed = false)
+                    }
+                closeHandle(handleToClose)
+                onModelChanged(published)
+            }
+
+            is StreamingSessionEvent.HostPingRequest -> {
+                echoHostPing(entry, attempt, event)
+            }
+
+            is StreamingSessionEvent.ControlData -> {
+                Unit
+            }
         }
     }
 
@@ -569,6 +634,7 @@ internal class PairedQuicHostsController(
     ) {
         var handleToClose: StreamingSessionHandle? = null
         var handleToProbe: StreamingSessionHandle? = null
+        var hostPingsToEcho: List<StreamingSessionEvent.HostPingRequest> = emptyList()
         var published: PairedQuicHostsModel? = null
         synchronized(lock) {
             if (!isCurrentLocked(entry, attempt)) {
@@ -579,11 +645,13 @@ internal class PairedQuicHostsController(
                 when (result) {
                     is StreamingSessionStartResult.Started -> {
                         entry.handle = result.handle
+                        hostPingsToEcho = entry.deferredHostPings.toList()
+                        entry.deferredHostPings.clear()
                         if (
                             entry.model.connectionState == PairedQuicHostConnectionState.READY &&
-                            !entry.pingAttempted
+                            !entry.hostInfoAttempted
                         ) {
-                            entry.pingAttempted = true
+                            entry.hostInfoAttempted = true
                             handleToProbe = result.handle
                         }
                     }
@@ -610,18 +678,21 @@ internal class PairedQuicHostsController(
         closeHandle(handleToClose)
         published?.let(onModelChanged)
         handleToProbe?.let {
-            queueEmptyPing(entry, attempt, it)
+            queueEmptyHostInfo(entry, attempt, it)
+        }
+        for (hostPing in hostPingsToEcho) {
+            echoHostPing(entry, attempt, hostPing)
         }
     }
 
     /**
-     * Queue exactly one canonical empty protocol-v1 PING request.
+     * Queue exactly one canonical empty protocol-v1 GET_HOST_INFO request.
      *
      * @param entry Controller entry captured by the attempt.
      * @param attempt Monotonic attempt identifier.
      * @param handle READY handle owned by [entry].
      */
-    private fun queueEmptyPing(
+    private fun queueEmptyHostInfo(
         entry: Entry,
         attempt: Long,
         handle: StreamingSessionHandle,
@@ -629,12 +700,13 @@ internal class PairedQuicHostsController(
         val correlationId =
             try {
                 handle.sendControlRequest(
-                    ProtocolV1Bridge.MESSAGE_PING,
+                    ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
                     ByteArray(0),
                 )
             } catch (_: RuntimeException) {
                 null
             }
+        var handleToClose: StreamingSessionHandle? = null
         val published =
             synchronized(lock) {
                 if (
@@ -644,19 +716,189 @@ internal class PairedQuicHostsController(
                 ) {
                     return
                 }
-                entry.model =
-                    entry.model.copy(
-                        pingState =
-                            if (correlationId != null) {
-                                PairedQuicHostPingState.ACCEPTED_LOCALLY
-                            } else {
-                                PairedQuicHostPingState.REJECTED_LOCALLY
-                            },
-                        pingCorrelationId = correlationId,
+                if (correlationId == null) {
+                    entry.model =
+                        entry.model.copy(
+                            hostInfoProbeState = PairedQuicHostInfoProbeState.REJECTED_LOCALLY,
+                            hostInfoCorrelationId = null,
+                            hostInfo = null,
+                        )
+                    handleToClose = failHostInfoLocked(entry, preserveRejectedState = true)
+                } else {
+                    entry.model =
+                        entry.model.copy(
+                            hostInfoProbeState = PairedQuicHostInfoProbeState.ACCEPTED_LOCALLY,
+                            hostInfoCorrelationId = correlationId,
+                            hostInfo = null,
+                        )
+                    val deferred = entry.deferredHostInfo
+                    entry.deferredHostInfo = null
+                    if (deferred != null && !acceptHostInfoLocked(entry, deferred)) {
+                        handleToClose = failHostInfoLocked(entry)
+                    }
+                }
+                rebuildModelLocked(loadFailed = false)
+            }
+        closeHandle(handleToClose)
+        onModelChanged(published)
+    }
+
+    /**
+     * Validate a typed GET_HOST_INFO acknowledgement against this exact READY attempt.
+     *
+     * @param entry Current controller entry.
+     * @param event Runtime event published only after durable authorization persistence.
+     * @return Whether generation, correlation, and cryptographic Host ID all match.
+     */
+    private fun acceptHostInfoLocked(
+        entry: Entry,
+        event: StreamingSessionEvent.HostInfoUpdated,
+    ): Boolean {
+        val responseHostId = event.response.hostId
+        val valid =
+            try {
+                entry.model.connectionState == PairedQuicHostConnectionState.READY &&
+                    entry.handle != null &&
+                    entry.readyGeneration == event.generation &&
+                    entry.model.hostInfoCorrelationId == event.response.correlationId &&
+                    MessageDigest.isEqual(entry.hostId, responseHostId)
+            } finally {
+                Arrays.fill(responseHostId, 0.toByte())
+            }
+        if (valid) {
+            entry.model =
+                entry.model.copy(
+                    hostInfoProbeState = PairedQuicHostInfoProbeState.AUTHENTICATED,
+                    hostInfo = event.response,
+                    failure = null,
+                    transportFailure = null,
+                )
+        }
+        return valid
+    }
+
+    /**
+     * Echo one valid Host PING only through the exact current READY handle.
+     *
+     * <p>A PING coalesced with admission may arrive before the synchronous start call returns its
+     * handle. At most eight such bounded events are deferred. Generation, runtime Host key, and
+     * handle ownership are rechecked before every send. Any local rejection fails the attempt
+     * closed.
+     *
+     * @param entry Controller entry captured by the attempt.
+     * @param attempt Monotonic attempt identifier.
+     * @param event Typed canonical Host PING request.
+     */
+    private fun echoHostPing(
+        entry: Entry,
+        attempt: Long,
+        event: StreamingSessionEvent.HostPingRequest,
+    ) {
+        var handle: StreamingSessionHandle? = null
+        var immediateFailureHandle: StreamingSessionHandle? = null
+        var immediateFailureModel: PairedQuicHostsModel? = null
+        synchronized(lock) {
+            if (!isCurrentLocked(entry, attempt)) {
+                return
+            }
+            val validContext =
+                entry.model.connectionState == PairedQuicHostConnectionState.READY &&
+                    entry.readyGeneration == event.generation &&
+                    entry.model.hostId == event.hostId
+            if (!validContext) {
+                immediateFailureHandle =
+                    failHostInfoLocked(
+                        entry,
+                        failure = PairedQuicHostFailure.CONTROL_PROBE_FAILED,
+                    )
+                immediateFailureModel = rebuildModelLocked(loadFailed = false)
+            } else if (entry.handle == null) {
+                if (entry.deferredHostPings.size >= MAXIMUM_DEFERRED_HOST_PINGS) {
+                    immediateFailureHandle =
+                        failHostInfoLocked(
+                            entry,
+                            failure = PairedQuicHostFailure.CONTROL_PROBE_FAILED,
+                        )
+                    immediateFailureModel = rebuildModelLocked(loadFailed = false)
+                } else {
+                    entry.deferredHostPings.addLast(event)
+                }
+            } else {
+                handle = entry.handle
+            }
+        }
+        if (immediateFailureModel != null) {
+            closeHandle(immediateFailureHandle)
+            onModelChanged(requireNotNull(immediateFailureModel))
+            return
+        }
+        val currentHandle = handle ?: return
+        val token = event.copyToken()
+        val accepted =
+            try {
+                currentHandle.sendPingResponse(event.correlationId, token)
+            } catch (_: RuntimeException) {
+                false
+            } finally {
+                Arrays.fill(token, 0.toByte())
+            }
+        if (accepted) {
+            return
+        }
+
+        var handleToClose: StreamingSessionHandle? = null
+        val published =
+            synchronized(lock) {
+                if (!isCurrentLocked(entry, attempt) ||
+                    entry.handle !== currentHandle ||
+                    entry.readyGeneration != event.generation
+                ) {
+                    return
+                }
+                handleToClose =
+                    failHostInfoLocked(
+                        entry,
+                        failure = PairedQuicHostFailure.CONTROL_PROBE_FAILED,
                     )
                 rebuildModelLocked(loadFailed = false)
             }
+        closeHandle(handleToClose)
         onModelChanged(published)
+    }
+
+    /**
+     * Detach one invalid Host-information attempt and retain a stable FAILED row.
+     *
+     * @param entry Current entry.
+     * @param preserveRejectedState Whether to retain local rejection in the probe sub-state.
+     * @return Detached handle that must close outside [lock].
+     */
+    private fun failHostInfoLocked(
+        entry: Entry,
+        preserveRejectedState: Boolean = false,
+        failure: PairedQuicHostFailure = PairedQuicHostFailure.HOST_INFO_FAILED,
+    ): StreamingSessionHandle? {
+        val handle = entry.handle
+        entry.handle = null
+        entry.readyGeneration = null
+        entry.deferredHostInfo = null
+        entry.deferredHostPings.clear()
+        entry.attempt = nextAttempt++
+        entry.model =
+            entry.model.copy(
+                connectionState = PairedQuicHostConnectionState.FAILED,
+                hostInfoProbeState =
+                    if (preserveRejectedState) {
+                        PairedQuicHostInfoProbeState.REJECTED_LOCALLY
+                    } else {
+                        PairedQuicHostInfoProbeState.NOT_SENT
+                    },
+                hostInfoCorrelationId = null,
+                hostInfo = null,
+                failure = failure,
+                transportFailure = StreamingConnectionFailure.PROTOCOL_FAILED,
+            )
+        return handle
     }
 
     /**
@@ -670,11 +912,15 @@ internal class PairedQuicHostsController(
         failure: PairedQuicHostFailure,
     ) {
         entry.handle = null
+        entry.readyGeneration = null
+        entry.deferredHostInfo = null
+        entry.deferredHostPings.clear()
         entry.model =
             entry.model.copy(
                 connectionState = PairedQuicHostConnectionState.FAILED,
-                pingState = PairedQuicHostPingState.NOT_SENT,
-                pingCorrelationId = null,
+                hostInfoProbeState = PairedQuicHostInfoProbeState.NOT_SENT,
+                hostInfoCorrelationId = null,
+                hostInfo = null,
                 failure = failure,
                 transportFailure = null,
             )
@@ -707,13 +953,17 @@ internal class PairedQuicHostsController(
             entry.attempt = nextAttempt++
             entry.handle?.let(handles::add)
             entry.handle = null
-            entry.pingAttempted = false
+            entry.hostInfoAttempted = false
+            entry.readyGeneration = null
+            entry.deferredHostInfo = null
+            entry.deferredHostPings.clear()
             if (resetModels) {
                 entry.model =
                     entry.model.copy(
                         connectionState = PairedQuicHostConnectionState.NOT_TESTED,
-                        pingState = PairedQuicHostPingState.NOT_SENT,
-                        pingCorrelationId = null,
+                        hostInfoProbeState = PairedQuicHostInfoProbeState.NOT_SENT,
+                        hostInfoCorrelationId = null,
+                        hostInfo = null,
                         failure = null,
                         transportFailure = null,
                     )
@@ -818,5 +1068,6 @@ internal class PairedQuicHostsController(
         }
 
         const val HOST_ID_BYTES = 16
+        const val MAXIMUM_DEFERRED_HOST_PINGS = 8
     }
 }

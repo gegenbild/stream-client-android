@@ -778,7 +778,7 @@
     <string name="pairing_invitation_cancel">Cancel</string>
     <string name="pairing_invitation_done">Done</string>
     <string name="paired_quic_hosts_title">Paired QUIC Hosts</string>
-    <string name="paired_quic_hosts_intro">This tests Sunshine’s authenticated QUIC admission and control channel only. READY does not mean media is playable: Artemis media streaming is not connected yet. After READY, Artemis queues one canonical empty PING probe and reports only whether the local bounded send path accepted it; that is not a Host acknowledgement.</string>
+    <string name="paired_quic_hosts_intro">This tests Sunshine’s authenticated QUIC admission and control channel only. READY does not mean media is playable: Artemis media streaming is not connected yet. After READY, Artemis requests authenticated Host information and displays it only after the correlated response updates durable authorization state.</string>
     <string name="paired_quic_hosts_refresh">Refresh paired Hosts</string>
     <string name="paired_quic_hosts_close">Close</string>
     <string name="paired_quic_hosts_empty">No securely paired QUIC Hosts are stored yet. Complete Sunshine secure pairing first.</string>
@@ -791,10 +791,13 @@
     <string name="paired_quic_hosts_state_starting">Security state: STARTING — authenticating the Host and requesting Streaming admission…</string>
     <string name="paired_quic_hosts_state_ready">Security state: READY — authenticated control channel only. Media streaming is not connected.</string>
     <string name="paired_quic_hosts_state_failed">Security state: FAILED — %1$s</string>
-    <string name="paired_quic_hosts_ping_not_sent">Empty PING control probe: not sent</string>
-    <string name="paired_quic_hosts_ping_waiting">Empty PING control probe: waiting for the READY handle</string>
-    <string name="paired_quic_hosts_ping_accepted">Empty PING control probe: accepted by the local send queue (correlation ID %1$d). This is not a Host acknowledgement.</string>
-    <string name="paired_quic_hosts_ping_rejected">Empty PING control probe: rejected by the local send path. No Host acknowledgement was received.</string>
+    <string name="paired_quic_hosts_ping_not_sent">Authenticated Host information: not requested</string>
+    <string name="paired_quic_hosts_ping_waiting">Authenticated Host information: waiting for the READY handle</string>
+    <string name="paired_quic_hosts_ping_accepted">Authenticated Host information: request accepted by the local send queue (correlation ID %1$d); waiting for the Host response.</string>
+    <string name="paired_quic_hosts_ping_authenticated">Authenticated Host ACK (correlation ID %1$d): %2$s, Sunshine %3$s, configured UDP port %4$d, %5$d of %6$d stream slots available, authorization generation %7$s, visibility %8$s. Authorization state is durably synchronized; the saved network route was not changed.</string>
+    <string name="paired_quic_hosts_visibility_owner_only">owner only</string>
+    <string name="paired_quic_hosts_visibility_shared">shared</string>
+    <string name="paired_quic_hosts_ping_rejected">Authenticated Host information: the local send path rejected the request and the connection failed closed.</string>
     <string name="paired_quic_hosts_test_connection">Test secure connection</string>
     <string name="paired_quic_hosts_retest_connection">Retest secure connection</string>
     <string name="paired_quic_hosts_failure_unknown_host">the durable endpoint disappeared</string>
@@ -803,5 +806,7 @@
     <string name="paired_quic_hosts_failure_start">the authenticated session could not start</string>
     <string name="paired_quic_hosts_failure_session">the authenticated session failed closed</string>
     <string name="paired_quic_hosts_failure_closed">the secure control connection closed</string>
+    <string name="paired_quic_hosts_failure_host_info">authenticated Host information was rejected or failed validation</string>
+    <string name="paired_quic_hosts_failure_control_probe">a valid Host PING could not be echoed and the connection failed closed</string>
     <string name="paired_quic_hosts_pc_view_button">Open paired QUIC Hosts and secure connection probes</string>
 </resources>

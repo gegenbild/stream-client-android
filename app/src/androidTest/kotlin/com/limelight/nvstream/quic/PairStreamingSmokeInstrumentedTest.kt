@@ -36,7 +36,7 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class PairStreamingSmokeInstrumentedTest {
     /**
-     * Pair, reconnect with the durable binding, reach Streaming READY, and exchange an empty PING.
+     * Pair, reconnect, persist authenticated Host information, then exchange an empty PING.
      *
      * <p>The test refuses to touch an existing binding or Keystore alias. When it starts from
      * pristine state, every binding and credential it may create is removed in `finally`, including
@@ -179,19 +179,60 @@ class PairStreamingSmokeInstrumentedTest {
                 (streamingStart as StreamingSessionStartResult.Started).handle
             streamingObserver.awaitReady(hostId)
 
+            val hostInfoCorrelation =
+                streamingHandle.sendControlRequest(
+                    ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
+                    ByteArray(0),
+                )
+            assertNotNull(
+                "READY session rejected an empty GET_HOST_INFO request",
+                hostInfoCorrelation,
+            )
+            assertEquals(
+                "First post-READY request did not use the canonical correlation",
+                FIRST_POST_READY_CORRELATION_ID,
+                hostInfoCorrelation,
+            )
+            val hostInfo =
+                streamingObserver.awaitAuthenticatedHostInfo(
+                    requireNotNull(hostInfoCorrelation),
+                    hostId,
+                )
+            HostSecurityStore(context).use { store ->
+                val updated =
+                    requireNotNull(store.loadByHostId(hostId)) {
+                        "GET_HOST_INFO removed the durable Host binding"
+                    }
+                assertEquals(
+                    "GET_HOST_INFO authorization generation was not persisted",
+                    hostInfo.authorizationGeneration,
+                    updated.observedAuthorizationGeneration,
+                )
+                assertEquals(
+                    "GET_HOST_INFO ACL was not persisted",
+                    hostInfo.aclPermissionBits,
+                    updated.observedAcl,
+                )
+                assertEquals(
+                    "GET_HOST_INFO visibility was not persisted",
+                    hostInfo.instanceVisibility,
+                    updated.instanceVisibility,
+                )
+            }
+
             streamingObserver.armPing()
-            val correlationId =
+            val pingCorrelation =
                 streamingHandle.sendControlRequest(
                     ProtocolV1Bridge.MESSAGE_PING,
                     ByteArray(0),
                 )
-            assertNotNull("READY session rejected an empty PING request", correlationId)
+            assertNotNull("READY session rejected an empty PING request", pingCorrelation)
             assertEquals(
-                "First post-READY request did not use the canonical correlation",
-                FIRST_POST_READY_CORRELATION_ID,
-                correlationId,
+                "PING did not use the next monotonic post-READY correlation",
+                FIRST_POST_READY_CORRELATION_ID + 1,
+                pingCorrelation,
             )
-            streamingObserver.awaitCanonicalPing(requireNotNull(correlationId))
+            streamingObserver.awaitCanonicalPing(requireNotNull(pingCorrelation))
         } catch (failure: Throwable) {
             primaryFailure = failure
             throw failure
@@ -437,16 +478,20 @@ class PairStreamingSmokeInstrumentedTest {
     }
 
     /**
-     * Fragment-safe READY and canonical PING-response observer.
+     * Fragment-safe READY, durable Host-information, and canonical PING-response observer.
      */
     private class StreamingSmokeObserver : StreamingSessionListener {
         private val ready = CountDownLatch(1)
+        private val hostInfoDelivered = CountDownLatch(1)
         private val pingDelivered = CountDownLatch(1)
         private val readySnapshot = AtomicReference<StreamingSessionSnapshot?>()
+        private val hostInfoResponse = AtomicReference<HostInfoResponse?>()
         private val failure = AtomicReference<String?>()
+        private val awaitingHostInfoRawTail = AtomicBoolean(false)
         private val pingArmed = AtomicBoolean(false)
         private val pingResponse = ByteArray(CONTROL_ENVELOPE_BYTES)
         private var pingResponseSize = 0
+        private var nextControlOffset = STREAMING_ADMISSION_RESPONSE_BYTES.toLong()
 
         /**
          * Consume one sanitized runtime event without throwing on its callback thread.
@@ -468,12 +513,28 @@ class PairStreamingSmokeInstrumentedTest {
                                 "Streaming failed: ${event.snapshot.failure}",
                             )
                         StreamingSessionState.CLOSED -> {
+                            if (hostInfoDelivered.count != 0L) {
+                                recordFailure("Streaming closed before GET_HOST_INFO response")
+                            }
                             if (pingDelivered.count != 0L) {
                                 recordFailure("Streaming closed before PING response")
                             }
                         }
                     }
                 }
+
+                is StreamingSessionEvent.HostInfoUpdated -> {
+                    if (!hostInfoResponse.compareAndSet(null, event.response)) {
+                        recordFailure("Streaming published duplicate GET_HOST_INFO updates")
+                    } else {
+                        awaitingHostInfoRawTail.set(true)
+                    }
+                }
+
+                is StreamingSessionEvent.HostPingRequest -> {
+                    recordFailure("Host unexpectedly initiated PING during smoke gate")
+                }
+
                 is StreamingSessionEvent.ControlData -> acceptControlData(event)
             }
         }
@@ -507,6 +568,44 @@ class PairStreamingSmokeInstrumentedTest {
             } finally {
                 Arrays.fill(responseHostId, 0.toByte())
             }
+        }
+
+        /**
+         * Await the typed response after durable persistence and the matching raw callback tail.
+         *
+         * @param expectedCorrelationId Correlation allocated by the production actor.
+         * @param expectedHostId Invitation Host ID.
+         * @return Strict authenticated Host information.
+         */
+        fun awaitAuthenticatedHostInfo(
+            expectedCorrelationId: Long,
+            expectedHostId: ByteArray,
+        ): HostInfoResponse {
+            assertTrue(
+                "Timed out waiting for authenticated GET_HOST_INFO response",
+                hostInfoDelivered.await(HOST_INFO_TIMEOUT_SECONDS, TimeUnit.SECONDS),
+            )
+            failure.get()?.let { throw AssertionError(it) }
+            val response =
+                requireNotNull(hostInfoResponse.get()) {
+                    "GET_HOST_INFO latch completed without a typed response"
+                }
+            assertEquals(
+                "GET_HOST_INFO response correlation mismatch",
+                expectedCorrelationId,
+                response.correlationId,
+            )
+            val responseHostId = response.hostId
+            try {
+                assertArrayEquals(
+                    "GET_HOST_INFO changed the authenticated Host ID",
+                    expectedHostId,
+                    responseHostId,
+                )
+            } finally {
+                Arrays.fill(responseHostId, 0.toByte())
+            }
+            return response
         }
 
         /**
@@ -574,35 +673,39 @@ class PairStreamingSmokeInstrumentedTest {
             val data = event.copyData()
             try {
                 synchronized(this) {
-                    if (!pingArmed.get()) {
-                        recordFailure("Received Control bytes before PING was armed")
-                        return
-                    }
                     if (event.fin) {
-                        recordFailure("Host sent FIN with the PING response")
+                        recordFailure("Host sent unexpected Control FIN")
                         return
                     }
-                    val expectedOffset =
-                        STREAMING_ADMISSION_RESPONSE_BYTES + pingResponseSize
-                    if (event.offset != expectedOffset.toLong()) {
-                        recordFailure("PING response Control offset was not contiguous")
+                    if (event.offset != nextControlOffset) {
+                        recordFailure("Control response offset was not contiguous")
                         return
                     }
                     if (data.isEmpty() ||
-                        data.size > pingResponse.size - pingResponseSize
+                        data.size.toLong() > Long.MAX_VALUE - nextControlOffset
                     ) {
-                        recordFailure("PING response exceeded one canonical envelope")
+                        recordFailure("Control response fragment was invalid")
                         return
                     }
-                    data.copyInto(
-                        pingResponse,
-                        pingResponseSize,
-                        0,
-                        data.size,
-                    )
-                    pingResponseSize += data.size
-                    if (pingResponseSize == pingResponse.size) {
-                        pingDelivered.countDown()
+                    nextControlOffset += data.size
+                    if (awaitingHostInfoRawTail.compareAndSet(true, false)) {
+                        hostInfoDelivered.countDown()
+                    }
+                    if (pingArmed.get()) {
+                        if (data.size > pingResponse.size - pingResponseSize) {
+                            recordFailure("PING response exceeded one canonical envelope")
+                            return
+                        }
+                        data.copyInto(
+                            pingResponse,
+                            pingResponseSize,
+                            0,
+                            data.size,
+                        )
+                        pingResponseSize += data.size
+                        if (pingResponseSize == pingResponse.size) {
+                            pingDelivered.countDown()
+                        }
                     }
                 }
             } finally {
@@ -618,6 +721,7 @@ class PairStreamingSmokeInstrumentedTest {
         private fun recordFailure(description: String) {
             failure.compareAndSet(null, description)
             ready.countDown()
+            hostInfoDelivered.countDown()
             pingDelivered.countDown()
         }
     }
@@ -664,6 +768,7 @@ class PairStreamingSmokeInstrumentedTest {
         const val FIRST_POST_READY_CORRELATION_ID = 3L
         const val PAIRING_TIMEOUT_SECONDS = 20L
         const val STREAMING_TIMEOUT_SECONDS = 20L
+        const val HOST_INFO_TIMEOUT_SECONDS = 10L
         const val PING_TIMEOUT_SECONDS = 10L
         const val MAXIMUM_BASE64_INVITATION_CHARACTERS =
             4 * ((PairingInvitation.MAX_URI_SIZE + 2) / 3)

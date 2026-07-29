@@ -125,7 +125,10 @@ android {
             resValue "string", "app_label_root", "Diana (Root)"
             resValue "string", "app_label_game", "Diana (Game)"
 
-            minifyEnabled true
+            // Instrumentation shares the target APK's Kotlin runtime. Keep debug unshrunk so
+            // test-only calls to Kotlin facade classes cannot be subtracted from the test APK
+            // after R8 removes them from the target.
+            minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         release {

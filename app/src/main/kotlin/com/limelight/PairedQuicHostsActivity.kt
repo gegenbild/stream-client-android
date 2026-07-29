@@ -10,13 +10,14 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import com.limelight.nvstream.quic.HostSecurityBinding
 
 /**
  * Displays durable paired QUIC endpoints and runs an authenticated control-channel probe.
  *
- * <p>This Activity does not start media streaming. READY means only that protocol-v1 Streaming
- * admission succeeded and the authenticated control transport accepted one canonical empty PING
- * request for local queuing.
+ * <p>This Activity does not start media streaming. READY means protocol-v1 Streaming admission
+ * succeeded. Authenticated Host metadata is shown only after a correlated GET_HOST_INFO response
+ * updated the durable authorization observation.
  */
 class PairedQuicHostsActivity : AppCompatActivity() {
     private lateinit var hostContainer: LinearLayout
@@ -166,7 +167,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         row.findViewById<TextView>(R.id.paired_quic_host_state).text =
             connectionStateText(host)
         row.findViewById<TextView>(R.id.paired_quic_host_ping).text =
-            pingStateText(host)
+            hostInfoProbeText(host)
 
         val testButton =
             row.findViewById<Button>(R.id.paired_quic_host_test_connection)
@@ -213,14 +214,14 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         }
 
     /**
-     * Render the local canonical PING queue disposition.
+     * Render the authenticated Host-information probe disposition.
      *
      * @param host Host presentation model.
      * @return Localized probe text.
      */
-    private fun pingStateText(host: PairedQuicHostModel): String =
-        when (host.pingState) {
-            PairedQuicHostPingState.NOT_SENT -> {
+    private fun hostInfoProbeText(host: PairedQuicHostModel): String =
+        when (host.hostInfoProbeState) {
+            PairedQuicHostInfoProbeState.NOT_SENT -> {
                 getString(
                     if (host.connectionState == PairedQuicHostConnectionState.READY) {
                         R.string.paired_quic_hosts_ping_waiting
@@ -230,14 +231,35 @@ class PairedQuicHostsActivity : AppCompatActivity() {
                 )
             }
 
-            PairedQuicHostPingState.ACCEPTED_LOCALLY -> {
+            PairedQuicHostInfoProbeState.ACCEPTED_LOCALLY -> {
                 getString(
                     R.string.paired_quic_hosts_ping_accepted,
-                    requireNotNull(host.pingCorrelationId),
+                    requireNotNull(host.hostInfoCorrelationId),
                 )
             }
 
-            PairedQuicHostPingState.REJECTED_LOCALLY -> {
+            PairedQuicHostInfoProbeState.AUTHENTICATED -> {
+                val info = requireNotNull(host.hostInfo)
+                getString(
+                    R.string.paired_quic_hosts_ping_authenticated,
+                    requireNotNull(host.hostInfoCorrelationId),
+                    info.displayName,
+                    info.softwareVersion,
+                    info.configuredQuicPort,
+                    info.availableStreamSessionSlots,
+                    info.maximumActiveStreamSessions,
+                    java.lang.Long.toUnsignedString(info.authorizationGeneration),
+                    if (info.instanceVisibility ==
+                        HostSecurityBinding.VISIBILITY_SHARED
+                    ) {
+                        getString(R.string.paired_quic_hosts_visibility_shared)
+                    } else {
+                        getString(R.string.paired_quic_hosts_visibility_owner_only)
+                    },
+                )
+            }
+
+            PairedQuicHostInfoProbeState.REJECTED_LOCALLY -> {
                 getString(R.string.paired_quic_hosts_ping_rejected)
             }
         }
@@ -273,6 +295,14 @@ class PairedQuicHostsActivity : AppCompatActivity() {
 
             PairedQuicHostFailure.SESSION_CLOSED -> {
                 getString(R.string.paired_quic_hosts_failure_closed)
+            }
+
+            PairedQuicHostFailure.HOST_INFO_FAILED -> {
+                getString(R.string.paired_quic_hosts_failure_host_info)
+            }
+
+            PairedQuicHostFailure.CONTROL_PROBE_FAILED -> {
+                getString(R.string.paired_quic_hosts_failure_control_probe)
             }
 
             null -> {

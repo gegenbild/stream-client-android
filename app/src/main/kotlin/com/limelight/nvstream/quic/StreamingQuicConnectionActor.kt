@@ -278,6 +278,14 @@ interface StreamingControlCodec {
         correlationId: Long,
         token: ByteArray,
     ): ByteArray
+
+    /**
+     * Decode one complete successful GET_HOST_INFO response.
+     *
+     * @param responseFrame Exact preface-free response envelope and payload.
+     * @return Strict immutable Host information.
+     */
+    fun decodeHostInfoResponse(responseFrame: ByteArray): HostInfoResponse = ProtocolV1Bridge.decodePostReadyHostInfoResponse(responseFrame)
 }
 
 /**
@@ -303,6 +311,30 @@ class NativeStreamingControlCodec : StreamingControlCodec {
             correlationId,
             token,
         )
+
+    override fun decodeHostInfoResponse(responseFrame: ByteArray): HostInfoResponse =
+        ProtocolV1Bridge.decodePostReadyHostInfoResponse(responseFrame)
+}
+
+/**
+ * Atomic durable boundary for one authenticated Host authorization observation.
+ */
+fun interface ObservedAuthorizationUpdater {
+    /**
+     * Persist a current Host authorization snapshot without permitting unsigned rollback.
+     *
+     * @param hostId Exact authenticated 16-byte Host ID.
+     * @param generation Nonzero unsigned authorization generation bits.
+     * @param acl Defined Actor ACL permission bits.
+     * @param visibility Owner-only or shared instance visibility.
+     * @return Complete durable binding after the transaction commits.
+     */
+    fun update(
+        hostId: ByteArray,
+        generation: Long,
+        acl: Long,
+        visibility: Int,
+    ): HostSecurityBinding
 }
 
 /**
@@ -382,6 +414,40 @@ sealed class StreamingConnectionEvent {
     }
 
     /**
+     * A successful GET_HOST_INFO response committed its authorization observation durably.
+     *
+     * @property generation Process-local transport generation.
+     * @property response Strict authenticated Host information including request correlation.
+     */
+    class HostInfoUpdated(
+        val generation: Long,
+        val response: HostInfoResponse,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * One canonical Host-initiated PING request in the Host correlation namespace.
+     *
+     * @property generation Process-local transport generation.
+     * @property correlationId Nonzero Host request correlation.
+     * @constructor Defensively retain the optional PING token.
+     * @param token Empty or 1-32 byte token to echo with [sendPingResponse].
+     */
+    class HostPingRequest internal constructor(
+        val generation: Long,
+        val correlationId: Long,
+        token: ByteArray,
+    ) : StreamingConnectionEvent() {
+        private val retainedToken = token.clone()
+
+        /**
+         * Copy the token that must be echoed in the response.
+         *
+         * @return Independently owned token bytes.
+         */
+        fun copyToken(): ByteArray = retainedToken.clone()
+    }
+
+    /**
      * Both Control-stream directions and the native connection closed normally.
      *
      * @property generation Process-local transport generation.
@@ -438,6 +504,7 @@ fun interface StreamingConnectionListener {
  * @param transportFactory Instance transport factory.
  * @param admissionCodec Shared protocol codec.
  * @param controlCodec Shared post-READY Control-frame codec.
+ * @param authorizationUpdater Atomic durable authorization-observation updater.
  * @param actorQueueCapacity Maximum queued actor tasks.
  * @param connectionTimeoutMillis Deadline from start until a TLS handshake event is accepted.
  * @param admissionTimeoutMillis Deadline after TLS completion.
@@ -454,6 +521,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         QuicTransportFactory { NativeQuicTransport(it) },
     private val admissionCodec: StreamingAdmissionCodec = NativeStreamingAdmissionCodec(),
     private val controlCodec: StreamingControlCodec = NativeStreamingControlCodec(),
+    private val authorizationUpdater: ObservedAuthorizationUpdater =
+        unavailableAuthorizationUpdater,
     actorQueueCapacity: Int = DEFAULT_ACTOR_QUEUE_CAPACITY,
     private val connectionTimeoutMillis: Long = DEFAULT_CONNECTION_TIMEOUT_MILLIS,
     private val admissionTimeoutMillis: Long = DEFAULT_ADMISSION_TIMEOUT_MILLIS,
@@ -532,12 +601,16 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
      *
      * @property tag Transport completion tag independent of protocol correlation IDs.
      * @property correlationId Protocol request correlation ID, or `null` for FIN.
+     * @property messageType Protocol request type, or `null` for a response or FIN.
+     * @property expectsResponse Whether correlation ownership survives native send completion.
      * @property bytes Complete encoded frame, empty only for FIN.
      * @property fin Whether this write closes the local Control-stream direction.
      */
     private class PendingOutboundSend(
         val tag: Long,
         val correlationId: Long?,
+        val messageType: Int?,
+        val expectsResponse: Boolean,
         val bytes: ByteArray,
         val fin: Boolean,
     )
@@ -561,8 +634,14 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     private var responseSize = 0
     private var nextControlOffset = STREAMING_RESPONSE_BYTES.toLong()
     private var controlFinReceived = false
+    private var controlAssembler: StreamingControlFrameAssembler? = null
+    private var admittedHostCapabilities: Long? = null
     private var proofSendCompleted = false
     private val outboundSends = LinkedHashMap<Long, PendingOutboundSend>()
+    private val pendingResponses = LinkedHashMap<Long, Int>()
+    private val pendingHostPings = LinkedHashMap<Long, ByteArray>()
+    private var hasHostRequestCorrelation = false
+    private var lastHostRequestCorrelation = 0L
     private var pendingOutboundBytes = 0
     private var nextControlTag = FIRST_CONTROL_SEND_TAG
     private var nextCorrelationId = FIRST_CONTROL_CORRELATION_ID
@@ -664,7 +743,13 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                         }
                     encoded = frame
                     if (!canAcceptOutboundLocked() ||
-                        !reserveOutboundLocked(frame, allocatedCorrelationId, false)
+                        !reserveOutboundLocked(
+                            frame,
+                            allocatedCorrelationId,
+                            messageType,
+                            expectsResponse = true,
+                            fin = false,
+                        )
                     ) {
                         return null
                     }
@@ -706,6 +791,10 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 if (outboundApiCallInProgress || !canAcceptOutboundLocked()) {
                     return false
                 }
+                val expectedToken = pendingHostPings[correlationId] ?: return false
+                if (!MessageDigest.isEqual(expectedToken, tokenCopy)) {
+                    return false
+                }
                 outboundApiCallInProgress = true
                 try {
                     val frame =
@@ -718,7 +807,13 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                         }
                     encoded = frame
                     if (!canAcceptOutboundLocked() ||
-                        !reserveOutboundLocked(frame, correlationId, false)
+                        !reserveOutboundLocked(
+                            frame,
+                            correlationId,
+                            messageType = null,
+                            expectsResponse = false,
+                            fin = false,
+                        )
                     ) {
                         return false
                     }
@@ -726,6 +821,11 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                     if (!submitActor { submitOutboundOnActor(tag) }) {
                         discardOutboundLocked(tag)
                     } else {
+                        val consumedToken = pendingHostPings.remove(correlationId)
+                        check(consumedToken === expectedToken) {
+                            "Host PING correlation ownership changed"
+                        }
+                        Arrays.fill(consumedToken, 0.toByte())
                         encoded = null
                         accepted = true
                     }
@@ -760,7 +860,14 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             outboundApiCallInProgress = true
             try {
                 val frame = ByteArray(0)
-                if (!reserveOutboundLocked(frame, null, true)) {
+                if (!reserveOutboundLocked(
+                        frame,
+                        correlationId = null,
+                        messageType = null,
+                        expectsResponse = false,
+                        fin = true,
+                    )
+                ) {
                     return false
                 }
                 localFinRequested = true
@@ -1138,6 +1245,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 closeOnActor()
                 return false
             }
+            admittedHostCapabilities = response.capabilityBits
             state = State.READY
             admissionTimeout?.cancel(false)
             admissionTimeout = null
@@ -1205,10 +1313,35 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             return
         }
 
-        val promotedData = bytes.copyOfRange(startIndex, bytes.size)
+        val promotedData =
+            if (startIndex == 0) {
+                bytes
+            } else {
+                bytes.copyOfRange(startIndex, bytes.size)
+            }
         try {
+            val assembler =
+                checkNotNull(controlAssembler) {
+                    "Control assembler is unavailable after READY"
+                }
+            assembler.accept(offset, promotedData, fin) {
+                _,
+                envelope,
+                frame,
+                ->
+                handleControlFrame(envelope, frame)
+            }
             nextControlOffset += dataSize
             controlFinReceived = fin
+            if (fin) {
+                val unanswered =
+                    synchronized(terminalPublicationLock) {
+                        pendingResponses.isNotEmpty()
+                    }
+                check(!unanswered) {
+                    "Host closed Control with unanswered Client requests"
+                }
+            }
             if (!publishIfOpen(
                     StreamingConnectionEvent.ControlData(
                         transport.generation,
@@ -1231,9 +1364,195 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 fail(StreamingConnectionFailure.PROTOCOL_FAILED, failure)
             }
         } finally {
-            Arrays.fill(promotedData, 0.toByte())
+            if (promotedData !== bytes) {
+                Arrays.fill(promotedData, 0.toByte())
+            }
         }
     }
+
+    /**
+     * Match and consume one complete successful Host response.
+     *
+     * <p>Correlation ownership survives native send completion. GET_HOST_INFO is decoded by the
+     * shared strict schema, checked against the authenticated admission, committed to the durable
+     * authorization store, and only then published as a typed acknowledgement. Other correlated
+     * successful responses remain available as complete raw Control frames for their future
+     * message-specific coordinators.
+     *
+     * @param envelope Strict successful response envelope.
+     * @param frame Complete preface-free response frame.
+     */
+    private fun handleControlFrame(
+        envelope: StreamingControlEnvelope,
+        frame: ByteArray,
+    ) {
+        if (envelope.isRequest) {
+            check(envelope.messageType == ProtocolV1Bridge.MESSAGE_PING) {
+                "Host sent an unsupported Control request"
+            }
+            val token = decodePingToken(envelope, frame)
+            try {
+                synchronized(terminalPublicationLock) {
+                    check(pendingHostPings.size < MAX_PENDING_HOST_PINGS) {
+                        "Too many unanswered Host PING requests"
+                    }
+                    check(
+                        !hasHostRequestCorrelation ||
+                            java.lang.Long.compareUnsigned(
+                                envelope.correlationId,
+                                lastHostRequestCorrelation,
+                            ) > 0,
+                    ) {
+                        "Host request correlation is duplicate or not monotonic"
+                    }
+                    pendingHostPings[envelope.correlationId] = token.clone()
+                    lastHostRequestCorrelation = envelope.correlationId
+                    hasHostRequestCorrelation = true
+                }
+                check(
+                    publishIfOpen(
+                        StreamingConnectionEvent.HostPingRequest(
+                            transport.generation,
+                            envelope.correlationId,
+                            token,
+                        ),
+                    ),
+                ) {
+                    "Host PING request lost its open actor"
+                }
+            } finally {
+                Arrays.fill(token, 0.toByte())
+            }
+            return
+        }
+        check(envelope.isSuccessfulResponse) {
+            "Host sent an unexpected notification or error response"
+        }
+        val expectedMessageType =
+            synchronized(terminalPublicationLock) {
+                pendingResponses[envelope.correlationId]
+            }
+        check(expectedMessageType == envelope.messageType) {
+            "Control response has an unknown, duplicate, or mismatched correlation"
+        }
+
+        if (envelope.messageType == ProtocolV1Bridge.MESSAGE_GET_HOST_INFO) {
+            val response = controlCodec.decodeHostInfoResponse(frame)
+            check(response.correlationId == envelope.correlationId) {
+                "GET_HOST_INFO decoders disagree about correlation"
+            }
+            val responseHostId = response.hostId
+            try {
+                check(MessageDigest.isEqual(binding.hostId, responseHostId)) {
+                    "GET_HOST_INFO Host ID does not match the authenticated binding"
+                }
+                check(response.capabilityBits == admittedHostCapabilities) {
+                    "GET_HOST_INFO capabilities changed after authenticated admission"
+                }
+                val updated =
+                    authorizationUpdater.update(
+                        responseHostId,
+                        response.authorizationGeneration,
+                        response.aclPermissionBits,
+                        response.instanceVisibility,
+                    )
+                val updatedHostId = updated.hostId
+                try {
+                    check(
+                        MessageDigest.isEqual(responseHostId, updatedHostId) &&
+                            updated.observedAuthorizationGeneration ==
+                            response.authorizationGeneration &&
+                            updated.observedAcl == response.aclPermissionBits &&
+                            updated.instanceVisibility == response.instanceVisibility,
+                    ) {
+                        "Durable authorization update returned a different Host snapshot"
+                    }
+                } finally {
+                    Arrays.fill(updatedHostId, 0.toByte())
+                }
+            } finally {
+                Arrays.fill(responseHostId, 0.toByte())
+            }
+            synchronized(terminalPublicationLock) {
+                check(pendingResponses.remove(envelope.correlationId) == envelope.messageType) {
+                    "GET_HOST_INFO correlation ownership changed during persistence"
+                }
+            }
+            check(
+                publishIfOpen(
+                    StreamingConnectionEvent.HostInfoUpdated(
+                        transport.generation,
+                        response,
+                    ),
+                ),
+            ) {
+                "GET_HOST_INFO acknowledgement lost its open actor"
+            }
+            return
+        }
+
+        synchronized(terminalPublicationLock) {
+            check(pendingResponses.remove(envelope.correlationId) == envelope.messageType) {
+                "Control response correlation ownership changed"
+            }
+        }
+    }
+
+    /**
+     * Decode the complete canonical PING request payload.
+     *
+     * @param envelope Validated request envelope.
+     * @param frame Complete request frame.
+     * @return Empty or independently owned 1-32 byte token.
+     */
+    private fun decodePingToken(
+        envelope: StreamingControlEnvelope,
+        frame: ByteArray,
+    ): ByteArray {
+        check(frame.size == CONTROL_MESSAGE_ENVELOPE_BYTES + envelope.payloadLength) {
+            "PING frame length does not match its envelope"
+        }
+        if (envelope.payloadLength == 0) {
+            return ByteArray(0)
+        }
+        check(
+            envelope.payloadLength in (CONTROL_TLV_HEADER_BYTES + 1)..(CONTROL_TLV_HEADER_BYTES + MAXIMUM_PING_TOKEN_BYTES),
+        ) {
+            "PING token payload is outside protocol limits"
+        }
+        val payloadOffset = CONTROL_MESSAGE_ENVELOPE_BYTES
+        val fieldId = readUnsignedShort(frame, payloadOffset)
+        val fieldFlags = readUnsignedShort(frame, payloadOffset + 2)
+        val fieldLength = readInt(frame, payloadOffset + 4)
+        check(
+            fieldId == PING_TOKEN_FIELD_ID &&
+                fieldFlags == 0 &&
+                fieldLength in 1..MAXIMUM_PING_TOKEN_BYTES &&
+                CONTROL_TLV_HEADER_BYTES + fieldLength == envelope.payloadLength,
+        ) {
+            "PING token field is not canonical"
+        }
+        return frame.copyOfRange(
+            payloadOffset + CONTROL_TLV_HEADER_BYTES,
+            frame.size,
+        )
+    }
+
+    private fun readUnsignedShort(
+        bytes: ByteArray,
+        offset: Int,
+    ): Int =
+        ((bytes[offset].toInt() and 0xff) shl 8) or
+            (bytes[offset + 1].toInt() and 0xff)
+
+    private fun readInt(
+        bytes: ByteArray,
+        offset: Int,
+    ): Int =
+        ((bytes[offset].toInt() and 0xff) shl 24) or
+            ((bytes[offset + 1].toInt() and 0xff) shl 16) or
+            ((bytes[offset + 2].toInt() and 0xff) shl 8) or
+            (bytes[offset + 3].toInt() and 0xff)
 
     /**
      * Test whether the public non-blocking send boundary may reserve another write.
@@ -1297,19 +1616,28 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
      *
      * @param bytes Actor-owned encoded bytes, empty only for FIN.
      * @param correlationId Protocol correlation ID, or `null` for FIN.
+     * @param messageType Protocol request type, or `null` for response/FIN.
+     * @param expectsResponse Whether to reserve response correlation ownership.
      * @param fin Whether the write closes the local stream direction.
      * @return Whether count, byte, and tag bounds admitted the write.
      */
     private fun reserveOutboundLocked(
         bytes: ByteArray,
         correlationId: Long?,
+        messageType: Int?,
+        expectsResponse: Boolean,
         fin: Boolean,
     ): Boolean {
         val invalidFrame =
             if (fin) {
-                bytes.isNotEmpty() || correlationId != null
+                bytes.isNotEmpty() ||
+                    correlationId != null ||
+                    messageType != null ||
+                    expectsResponse
             } else {
                 correlationId == null ||
+                    (expectsResponse && messageType == null) ||
+                    (!expectsResponse && messageType != null) ||
                     bytes.size < CONTROL_MESSAGE_ENVELOPE_BYTES ||
                     negotiatedMaximumControlPayload !in
                     (1..MAXIMUM_PROTOCOL_CONTROL_PAYLOAD_BYTES) ||
@@ -1318,6 +1646,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             }
         if (invalidFrame ||
             outboundSends.size >= MAX_PENDING_OUTBOUND_SENDS ||
+            (expectsResponse && pendingResponses.size >= MAX_PENDING_RESPONSES) ||
+            (expectsResponse && pendingResponses.containsKey(correlationId)) ||
             bytes.size > MAX_PENDING_OUTBOUND_BYTES - pendingOutboundBytes ||
             (bytes.isEmpty() && !fin)
         ) {
@@ -1328,9 +1658,14 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             PendingOutboundSend(
                 tag,
                 correlationId,
+                messageType,
+                expectsResponse,
                 bytes,
                 fin,
             )
+        if (expectsResponse) {
+            pendingResponses[requireNotNull(correlationId)] = requireNotNull(messageType)
+        }
         pendingOutboundBytes += bytes.size
         return true
     }
@@ -1416,10 +1751,21 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
      * Release and overwrite one exact pending write.
      *
      * @param tag Transport completion tag.
+     * @param discardResponse Whether an unanswered request loses correlation ownership.
      * @return Removed write, or `null` for an unknown or already-completed tag.
      */
-    private fun discardOutboundLocked(tag: Long): PendingOutboundSend? {
+    private fun discardOutboundLocked(
+        tag: Long,
+        discardResponse: Boolean = true,
+    ): PendingOutboundSend? {
         val pending = outboundSends.remove(tag) ?: return null
+        if (discardResponse && pending.expectsResponse) {
+            val correlationId = requireNotNull(pending.correlationId)
+            val messageType = requireNotNull(pending.messageType)
+            if (pendingResponses[correlationId] == messageType) {
+                pendingResponses.remove(correlationId)
+            }
+        }
         pendingOutboundBytes -= pending.bytes.size
         check(pendingOutboundBytes >= 0) {
             "Streaming outbound byte budget underflow"
@@ -1436,6 +1782,11 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             Arrays.fill(pending.bytes, 0.toByte())
         }
         outboundSends.clear()
+        pendingResponses.clear()
+        for (token in pendingHostPings.values) {
+            Arrays.fill(token, 0.toByte())
+        }
+        pendingHostPings.clear()
         pendingOutboundBytes = 0
         outboundApiReady = false
         negotiatedMaximumControlPayload = 0
@@ -1456,7 +1807,10 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
 
         val pending =
             synchronized(terminalPublicationLock) {
-                discardOutboundLocked(event.tag)
+                discardOutboundLocked(
+                    event.tag,
+                    discardResponse = event.status != QuicNativeStatus.SUCCESS,
+                )
             }
         if (pending == null ||
             event.status != QuicNativeStatus.SUCCESS ||
@@ -1513,7 +1867,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                         NativeCloseDisposition.FAILED
                     }
                 }
-        }
+            }
         when (disposition) {
             NativeCloseDisposition.IGNORE -> Unit
             NativeCloseDisposition.GRACEFUL_CLOSED -> finishGracefulClose()
@@ -1704,6 +2058,9 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         }
         Arrays.fill(responseBytes, 0.toByte())
         Arrays.fill(softwareVersion, 0.toByte())
+        controlAssembler?.clear()
+        controlAssembler = null
+        admittedHostCapabilities = null
         synchronized(terminalPublicationLock) {
             clearOutboundLocked()
         }
@@ -1782,6 +2139,11 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 if (event is StreamingConnectionEvent.Ready) {
                     negotiatedMaximumControlPayload =
                         event.response.maximumControlPayload
+                    controlAssembler =
+                        StreamingControlFrameAssembler(
+                            STREAMING_RESPONSE_BYTES.toLong(),
+                            negotiatedMaximumControlPayload,
+                        )
                     outboundApiReady = true
                 }
                 listener.onEvent(event)
@@ -1933,8 +2295,13 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         const val FIRST_CONTROL_CORRELATION_ID = 3L
         const val EXHAUSTED_CONTROL_CORRELATION_ID = 0L
         const val MAX_PENDING_OUTBOUND_SENDS = 8
+        const val MAX_PENDING_RESPONSES = 8
+        const val MAX_PENDING_HOST_PINGS = 8
         const val MAX_PENDING_OUTBOUND_BYTES = 256 * 1024
         const val CONTROL_MESSAGE_ENVELOPE_BYTES = 24
+        const val CONTROL_TLV_HEADER_BYTES = 8
+        const val PING_TOKEN_FIELD_ID = 1
+        const val MAXIMUM_PING_TOKEN_BYTES = 32
         const val MAXIMUM_PROTOCOL_CONTROL_PAYLOAD_BYTES = 65_536
         const val NORMAL_CLOSE_CODE = 0x1000L
         const val PROTOCOL_VIOLATION_CODE = 0x1001L
@@ -1947,6 +2314,13 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 Thread(it, "quic-admission-deadlines").apply {
                     isDaemon = true
                 }
+            }
+
+        val unavailableAuthorizationUpdater =
+            ObservedAuthorizationUpdater { _, _, _, _ ->
+                throw IllegalStateException(
+                    "Durable authorization updater is unavailable",
+                )
             }
     }
 

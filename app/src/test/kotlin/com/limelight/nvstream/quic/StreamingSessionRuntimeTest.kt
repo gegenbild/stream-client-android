@@ -147,6 +147,48 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
+     * Verifies typed persisted Host information and Host PING requests retain generation,
+     * cryptographic Host key, and defensive token ownership through the runtime mailbox.
+     */
+    @Test
+    fun typedControlEventsForwardOnlyForCurrentReadyGeneration() {
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime = runtime(MutableBindingLookup(testBinding()), factory)
+        try {
+            val result =
+                runtime.startStreamingSession(
+                    request(),
+                    StreamingSessionListener(events::add),
+                )
+            startedHandle(result)
+            val actor = factory.actors.single()
+            actor.ready(admissionResponse())
+            val response = hostInfoResponse()
+            actor.hostInfo(response)
+            val token = byteArrayOf(9, 8, 7)
+            actor.hostPing(11, token)
+            token.fill(0)
+
+            assertEquals(4, events.size)
+            val hostInfo = events[2] as StreamingSessionEvent.HostInfoUpdated
+            assertEquals(HOST_ID_TEXT, hostInfo.hostId)
+            assertEquals(41L, hostInfo.generation)
+            assertSame(response, hostInfo.response)
+            val ping = events[3] as StreamingSessionEvent.HostPingRequest
+            assertEquals(HOST_ID_TEXT, ping.hostId)
+            assertEquals(41L, ping.generation)
+            assertEquals(11L, ping.correlationId)
+            assertArrayEquals(byteArrayOf(9, 8, 7), ping.copyToken())
+
+            actor.hostInfo(response, generation = 42)
+            assertEquals(4, events.size)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
      * Verifies the public handle routes non-blocking Control writes only to its exact current READY
      * actor and defensively owns every caller array.
      */
@@ -1050,6 +1092,26 @@ class StreamingSessionRuntimeTest {
         fun closed() {
             listener.onEvent(StreamingConnectionEvent.Closed(41))
         }
+
+        fun hostInfo(
+            response: HostInfoResponse,
+            generation: Long = 41,
+        ) {
+            listener.onEvent(StreamingConnectionEvent.HostInfoUpdated(generation, response))
+        }
+
+        fun hostPing(
+            correlationId: Long,
+            token: ByteArray,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.HostPingRequest(
+                    41,
+                    correlationId,
+                    token,
+                ),
+            )
+        }
     }
 
     private class RejectingCallbackExecutor(
@@ -1131,6 +1193,21 @@ class StreamingSessionRuntimeTest {
                 HOST_ID,
                 65_536,
                 16_777_216,
+            )
+
+        fun hostInfoResponse(): HostInfoResponse =
+            HostInfoResponse(
+                3,
+                HOST_ID,
+                "Sunshine test".toByteArray(),
+                "2026.7.30".toByteArray(),
+                47989,
+                0x3f,
+                8,
+                5,
+                0x7f,
+                2,
+                HostSecurityBinding.VISIBILITY_SHARED,
             )
 
         fun startedHandle(result: StreamingSessionStartResult): StreamingSessionHandle {

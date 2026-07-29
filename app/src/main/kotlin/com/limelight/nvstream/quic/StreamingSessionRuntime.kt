@@ -155,6 +155,44 @@ sealed class StreamingSessionEvent {
             Arrays.fill(retainedData, 0.toByte())
         }
     }
+
+    /**
+     * Authenticated GET_HOST_INFO metadata whose authorization observation is durably committed.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property response Strict Host response including the echoed request correlation.
+     */
+    class HostInfoUpdated(
+        val hostId: String,
+        val generation: Long,
+        val response: HostInfoResponse,
+    ) : StreamingSessionEvent()
+
+    /**
+     * Canonical Host-initiated PING request awaiting an application echo response.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property correlationId Nonzero Host request correlation.
+     * @constructor Defensively retain the optional token.
+     * @param token Empty or 1-32 byte token.
+     */
+    class HostPingRequest internal constructor(
+        val hostId: String,
+        val generation: Long,
+        val correlationId: Long,
+        token: ByteArray,
+    ) : StreamingSessionEvent() {
+        private val retainedToken = token.clone()
+
+        /**
+         * Copy the token to echo through [StreamingSessionHandle.sendPingResponse].
+         *
+         * @return Independently owned token.
+         */
+        fun copyToken(): ByteArray = retainedToken.clone()
+    }
 }
 
 /**
@@ -670,6 +708,38 @@ internal class StreamingSessionRuntime(
                             )
                         } finally {
                             Arrays.fill(data, 0.toByte())
+                        }
+                    }
+
+                    is StreamingConnectionEvent.HostInfoUpdated -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.HostInfoUpdated(
+                            session.key,
+                            event.generation,
+                            event.response,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.HostPingRequest -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        val token = event.copyToken()
+                        try {
+                            StreamingSessionEvent.HostPingRequest(
+                                session.key,
+                                event.generation,
+                                event.correlationId,
+                                token,
+                            )
+                        } finally {
+                            Arrays.fill(token, 0.toByte())
                         }
                     }
 
