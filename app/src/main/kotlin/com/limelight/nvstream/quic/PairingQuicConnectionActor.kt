@@ -144,11 +144,18 @@ interface PairingSecurityPersistence {
     ): ClientCredential
 
     /**
-     * Atomically activate a complete Pairing response.
+     * Atomically activate an exact security binding and its selected reconnect endpoint.
      *
-     * @param binding Complete durable binding.
+     * <p>For an existing exact binding, callers must first authenticate a changed routing cache
+     * through pinned Host-identity TLS. Endpoint changes never alter security binding fields.
+     *
+     * @param binding New Pair response binding or exact existing durable binding.
+     * @param endpoint Canonical route and QUIC port used by this Pairing transaction.
      */
-    fun activate(binding: HostSecurityBinding)
+    fun activate(
+        binding: HostSecurityBinding,
+        endpoint: PairedHostEndpoint,
+    )
 
     /**
      * Delete a candidate unless durable state already references its alias.
@@ -193,10 +200,13 @@ class AndroidPairingSecurityPersistence(
             credentialManager.getOrCreate(hostId, hostIdentity)
         }
 
-    override fun activate(binding: HostSecurityBinding) {
+    override fun activate(
+        binding: HostSecurityBinding,
+        endpoint: PairedHostEndpoint,
+    ) {
         synchronized(lifecycleLock) {
             credentialManager.load(binding)
-            store.activatePairing(binding)
+            store.activatePairing(binding, endpoint)
         }
     }
 
@@ -497,7 +507,7 @@ enum class PairingConnectionFailure {
     /** The actor, request codec, or native transport could not start. */
     START_FAILED,
 
-    /** Native handshake material violated the invitation Host Identity contract. */
+    /** Native handshake material violated the invitation or durable Host Identity contract. */
     HANDSHAKE_FAILED,
 
     /** Keystore signing or proof encoding failed, timed out, or was rejected. */
@@ -568,12 +578,18 @@ fun interface PairingConnectionListener {
  *
  * <p>Construction transfers ownership of [invitation] after the constructor returns successfully.
  * All mutable protocol state is confined to one bounded executor. The actor reserves the exact
- * Host tuple, checks durable state, and creates its deterministic credential before starting the
- * network. Native callbacks only copy events into the actor, and Pairing proof work runs outside
- * the actor. A success is published only after the exact 153-byte reverse response has ended,
- * stream-zero send completion succeeded, and [PairingSecurityPersistence.activate] returned.
+ * Host tuple, checks durable state, and creates a deterministic credential for an unpaired Host
+ * before starting the network. Native callbacks only copy events into the actor, and Pairing proof
+ * work runs outside the actor. A new binding succeeds only after the exact 153-byte reverse
+ * response has ended, stream-zero send completion succeeded, and
+ * [PairingSecurityPersistence.activate] returned. An existing endpoint refresh sends no Pair
+ * messages and succeeds only after pinned Pair-ALPN TLS plus atomic routing-cache activation. It
+ * is published with `recoveredExisting=false` because network I/O was required.
  *
- * @param routeHost Untrusted DNS name or numeric route selected for this invitation.
+ * @param routeHost DNS name or numeric route selected for this transaction.
+ * @param routePort QUIC UDP port selected with [routeHost].
+ * @param authenticateExistingEndpoint Whether a previously paired Host must authenticate the
+ * selected endpoint with pinned Pair-ALPN TLS before its routing cache is refreshed.
  * @param invitation Validated invitation whose secret ownership transfers to this actor.
  * @param clientNameUtf8 Nonempty valid UTF-8 display name of at most 64 bytes.
  * @param persistence Coordinated durable store and Android Keystore boundary.
@@ -589,7 +605,9 @@ fun interface PairingConnectionListener {
 class PairingQuicConnectionActor
     @JvmOverloads
     constructor(
-        private val routeHost: String,
+        routeHost: String,
+        routePort: Int,
+        private val authenticateExistingEndpoint: Boolean,
         private val invitation: PairingInvitation,
         clientNameUtf8: ByteArray,
         private val persistence: PairingSecurityPersistence,
@@ -664,6 +682,9 @@ class PairingQuicConnectionActor
         private val clientName = clientNameUtf8.clone()
         private val hostId = invitation.hostId
         private val hostIdentity = invitation.hostIdentity
+        private val selectedEndpoint = PairedHostEndpoint(hostId, routeHost, routePort)
+        private val routeHost = selectedEndpoint.routeHost
+        private val routePort = selectedEndpoint.quicPort
         private val executor: ThreadPoolExecutor
         private val transportRef = AtomicReference<QuicTransport?>()
         private val startRequested = AtomicBoolean(false)
@@ -673,6 +694,7 @@ class PairingQuicConnectionActor
         private var state = State.NEW
         private var reservation: PairingReservation? = null
         private var credential: ClientCredential? = null
+        private var endpointRefreshBinding: HostSecurityBinding? = null
         private var activationCommitted = false
 
         @Volatile
@@ -811,7 +833,7 @@ class PairingQuicConnectionActor
                 val config =
                     QuicTransportConfig(
                         routeHost,
-                        invitation.port,
+                        routePort,
                         QuicTransportProfile.PAIRING,
                         hostIdentity,
                     )
@@ -853,10 +875,77 @@ class PairingQuicConnectionActor
             }
             try {
                 persistence.validateActivatedCredential(existing)
-                activationCommitted = true
-                completeSuccess(existing, true)
             } catch (failure: Throwable) {
                 fail(PairingConnectionFailure.CREDENTIAL_FAILED, failure)
+                return
+            }
+            if (authenticateExistingEndpoint) {
+                startExistingEndpointAuthentication(existing)
+                return
+            }
+            activationCommitted = true
+            completeSuccess(existing, true)
+        }
+
+        /**
+         * Authenticate a newly selected route for an existing security binding without consuming
+         * invitation material or sending Pair protocol messages.
+         *
+         * @param existing Exact durable binding whose identity pins the TLS connection.
+         */
+        private fun startExistingEndpointAuthentication(existing: HostSecurityBinding) {
+            endpointRefreshBinding = existing
+            try {
+                if (closeRequested.get()) {
+                    closeOnActor()
+                    return
+                }
+                invitation.close()
+                connectionTimeout =
+                    scheduler.schedule(
+                        {
+                            submitDeadline {
+                                if (closeRequested.get()) {
+                                    closeOnActor()
+                                } else if (state == State.CONNECTING) {
+                                    fail(PairingConnectionFailure.CONNECTION_TIMED_OUT, null)
+                                }
+                            }
+                        },
+                        connectionTimeoutMillis,
+                        TimeUnit.MILLISECONDS,
+                    )
+                val durableHostIdentity = existing.hostIdentity
+                val config =
+                    try {
+                        QuicTransportConfig(
+                            routeHost,
+                            routePort,
+                            QuicTransportProfile.PAIRING,
+                            durableHostIdentity,
+                        )
+                    } finally {
+                        Arrays.fill(durableHostIdentity, 0.toByte())
+                    }
+                if (closeRequested.get()) {
+                    closeOnActor()
+                    return
+                }
+                state = State.CONNECTING
+                val startAccepted = transport.start(config)
+                if (closeRequested.get()) {
+                    closeOnActor()
+                    return
+                }
+                if (!startAccepted) {
+                    fail(PairingConnectionFailure.START_FAILED, null)
+                }
+            } catch (failure: Throwable) {
+                if (closeRequested.get()) {
+                    closeOnActor()
+                } else {
+                    fail(PairingConnectionFailure.START_FAILED, failure)
+                }
             }
         }
 
@@ -938,6 +1027,10 @@ class PairingQuicConnectionActor
         }
 
         private fun handleHandshake(event: OwnedTransportEvent.Handshake) {
+            endpointRefreshBinding?.let {
+                handleEndpointRefreshHandshake(event, it)
+                return
+            }
             if (state != State.CONNECTING ||
                 event.exporter.size != SHA256_BYTES ||
                 event.peerSpki.size != SHA256_BYTES ||
@@ -1007,6 +1100,54 @@ class PairingQuicConnectionActor
             } finally {
                 Arrays.fill(exporter, 0.toByte())
                 Arrays.fill(admissionHash, 0.toByte())
+            }
+        }
+
+        /**
+         * Authorize a routing-cache refresh from a pinned Pair-ALPN TLS handshake.
+         *
+         * <p>No Client Proof, Pair request, invitation token, or invitation secret participates in
+         * this path. The exact existing security binding remains unchanged.
+         *
+         * @param event Owned TLS handshake material.
+         * @param existing Exact durable binding loaded before network I/O.
+         */
+        private fun handleEndpointRefreshHandshake(
+            event: OwnedTransportEvent.Handshake,
+            existing: HostSecurityBinding,
+        ) {
+            val durableHostIdentity = existing.hostIdentity
+            try {
+                if (state != State.CONNECTING ||
+                    event.exporter.size != SHA256_BYTES ||
+                    event.peerSpki.size != SHA256_BYTES ||
+                    !MessageDigest.isEqual(durableHostIdentity, event.peerSpki)
+                ) {
+                    fail(PairingConnectionFailure.HANDSHAKE_FAILED, null)
+                    return
+                }
+                connectionTimeout?.cancel(false)
+                connectionTimeout = null
+                if (closeRequested.get()) {
+                    closeOnActor()
+                    return
+                }
+                state = State.ACTIVATING
+                persistence.activate(existing, selectedEndpoint)
+                activationCommitted = true
+                if (closeRequested.get()) {
+                    closeOnActor()
+                } else {
+                    completeSuccess(existing, recoveredExisting = false)
+                }
+            } catch (failure: Throwable) {
+                if (closeRequested.get()) {
+                    closeOnActor()
+                } else {
+                    fail(PairingConnectionFailure.ACTIVATION_FAILED, failure)
+                }
+            } finally {
+                Arrays.fill(durableHostIdentity, 0.toByte())
             }
         }
 
@@ -1180,7 +1321,10 @@ class PairingQuicConnectionActor
                         response.instanceVisibility,
                         null,
                     )
-                persistence.activate(binding)
+                persistence.activate(
+                    binding,
+                    selectedEndpoint,
+                )
                 activationCommitted = true
                 completeSuccess(binding, false)
             } catch (failure: Throwable) {
@@ -1328,6 +1472,7 @@ class PairingQuicConnectionActor
             }
             val candidate = credential
             credential = null
+            endpointRefreshBinding = null
             decodedResponse = null
             Arrays.fill(responseBytes, 0.toByte())
             Arrays.fill(clientName, 0.toByte())

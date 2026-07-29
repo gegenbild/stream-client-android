@@ -759,7 +759,9 @@
     <string name="pairing_invitation_route_value">Route: %1$s (%2$s)</string>
     <string name="pairing_invitation_route_manual">Route: manual address required</string>
     <string name="pairing_invitation_route_hint">Host name, IPv4, or IPv6 address</string>
+    <string name="pairing_invitation_route_optional_hint">Optional current Host name, IPv4, or IPv6 address</string>
     <string name="pairing_invitation_route_source_explicit">trusted Host record</string>
+    <string name="pairing_invitation_route_source_paired">paired Host endpoint</string>
     <string name="pairing_invitation_route_source_hint">invitation hint</string>
     <string name="pairing_invitation_route_source_manual">manual</string>
     <string name="pairing_invitation_review_warning">Confirm that the Host ID and short identity fingerprint match Sunshine. Artemis will not connect until you confirm.</string>

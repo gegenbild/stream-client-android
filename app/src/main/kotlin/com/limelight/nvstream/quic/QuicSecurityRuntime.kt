@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import java.io.Closeable
+import java.security.MessageDigest
 import java.util.Arrays
 import java.util.LinkedHashMap
 import java.util.Locale
@@ -29,7 +30,7 @@ enum class PairingSessionPhase {
  * @property sessionId Opaque process-local identifier safe to retain across Activity rotation.
  * @property hostId Canonical Host UUID text.
  * @property hostIdentityFingerprint Short display fingerprint of the pinned Host identity.
- * @property port Invitation UDP port.
+ * @property port UDP port selected with [route].
  * @property route Selected canonical route, or `null` when user input is required.
  * @property routeSource Provenance of [route], or `null` when user input is required.
  * @property phase Current non-terminal session phase.
@@ -148,6 +149,9 @@ internal fun interface PairingSessionActorFactory {
      * <p>Ownership of [invitation] transfers only if this method returns successfully.
      *
      * @param routeHost Validated canonical network route.
+     * @param routePort Selected QUIC UDP port.
+     * @param authenticateExistingEndpoint Whether an existing binding must authenticate this
+     * selected endpoint with pinned Pair-ALPN TLS before it may replace the routing cache.
      * @param invitation Secret-owning invitation.
      * @param clientNameUtf8 Canonical client display name.
      * @param listener Terminal actor result.
@@ -155,10 +159,33 @@ internal fun interface PairingSessionActorFactory {
      */
     fun create(
         routeHost: String,
+        routePort: Int,
+        authenticateExistingEndpoint: Boolean,
         invitation: PairingInvitation,
         clientNameUtf8: ByteArray,
         listener: PairingConnectionListener,
     ): PairingSessionActor
+}
+
+/**
+ * Read-only durable endpoint directory used by the process runtime.
+ */
+internal interface PairedHostEndpointDirectory {
+    /**
+     * Load one endpoint by cryptographic Host ID.
+     *
+     * @param hostId Exact 16-byte Host ID.
+     * @return Trusted endpoint, or `null` when the Host is not paired.
+     */
+    fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint?
+
+    /**
+     * List a deterministic bounded prefix of paired endpoints.
+     *
+     * @param maximumResults Maximum result count.
+     * @return At most [maximumResults] immutable endpoint values.
+     */
+    fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint>
 }
 
 /**
@@ -178,6 +205,7 @@ internal fun interface PairingSessionActorFactory {
  * @param pairingProofScheduler Pairing proof scheduler adapter.
  * @param streamingProofScheduler Streaming proof scheduler sharing the same bounded worker.
  * @param actorFactory Unstarted Pairing actor factory.
+ * @param endpointDirectory Read-only trusted reconnect endpoint directory.
  * @param streamingSessions Runtime-owned Streaming actor lifecycle manager.
  * @param callbackExecutor Main-thread callback executor in production.
  * @param maximumSessions Maximum retained review plus connecting sessions.
@@ -191,6 +219,7 @@ class QuicSecurityRuntime private constructor(
     private val pairingProofScheduler: ClientProofQueuePairingScheduler?,
     private val streamingProofScheduler: ClientProofQueueScheduler?,
     private val actorFactory: PairingSessionActorFactory,
+    private val endpointDirectory: PairedHostEndpointDirectory?,
     private val streamingSessions: StreamingSessionRuntime,
     private val callbackExecutor: Executor,
     private val maximumSessions: Int,
@@ -200,7 +229,8 @@ class QuicSecurityRuntime private constructor(
         var invitation: PairingInvitation?,
         val hostId: String,
         val hostIdentityFingerprint: String,
-        val port: Int,
+        val invitationPort: Int,
+        var selectedPort: Int,
         var route: PairingRoute?,
     ) {
         val observers = LinkedHashMap<Long, PairingSessionListener>()
@@ -212,7 +242,7 @@ class QuicSecurityRuntime private constructor(
                 id,
                 hostId,
                 hostIdentityFingerprint,
-                port,
+                selectedPort,
                 route?.host,
                 route?.source,
                 phase,
@@ -258,10 +288,64 @@ class QuicSecurityRuntime private constructor(
     }
 
     /**
+     * List a bounded deterministic prefix of paired Host reconnect endpoints.
+     *
+     * <p>Each endpoint contains only the Host ID and canonical routing data needed to construct a
+     * [StreamingSessionRequest]. Security pins, Principal IDs, and Keystore aliases remain inside
+     * the runtime.
+     *
+     * @param maximumResults Maximum number of endpoints to return.
+     * @return Unmodifiable list containing at most [maximumResults] defensive endpoint values.
+     * @throws IllegalArgumentException If [maximumResults] is outside the supported bound.
+     * @throws IllegalStateException If the process runtime is closed.
+     */
+    @JvmOverloads
+    fun listPairedHostEndpoints(
+        maximumResults: Int = DEFAULT_MAXIMUM_PAIRED_HOST_RESULTS,
+    ): List<PairedHostEndpoint> {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        require(maximumResults in 1..HostSecurityStore.MAXIMUM_ENDPOINT_RESULTS) {
+            "maximumResults must be between 1 and " +
+                HostSecurityStore.MAXIMUM_ENDPOINT_RESULTS
+        }
+        val endpoints = endpointDirectory?.listEndpoints(maximumResults).orEmpty()
+        check(endpoints.size <= maximumResults) {
+            "Paired Host endpoint directory exceeded its result bound"
+        }
+        val copied = endpoints.map { copyEndpoint(it) }
+        val hostIds = copied.map { formatHostId(it.hostId) }
+        check(hostIds.toSet().size == hostIds.size) {
+            "Paired Host endpoint directory returned duplicate Host IDs"
+        }
+        return java.util.Collections.unmodifiableList(
+            copied.sortedBy { formatHostId(it.hostId) },
+        )
+    }
+
+    /**
+     * Get one paired Host reconnect endpoint by cryptographic Host ID.
+     *
+     * @param hostId Exact 16-byte Host ID.
+     * @return Defensive immutable endpoint, or `null` when the Host is not paired.
+     * @throws IllegalStateException If the process runtime is closed.
+     */
+    fun getPairedHostEndpoint(hostId: ByteArray): PairedHostEndpoint? {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        ClientProofTranscript.requireLength(hostId, HOST_ID_BYTES, "hostId")
+        return loadEndpointForHost(hostId)
+    }
+
+    /**
      * Parse and retain one external invitation without starting network I/O.
      *
      * <p>The complete URI is used only for strict parsing and is never retained. The returned
-     * snapshot contains no token, fragment, invitation secret, or full URI.
+     * snapshot contains no token, fragment, invitation secret, or full URI. A caller-supplied
+     * explicit route wins over a current invitation hint; the durable last-known endpoint is used
+     * only when both are absent and is never updated by this review-only operation.
      *
      * @param uri Complete canonical protocol-v1 invitation.
      * @param explicitRoute Optional route supplied by a trusted in-app Host record.
@@ -286,15 +370,29 @@ class QuicSecurityRuntime private constructor(
         val invitation = PairingInvitation.parse(uri)
         var retained = false
         try {
-            val route =
-                PairingRouteResolver.resolve(
-                    explicitRoute,
-                    invitation.hostHint,
-                    null,
-                )
             val hostId = invitation.hostId
             val hostIdentity = invitation.hostIdentity
             try {
+                val currentRoute =
+                    PairingRouteResolver.resolve(
+                        explicitRoute,
+                        invitation.hostHint,
+                        null,
+                    )
+                val pairedEndpoint =
+                    if (currentRoute == null) {
+                        loadEndpointForHost(hostId)
+                    } else {
+                        null
+                    }
+                val route =
+                    currentRoute
+                        ?: pairedEndpoint?.let {
+                            PairingRoute(
+                                PairingRouteResolver.validateHost(it.routeHost),
+                                PairingRouteSource.PAIRED_ENDPOINT,
+                            )
+                        }
                 val session =
                     Session(
                         newSessionId(),
@@ -302,6 +400,7 @@ class QuicSecurityRuntime private constructor(
                         formatHostId(hostId),
                         formatFingerprint(hostIdentity),
                         invitation.port,
+                        pairedEndpoint?.quicPort ?: invitation.port,
                         route,
                     )
                 synchronized(this) {
@@ -386,11 +485,13 @@ class QuicSecurityRuntime private constructor(
      * Confirm a review session and transfer its invitation to a Pairing actor.
      *
      * <p>No actor is constructed, credential created, or network operation started before this
-     * method. The explicit or invitation route captured at session creation has priority over
-     * [manualRoute]. The URI authority is never consulted.
+     * method. An explicit route or invitation hint captured at session creation has priority over
+     * [manualRoute]. A nonblank manual route may replace only a paired fallback; an empty manual
+     * value keeps that fallback. The URI authority is never consulted.
      *
      * @param sessionId Opaque process-local identifier.
-     * @param manualRoute User-entered route required only when the invitation had no route.
+     * @param manualRoute User-entered route required when no route exists, or optional replacement
+     * for a stored paired fallback.
      * @param clientNameUtf8 Canonical UTF-8 client display name.
      * @return Start disposition.
      * @throws IllegalArgumentException If no valid route is available.
@@ -413,10 +514,33 @@ class QuicSecurityRuntime private constructor(
                 if (session.phase != PairingSessionPhase.REVIEW) {
                     return PairingSessionStartResult.ALREADY_STARTED
                 }
+                val manualOverride = manualRoute?.takeIf { it.isNotBlank() }
+                val existingRoute = session.route
                 val route =
-                    session.route
-                        ?: PairingRouteResolver.resolve(null, null, manualRoute)
-                        ?: throw IllegalArgumentException("A manual pairing route is required")
+                    when {
+                        existingRoute == null -> {
+                            PairingRouteResolver.resolve(null, null, manualOverride)
+                                ?: throw IllegalArgumentException(
+                                    "A manual pairing route is required",
+                                )
+                        }
+
+                        existingRoute.source == PairingRouteSource.PAIRED_ENDPOINT &&
+                            manualOverride != null -> {
+                            PairingRouteResolver.resolve(null, null, manualOverride)
+                                ?: throw IllegalStateException(
+                                    "A nonblank manual route was not selected",
+                                )
+                        }
+
+                        else -> existingRoute
+                    }
+                val selectedPort =
+                    if (route.source == PairingRouteSource.PAIRED_ENDPOINT) {
+                        session.selectedPort
+                    } else {
+                        session.invitationPort
+                    }
                 val invitation =
                     session.invitation
                         ?: throw IllegalStateException("Pairing invitation ownership was lost")
@@ -424,6 +548,8 @@ class QuicSecurityRuntime private constructor(
                     try {
                         actorFactory.create(
                             route.host,
+                            selectedPort,
+                            route.source != PairingRouteSource.PAIRED_ENDPOINT,
                             invitation,
                             clientName,
                             PairingConnectionListener { event ->
@@ -445,6 +571,7 @@ class QuicSecurityRuntime private constructor(
                 session.invitation = null
                 session.actor = actor
                 session.route = route
+                session.selectedPort = selectedPort
                 session.phase = PairingSessionPhase.CONNECTING
                 connecting = PairingSessionUpdate.Active(session.snapshot())
                 observers = session.observers.values.toList()
@@ -698,9 +825,27 @@ class QuicSecurityRuntime private constructor(
         }
     }
 
+    /**
+     * Load, revalidate, and copy an endpoint without trusting a directory to preserve its key.
+     *
+     * @param hostId Exact lookup key.
+     * @return Independently owned endpoint, or `null`.
+     */
+    private fun loadEndpointForHost(hostId: ByteArray): PairedHostEndpoint? {
+        val endpoint = endpointDirectory?.loadEndpoint(hostId) ?: return null
+        val copy = copyEndpoint(endpoint)
+        check(MessageDigest.isEqual(hostId, copy.hostId)) {
+            "Paired Host endpoint directory returned a different Host ID"
+        }
+        return copy
+    }
+
     companion object {
         /** Default maximum number of simultaneous review plus connecting sessions. */
         const val DEFAULT_MAXIMUM_SESSIONS: Int = 4
+
+        /** Default upper bound for one paired Host endpoint directory query. */
+        const val DEFAULT_MAXIMUM_PAIRED_HOST_RESULTS: Int = 64
 
         /**
          * Create the sole production runtime owned by `ArtemisApplication`.
@@ -718,9 +863,19 @@ class QuicSecurityRuntime private constructor(
             val persistence = AndroidPairingSecurityPersistence(store, manager)
             val pairingProofScheduler = ClientProofQueuePairingScheduler(queue)
             val streamingProofScheduler = ClientProofQueueScheduler(queue)
+            val endpointDirectory =
+                object : PairedHostEndpointDirectory {
+                    override fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint? =
+                        store.loadEndpointByHostId(hostId)
+
+                    override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> =
+                        store.listEndpoints(maximumResults)
+                }
             val actorFactory =
                 PairingSessionActorFactory {
                     routeHost,
+                    routePort,
+                    authenticateExistingEndpoint,
                     invitation,
                     clientNameUtf8,
                     listener,
@@ -728,6 +883,8 @@ class QuicSecurityRuntime private constructor(
                     val actor =
                         PairingQuicConnectionActor(
                             routeHost,
+                            routePort,
+                            authenticateExistingEndpoint,
                             invitation,
                             clientNameUtf8,
                             persistence,
@@ -810,6 +967,7 @@ class QuicSecurityRuntime private constructor(
                 pairingProofScheduler,
                 streamingProofScheduler,
                 actorFactory,
+                endpointDirectory,
                 streamingSessions,
                 callbackExecutor,
                 DEFAULT_MAXIMUM_SESSIONS,
@@ -822,6 +980,7 @@ class QuicSecurityRuntime private constructor(
          * @param actorFactory Test actor boundary.
          * @param callbackExecutor Deterministic callback executor.
          * @param maximumSessions Session bound.
+         * @param endpointDirectory Test trusted reconnect endpoint directory.
          * @param hostSecurityBindingLookup Test durable binding lookup.
          * @param streamingActorFactory Test Streaming actor boundary.
          * @param maximumStreamingCallbackEvents Per-session Streaming callback-event budget.
@@ -832,6 +991,7 @@ class QuicSecurityRuntime private constructor(
             actorFactory: PairingSessionActorFactory,
             callbackExecutor: Executor = Executor { it.run() },
             maximumSessions: Int = DEFAULT_MAXIMUM_SESSIONS,
+            endpointDirectory: PairedHostEndpointDirectory? = null,
             hostSecurityBindingLookup: HostSecurityBindingLookup =
                 HostSecurityBindingLookup {
                     null
@@ -870,6 +1030,7 @@ class QuicSecurityRuntime private constructor(
                 null,
                 null,
                 actorFactory,
+                endpointDirectory,
                 streamingSessions,
                 callbackExecutor,
                 maximumSessions,
@@ -888,6 +1049,19 @@ class QuicSecurityRuntime private constructor(
             return "${hex.substring(0, 8)}-${hex.substring(8, 12)}-" +
                 "${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}"
         }
+
+        /**
+         * Revalidate and defensively copy one endpoint across the public runtime boundary.
+         *
+         * @param endpoint Directory-owned endpoint.
+         * @return Independently owned endpoint.
+         */
+        private fun copyEndpoint(endpoint: PairedHostEndpoint): PairedHostEndpoint =
+            PairedHostEndpoint(
+                endpoint.hostId,
+                endpoint.routeHost,
+                endpoint.quicPort,
+            )
 
         /**
          * Render the first 64 bits of a Host SPKI digest for confirmation UI.

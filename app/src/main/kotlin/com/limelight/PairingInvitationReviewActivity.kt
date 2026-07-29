@@ -292,6 +292,7 @@ class PairingInvitationReviewActivity : Activity() {
             )
         if (snapshot.route == null) {
             routeView.text = getString(R.string.pairing_invitation_route_manual)
+            manualRouteView.setHint(R.string.pairing_invitation_route_hint)
             manualRouteView.visibility = View.VISIBLE
         } else {
             routeView.text =
@@ -300,7 +301,12 @@ class PairingInvitationReviewActivity : Activity() {
                     snapshot.route,
                     routeSourceLabel(snapshot.routeSource),
                 )
-            manualRouteView.visibility = View.GONE
+            if (snapshot.routeSource == PairingRouteSource.PAIRED_ENDPOINT) {
+                manualRouteView.setHint(R.string.pairing_invitation_route_optional_hint)
+                manualRouteView.visibility = View.VISIBLE
+            } else {
+                manualRouteView.visibility = View.GONE
+            }
         }
         val connecting = snapshot.phase == PairingSessionPhase.CONNECTING
         statusView.text =
@@ -328,6 +334,10 @@ class PairingInvitationReviewActivity : Activity() {
     private fun routeSourceLabel(source: PairingRouteSource?): String =
         getString(
             when (source) {
+                PairingRouteSource.PAIRED_ENDPOINT -> {
+                    R.string.pairing_invitation_route_source_paired
+                }
+
                 PairingRouteSource.EXPLICIT -> {
                     R.string.pairing_invitation_route_source_explicit
                 }

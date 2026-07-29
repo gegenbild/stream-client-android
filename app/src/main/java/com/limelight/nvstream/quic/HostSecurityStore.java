@@ -8,6 +8,10 @@ import android.database.sqlite.SQLiteOpenHelper;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * Versioned fail-closed store for protocol-v1 Host security bindings.
@@ -19,7 +23,12 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
      */
     public static final String DATABASE_NAME = "host-security-v1.db";
 
-    private static final int DATABASE_VERSION = 1;
+    /**
+     * Hard upper bound for one endpoint directory query.
+     */
+    public static final int MAXIMUM_ENDPOINT_RESULTS = 256;
+
+    private static final int DATABASE_VERSION = 2;
     private static final int UNSIGNED_LONG_SIZE = 8;
     private static final String TABLE = "HostBindings";
     private static final String HOST_ID = "HostId";
@@ -33,6 +42,8 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
     private static final String OBSERVED_ACL = "ObservedAcl";
     private static final String INSTANCE_VISIBILITY = "InstanceVisibility";
     private static final String LEGACY_ROUTE_UUID = "LegacyRouteUuid";
+    private static final String ROUTE_HOST = "RouteHost";
+    private static final String QUIC_PORT = "QuicPort";
     private static final String[] ALL_COLUMNS = {
             HOST_ID,
             HOST_IDENTITY,
@@ -44,7 +55,9 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
             OBSERVED_AUTH_GENERATION,
             OBSERVED_ACL,
             INSTANCE_VISIBILITY,
-            LEGACY_ROUTE_UUID
+            LEGACY_ROUTE_UUID,
+            ROUTE_HOST,
+            QUIC_PORT
     };
 
     /**
@@ -80,7 +93,11 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
                         OBSERVED_ACL + " BLOB NOT NULL CHECK(length(" + OBSERVED_ACL + ")=8)," +
                         INSTANCE_VISIBILITY + " INTEGER NOT NULL CHECK(" +
                         INSTANCE_VISIBILITY + " IN (1,2))," +
-                        LEGACY_ROUTE_UUID + " TEXT UNIQUE" +
+                        LEGACY_ROUTE_UUID + " TEXT UNIQUE," +
+                        ROUTE_HOST + " TEXT NOT NULL CHECK(length(" + ROUTE_HOST +
+                        ") BETWEEN 1 AND 253)," +
+                        QUIC_PORT + " INTEGER NOT NULL CHECK(" + QUIC_PORT +
+                        " BETWEEN 1 AND 65535)" +
                         ")");
     }
 
@@ -98,33 +115,71 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
     }
 
     /**
-     * Atomically activate a complete pairing result.
+     * Atomically activate a complete pairing result and its reconnect endpoint.
      *
-     * <p>An exact retry is idempotent. Any conflicting Host pin, Principal, alias, credential, or
-     * authorization snapshot is rejected and never overwritten.
+     * <p>An exact security-binding retry is idempotent and may update its last-known route and
+     * port in the same transaction. Any conflicting Host pin, Principal, alias, credential, or
+     * authorization snapshot is rejected and never overwritten. Callers must authorize a changed
+     * routing cache through a successful Pair response or pinned Host-identity TLS handshake
+     * before invoking this method.
      *
      * @param binding Complete pairing result.
+     * @param endpoint Canonical endpoint selected for the successful Pairing transaction.
+     * @throws IllegalArgumentException If the endpoint belongs to another Host ID.
      * @throws IllegalStateException If this Host ID is already bound differently.
      */
-    public synchronized void activatePairing(HostSecurityBinding binding) {
+    public synchronized void activatePairing(
+            HostSecurityBinding binding,
+            PairedHostEndpoint endpoint) {
         if (binding == null) {
             throw new IllegalArgumentException("binding is required");
+        }
+        if (endpoint == null) {
+            throw new IllegalArgumentException("endpoint is required");
+        }
+        byte[] bindingHostId = binding.getHostId();
+        byte[] endpointHostId = endpoint.getHostId();
+        try {
+            if (!MessageDigest.isEqual(bindingHostId, endpointHostId)) {
+                throw new IllegalArgumentException(
+                        "binding and endpoint must have the same Host ID");
+            }
+        } finally {
+            java.util.Arrays.fill(bindingHostId, (byte) 0);
+            java.util.Arrays.fill(endpointHostId, (byte) 0);
         }
 
         SQLiteDatabase database = getWritableDatabase();
         database.beginTransaction();
         try {
-            HostSecurityBinding existing = loadByHostId(database, binding.getHostId());
+            StoredHostRecord existing = loadRecordByHostId(database, binding.getHostId());
             if (existing != null) {
-                if (!existing.contentEquals(binding)) {
+                if (!existing.binding.contentEquals(binding)) {
                     throw new IllegalStateException(
                             "Host ID is already bound to different security state");
+                }
+                if (!existing.endpoint.contentEquals(endpoint)) {
+                    ContentValues endpointValues = new ContentValues();
+                    endpointValues.put(ROUTE_HOST, endpoint.getRouteHost());
+                    endpointValues.put(QUIC_PORT, endpoint.getQuicPort());
+                    int updatedRows = database.update(
+                            TABLE,
+                            endpointValues,
+                            "hex(" + HOST_ID + ")=?",
+                            new String[]{toHex(binding.getHostId())});
+                    if (updatedRows != 1) {
+                        throw new IllegalStateException(
+                                "Host endpoint update lost its security binding");
+                    }
                 }
                 database.setTransactionSuccessful();
                 return;
             }
 
-            long rowId = database.insertOrThrow(TABLE, null, toContentValues(binding));
+            long rowId = database.insertOrThrow(
+                    TABLE,
+                    null,
+                    toContentValues(binding, endpoint));
             if (rowId < 0) {
                 throw new IllegalStateException("Failed to activate Host security binding");
             }
@@ -142,7 +197,52 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
      */
     public synchronized HostSecurityBinding loadByHostId(byte[] hostId) {
         ClientProofTranscript.requireLength(hostId, 16, "hostId");
-        return loadByHostId(getReadableDatabase(), hostId);
+        StoredHostRecord record = loadRecordByHostId(getReadableDatabase(), hostId);
+        return record == null ? null : record.binding;
+    }
+
+    /**
+     * Load the trusted reconnect endpoint for one paired Host.
+     *
+     * @param hostId Exact 16-byte cryptographic Host ID.
+     * @return Immutable endpoint, or {@code null} when not paired.
+     */
+    public synchronized PairedHostEndpoint loadEndpointByHostId(byte[] hostId) {
+        ClientProofTranscript.requireLength(hostId, 16, "hostId");
+        StoredHostRecord record = loadRecordByHostId(getReadableDatabase(), hostId);
+        return record == null ? null : record.endpoint;
+    }
+
+    /**
+     * List a bounded deterministic prefix of trusted paired Host endpoints.
+     *
+     * <p>Rows are ordered by the binary Host ID rendered as uppercase hexadecimal text. Returned
+     * endpoint values and the list itself are immutable from the caller's perspective.
+     *
+     * @param maximumResults Maximum number of endpoints to return.
+     * @return Unmodifiable endpoint list containing at most {@code maximumResults} entries.
+     * @throws IllegalArgumentException If the requested bound is outside the supported range.
+     */
+    public synchronized List<PairedHostEndpoint> listEndpoints(int maximumResults) {
+        if (maximumResults < 1 || maximumResults > MAXIMUM_ENDPOINT_RESULTS) {
+            throw new IllegalArgumentException(
+                    "maximumResults must be between 1 and " + MAXIMUM_ENDPOINT_RESULTS);
+        }
+        ArrayList<PairedHostEndpoint> endpoints = new ArrayList<>(maximumResults);
+        try (Cursor cursor = getReadableDatabase().query(
+                TABLE,
+                ALL_COLUMNS,
+                null,
+                null,
+                null,
+                null,
+                "hex(" + HOST_ID + ") ASC",
+                Integer.toString(maximumResults))) {
+            while (cursor.moveToNext()) {
+                endpoints.add(fromCursor(cursor).endpoint);
+            }
+        }
+        return Collections.unmodifiableList(endpoints);
     }
 
     /**
@@ -166,7 +266,8 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
         SQLiteDatabase database = getWritableDatabase();
         database.beginTransaction();
         try {
-            HostSecurityBinding existing = loadByHostId(database, hostId);
+            StoredHostRecord record = loadRecordByHostId(database, hostId);
+            HostSecurityBinding existing = record == null ? null : record.binding;
             if (existing == null) {
                 throw new IllegalStateException("Host is not paired");
             }
@@ -217,7 +318,8 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
         SQLiteDatabase database = getWritableDatabase();
         database.beginTransaction();
         try {
-            HostSecurityBinding existing = loadByHostId(database, hostId);
+            StoredHostRecord record = loadRecordByHostId(database, hostId);
+            HostSecurityBinding existing = record == null ? null : record.binding;
             if (existing == null) {
                 database.setTransactionSuccessful();
                 return null;
@@ -236,7 +338,9 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
         }
     }
 
-    private static HostSecurityBinding loadByHostId(SQLiteDatabase database, byte[] hostId) {
+    private static StoredHostRecord loadRecordByHostId(
+            SQLiteDatabase database,
+            byte[] hostId) {
         ClientProofTranscript.requireLength(hostId, 16, "hostId");
         try (Cursor cursor = database.query(
                 TABLE,
@@ -256,22 +360,37 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
         }
     }
 
-    private static HostSecurityBinding fromCursor(Cursor cursor) {
-        return new HostSecurityBinding(
-                cursor.getBlob(0),
-                cursor.getBlob(1),
-                cursor.getBlob(2),
-                cursor.getString(3),
-                CredentialScheme.fromWireValue(cursor.getInt(4)),
-                cursor.getBlob(5),
-                bytesToUnsignedLong(cursor.getBlob(6), CREDENTIAL_EPOCH),
-                bytesToUnsignedLong(cursor.getBlob(7), OBSERVED_AUTH_GENERATION),
-                bytesToUnsignedLong(cursor.getBlob(8), OBSERVED_ACL),
-                cursor.getInt(9),
-                cursor.isNull(10) ? null : cursor.getString(10));
+    private static StoredHostRecord fromCursor(Cursor cursor) {
+        try {
+            HostSecurityBinding binding = new HostSecurityBinding(
+                    cursor.getBlob(0),
+                    cursor.getBlob(1),
+                    cursor.getBlob(2),
+                    cursor.getString(3),
+                    CredentialScheme.fromWireValue(cursor.getInt(4)),
+                    cursor.getBlob(5),
+                    bytesToUnsignedLong(cursor.getBlob(6), CREDENTIAL_EPOCH),
+                    bytesToUnsignedLong(cursor.getBlob(7), OBSERVED_AUTH_GENERATION),
+                    bytesToUnsignedLong(cursor.getBlob(8), OBSERVED_ACL),
+                    cursor.getInt(9),
+                    cursor.isNull(10) ? null : cursor.getString(10));
+            String storedRoute = cursor.getString(11);
+            PairedHostEndpoint endpoint = new PairedHostEndpoint(
+                    cursor.getBlob(0),
+                    storedRoute,
+                    cursor.getInt(12));
+            if (!endpoint.getRouteHost().equals(storedRoute)) {
+                throw new IllegalStateException("Stored Host route is not canonical");
+            }
+            return new StoredHostRecord(binding, endpoint);
+        } catch (IllegalArgumentException failure) {
+            throw new IllegalStateException("Malformed paired Host record", failure);
+        }
     }
 
-    private static ContentValues toContentValues(HostSecurityBinding binding) {
+    private static ContentValues toContentValues(
+            HostSecurityBinding binding,
+            PairedHostEndpoint endpoint) {
         ContentValues values = new ContentValues();
         values.put(HOST_ID, binding.getHostId());
         values.put(HOST_IDENTITY, binding.getHostIdentity());
@@ -286,7 +405,24 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
         values.put(OBSERVED_ACL, unsignedLongToBytes(binding.getObservedAcl()));
         values.put(INSTANCE_VISIBILITY, binding.getInstanceVisibility());
         values.put(LEGACY_ROUTE_UUID, binding.getLegacyRouteUuid());
+        values.put(ROUTE_HOST, endpoint.getRouteHost());
+        values.put(QUIC_PORT, endpoint.getQuicPort());
         return values;
+    }
+
+    /**
+     * One fully decoded atomic database row.
+     */
+    private static final class StoredHostRecord {
+        private final HostSecurityBinding binding;
+        private final PairedHostEndpoint endpoint;
+
+        private StoredHostRecord(
+                HostSecurityBinding binding,
+                PairedHostEndpoint endpoint) {
+            this.binding = binding;
+            this.endpoint = endpoint;
+        }
     }
 
     private static byte[] unsignedLongToBytes(long value) {

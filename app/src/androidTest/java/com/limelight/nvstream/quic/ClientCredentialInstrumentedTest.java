@@ -201,7 +201,9 @@ public class ClientCredentialInstrumentedTest {
                     0x7b,
                     HostSecurityBinding.VISIBILITY_OWNER_ONLY,
                     null);
-            store.activatePairing(binding);
+            store.activatePairing(
+                    binding,
+                    new PairedHostEndpoint(hostId, "instrumented-host.local", 47989));
             assertTrue(binding.contentEquals(store.loadByHostId(hostId)));
             ClientCredential reloaded = manager.load(binding);
             assertArrayEquals(credential.getDigest(), reloaded.getDigest());

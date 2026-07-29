@@ -56,6 +56,10 @@ class PairingQuicConnectionActorTest {
             assertEquals(7L, succeeded.binding.observedAuthorizationGeneration)
             assertEquals(0x7fL, succeeded.binding.observedAcl)
             assertNull(succeeded.binding.legacyRouteUuid)
+            val endpoint = requireNotNull(fixture.persistence.activatedEndpoint.get())
+            assertArrayEquals(fixture.hostId, endpoint.hostId)
+            assertEquals("host.example", endpoint.routeHost)
+            assertEquals(47989, endpoint.quicPort)
             assertEquals(0, fixture.persistence.discardCalls.get())
             assertEquals(1, fixture.transport.closeCalls.get())
             assertEquals(0x1000L, fixture.transport.lastCloseCode.get())
@@ -251,6 +255,7 @@ class PairingQuicConnectionActorTest {
             assertFailure(fixture, PairingConnectionFailure.ACTIVATION_FAILED)
             assertNull(fixture.succeeded.get())
             assertEquals(1, fixture.persistence.activateCalls.get())
+            assertNull(fixture.persistence.activatedEndpoint.get())
             assertEquals(1, fixture.persistence.discardCalls.get())
         } finally {
             fixture.close()
@@ -449,14 +454,17 @@ class PairingQuicConnectionActorTest {
     }
 
     /**
-     * Verifies an exact durable result is recovered locally after a possible response-publication
-     * loss, while a changed Host Identity is refused before network and Keystore creation.
+     * Verifies an exact durable result is recovered locally without trusting a new route hint,
+     * while a changed Host Identity is refused before network and Keystore creation.
      */
     @Test
     fun exactExistingBindingRecoversButConflictingPinIsRefusedBeforeNetwork() {
         val recoveredFixture = Fixture()
         val existing = recoveredFixture.completeBinding()
         recoveredFixture.persistence.existing.set(existing)
+        recoveredFixture.persistence.activatedEndpoint.set(
+            PairedHostEndpoint(recoveredFixture.hostId, "stale.example", 48000),
+        )
         try {
             assertTrue(recoveredFixture.actor.start())
             assertTrue(waitUntil { recoveredFixture.succeeded.get() != null })
@@ -465,6 +473,11 @@ class PairingQuicConnectionActorTest {
             assertTrue(existing.contentEquals(result.binding))
             assertFalse(recoveredFixture.transport.started.get())
             assertEquals(1, recoveredFixture.persistence.validateCalls.get())
+            assertEquals(0, recoveredFixture.persistence.activateCalls.get())
+            val retainedEndpoint =
+                requireNotNull(recoveredFixture.persistence.activatedEndpoint.get())
+            assertEquals("stale.example", retainedEndpoint.routeHost)
+            assertEquals(48000, retainedEndpoint.quicPort)
             assertEquals(0, recoveredFixture.persistence.createCalls.get())
             assertEquals(0, recoveredFixture.persistence.discardCalls.get())
             assertEquals(1, recoveredFixture.transport.closeCalls.get())
@@ -501,6 +514,160 @@ class PairingQuicConnectionActorTest {
     }
 
     /**
+     * Verifies an existing binding destroys invitation secrets before networking, refreshes its
+     * routing cache only after pinned Pair-ALPN TLS, and reports a network-backed, non-recovered
+     * success even when the native callback is reentrant from transport start.
+     */
+    @Test
+    fun existingEndpointRefreshAuthenticatesTlsBeforeExactlyOneUpdate() {
+        val fixture = Fixture(authenticateExistingEndpoint = true)
+        val existing = fixture.completeBinding()
+        fixture.persistence.existing.set(existing)
+        fixture.persistence.activatedEndpoint.set(
+            PairedHostEndpoint(fixture.hostId, "stale.example", 48000),
+        )
+        fixture.transport.startAction = {
+            assertEquals(0, fixture.persistence.activateCalls.get())
+            assertEquals(0, fixture.codec.prepareCalls.get())
+            assertNull(fixture.proofs.pending.get())
+            assertNull(fixture.transport.lastSend.get())
+            assertTrue(
+                runCatching {
+                    fixture.invitation.copyInvitationSecret()
+                }.exceptionOrNull() is IllegalStateException,
+            )
+            fixture.transport.emitHandshake(fixture.hostIdentity)
+        }
+        try {
+            assertTrue(fixture.actor.start())
+            assertTrue(waitUntil { fixture.succeeded.get() != null })
+
+            val result = requireNotNull(fixture.succeeded.get())
+            assertFalse(result.recoveredExisting)
+            assertEquals(1, fixture.persistence.validateCalls.get())
+            assertEquals(1, fixture.persistence.activateCalls.get())
+            assertEquals(0, fixture.persistence.createCalls.get())
+            assertEquals(0, fixture.codec.prepareCalls.get())
+            assertNull(fixture.proofs.pending.get())
+            assertNull(fixture.transport.lastSend.get())
+            val refreshed = requireNotNull(fixture.persistence.activatedEndpoint.get())
+            assertEquals("host.example", refreshed.routeHost)
+            assertEquals(47989, refreshed.quicPort)
+            assertEquals(1, fixture.transport.closeCalls.get())
+            assertTrue(
+                runCatching {
+                    fixture.invitation.copyInvitationSecret()
+                }.exceptionOrNull() is IllegalStateException,
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies malformed identity material, native close, timeout, and persistence failure never
+     * replace an existing routing cache.
+     */
+    @Test
+    fun existingEndpointRefreshFailuresNeverUpdateCache() {
+        fun verifyFailure(
+            fixture: Fixture,
+            reason: PairingConnectionFailure,
+            expectedActivateCalls: Int = 0,
+            trigger: (Fixture) -> Unit,
+        ) {
+            val existing = fixture.completeBinding()
+            fixture.persistence.existing.set(existing)
+            fixture.persistence.activatedEndpoint.set(
+                PairedHostEndpoint(fixture.hostId, "stale.example", 48000),
+            )
+            try {
+                assertTrue(fixture.actor.start())
+                assertTrue(waitUntil { fixture.transport.started.get() })
+                assertEquals(0, fixture.persistence.activateCalls.get())
+                trigger(fixture)
+                assertFailure(fixture, reason)
+                assertEquals(expectedActivateCalls, fixture.persistence.activateCalls.get())
+                val retained = requireNotNull(fixture.persistence.activatedEndpoint.get())
+                assertEquals("stale.example", retained.routeHost)
+                assertEquals(48000, retained.quicPort)
+                assertEquals(0, fixture.codec.prepareCalls.get())
+                assertNull(fixture.proofs.pending.get())
+                assertNull(fixture.transport.lastSend.get())
+            } finally {
+                fixture.close()
+            }
+        }
+
+        verifyFailure(
+            Fixture(authenticateExistingEndpoint = true),
+            PairingConnectionFailure.HANDSHAKE_FAILED,
+        ) {
+            it.transport.emitHandshake(ByteArray(32) { 99 })
+        }
+        verifyFailure(
+            Fixture(authenticateExistingEndpoint = true),
+            PairingConnectionFailure.HANDSHAKE_FAILED,
+        ) {
+            it.transport.emitHandshake(it.hostIdentity, ByteArray(31))
+        }
+        verifyFailure(
+            Fixture(authenticateExistingEndpoint = true),
+            PairingConnectionFailure.TRANSPORT_CLOSED,
+        ) {
+            it.transport.emitClosed()
+        }
+        val rejectedStart = Fixture(authenticateExistingEndpoint = true)
+        rejectedStart.transport.startResult = false
+        verifyFailure(
+            rejectedStart,
+            PairingConnectionFailure.START_FAILED,
+        ) {
+            // Native start rejection is synchronous and requires no callback.
+        }
+        verifyFailure(
+            Fixture(
+                authenticateExistingEndpoint = true,
+                connectionTimeoutMillis = 20,
+            ),
+            PairingConnectionFailure.CONNECTION_TIMED_OUT,
+        ) {
+            // Leaving the authenticated refresh idle must trip the connection deadline.
+        }
+        val activationFailure = Fixture(authenticateExistingEndpoint = true)
+        activationFailure.persistence.activationFailure =
+            IllegalStateException("endpoint transaction failed")
+        verifyFailure(
+            activationFailure,
+            PairingConnectionFailure.ACTIVATION_FAILED,
+            expectedActivateCalls = 1,
+        ) {
+            it.transport.emitHandshake(it.hostIdentity)
+        }
+
+        val reentrantClose = Fixture(authenticateExistingEndpoint = true)
+        reentrantClose.persistence.existing.set(reentrantClose.completeBinding())
+        reentrantClose.persistence.activatedEndpoint.set(
+            PairedHostEndpoint(reentrantClose.hostId, "stale.example", 48000),
+        )
+        reentrantClose.transport.startAction = {
+            reentrantClose.actor.close()
+        }
+        try {
+            assertTrue(reentrantClose.actor.start())
+            assertTrue(waitUntil { reentrantClose.transport.closeCalls.get() == 1 })
+            assertEquals(0, reentrantClose.persistence.activateCalls.get())
+            assertNull(reentrantClose.succeeded.get())
+            assertNull(reentrantClose.failed.get())
+            val retained = requireNotNull(reentrantClose.persistence.activatedEndpoint.get())
+            assertEquals("stale.example", retained.routeHost)
+            assertEquals(48000, retained.quicPort)
+        } finally {
+            reentrantClose.close()
+        }
+    }
+
+    /**
      * Verifies the registry is globally bounded and releases leases idempotently.
      */
     @Test
@@ -532,6 +699,8 @@ class PairingQuicConnectionActorTest {
                     runCatching {
                         PairingQuicConnectionActor(
                             "host.example",
+                            47989,
+                            false,
                             invitation,
                             invalidName,
                             FakePersistence(
@@ -559,6 +728,7 @@ class PairingQuicConnectionActorTest {
             BoundedPairingReservationRegistry(4),
         candidateCredential: ClientCredential? = null,
         actorQueueCapacity: Int = 32,
+        authenticateExistingEndpoint: Boolean = false,
     ) {
         val hostId = HOST_ID.clone()
         val hostIdentity = HOST_IDENTITY.clone()
@@ -575,7 +745,9 @@ class PairingQuicConnectionActorTest {
         val scheduler = ScheduledThreadPoolExecutor(1)
         val actor =
             PairingQuicConnectionActor(
-                "host.example",
+                "HOST.EXAMPLE",
+                47989,
+                authenticateExistingEndpoint,
                 invitation,
                 "Artemis test".toByteArray(),
                 persistence,
@@ -645,6 +817,7 @@ class PairingQuicConnectionActorTest {
         val createCalls = AtomicInteger()
         val activateCalls = AtomicInteger()
         val discardCalls = AtomicInteger()
+        val activatedEndpoint = AtomicReference<PairedHostEndpoint?>()
         var activationFailure: Throwable? = null
         var activationAction: ((HostSecurityBinding) -> Unit)? = null
         var discardAction: (() -> Unit)? = null
@@ -665,7 +838,10 @@ class PairingQuicConnectionActorTest {
             return candidate
         }
 
-        override fun activate(binding: HostSecurityBinding) {
+        override fun activate(
+            binding: HostSecurityBinding,
+            endpoint: PairedHostEndpoint,
+        ) {
             activateCalls.incrementAndGet()
             activationFailure?.let { throw it }
             val prior = existing.get()
@@ -673,6 +849,7 @@ class PairingQuicConnectionActorTest {
                 throw IllegalStateException("binding conflict")
             }
             existing.set(binding)
+            activatedEndpoint.set(endpoint)
             activationAction?.invoke(binding)
         }
 
@@ -699,6 +876,7 @@ class PairingQuicConnectionActorTest {
         val lastCloseCode = AtomicReference<Long?>()
         private val eventSequence = AtomicInteger(1)
         var startResult = true
+        var startAction: (() -> Unit)? = null
 
         override fun start(config: QuicTransportConfig): Boolean {
             assertEquals("host.example", config.host)
@@ -706,6 +884,7 @@ class PairingQuicConnectionActorTest {
             assertEquals(QuicTransportProfile.PAIRING, config.profile)
             assertArrayEquals(HOST_IDENTITY, config.getExpectedHostSpkiSha256())
             started.set(true)
+            startAction?.invoke()
             return startResult
         }
 
@@ -731,12 +910,15 @@ class PairingQuicConnectionActorTest {
             close(0x1000)
         }
 
-        fun emitHandshake(pin: ByteArray) {
+        fun emitHandshake(
+            pin: ByteArray,
+            exporter: ByteArray = ByteArray(32) { (it + 11).toByte() },
+        ) {
             listener.onEvent(
                 QuicTransportEvent.HandshakeComplete(
                     generation,
                     eventSequence.getAndIncrement().toLong(),
-                    ByteArray(32) { (it + 11).toByte() },
+                    exporter,
                     pin.clone(),
                 ),
             )
@@ -866,12 +1048,14 @@ class PairingQuicConnectionActorTest {
         val assembledAdmissionReference = AtomicReference(ByteArray(0))
         val returnedBatchReference = AtomicReference(ByteArray(0))
         val decodedResponseReference = AtomicReference(ByteArray(0))
+        val prepareCalls = AtomicInteger()
         var prepareAction: (() -> Unit)? = null
 
         override fun prepare(
             invitation: PairingInvitation,
             clientNameUtf8: ByteArray,
         ): PairingAdmissionRequest {
+            prepareCalls.incrementAndGet()
             prepareAction?.invoke()
             assertArrayEquals(SECRET, invitation.copyInvitationSecret())
             lastClientNameReference.set(clientNameUtf8)

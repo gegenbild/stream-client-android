@@ -7,6 +7,9 @@ import java.util.Locale
  * Provenance of the network route selected for a pairing invitation.
  */
 enum class PairingRouteSource {
+    /** The durable endpoint atomically activated with an existing paired Host binding. */
+    PAIRED_ENDPOINT,
+
     /** A route supplied explicitly by an already-trusted in-app Host record. */
     EXPLICIT,
 

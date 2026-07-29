@@ -1089,6 +1089,8 @@ class StreamingSessionRuntimeTest {
                         _,
                         _,
                         _,
+                        _,
+                        _,
                         ->
                         throw AssertionError("Pairing actor must not be constructed")
                     },

@@ -8,6 +8,9 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
+import com.limelight.nvstream.quic.PairingRouteSource
+import com.limelight.nvstream.quic.PairingSessionPhase
+import com.limelight.nvstream.quic.PairingSessionSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -152,6 +155,58 @@ class PairingInvitationActivityTest {
                 .toString()
                 .contains("pair ("),
         )
+        activity.findViewById<Button>(R.id.pairing_invitation_cancel).performClick()
+        controller.pause().stop().destroy()
+    }
+
+    /**
+     * Verifies a stored fallback remains visible while the review UI offers an explicitly optional
+     * manual route override.
+     */
+    @Test
+    fun pairedFallbackShowsOptionalManualOverride() {
+        assumeTrue(BuildConfig.QUIC_TRANSPORT)
+        val application =
+            ApplicationProvider.getApplicationContext<ArtemisApplication>()
+        val session = application.quicSecurityRuntime.openInvitation(invitationUri("setup.local"))
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairingInvitationReviewActivity::class.java,
+                    PairingReviewContract.sessionIntent(application, session.sessionId),
+                ).create()
+                .start()
+                .resume()
+        val activity = controller.get()
+        val render =
+            PairingInvitationReviewActivity::class.java.getDeclaredMethod(
+                "showSnapshot",
+                PairingSessionSnapshot::class.java,
+            )
+        render.isAccessible = true
+        render.invoke(
+            activity,
+            PairingSessionSnapshot(
+                session.sessionId,
+                HOST_UUID,
+                "41:42:43:44:45:46:47:48",
+                48000,
+                "paired-fallback.example",
+                PairingRouteSource.PAIRED_ENDPOINT,
+                PairingSessionPhase.REVIEW,
+            ),
+        )
+
+        assertTrue(
+            activity
+                .findViewById<TextView>(R.id.pairing_invitation_route)
+                .text
+                .contains("paired-fallback.example"),
+        )
+        val manual = activity.findViewById<EditText>(R.id.pairing_invitation_manual_route)
+        assertEquals(View.VISIBLE, manual.visibility)
+        assertTrue(manual.hint.toString().contains("Optional"))
+
         activity.findViewById<Button>(R.id.pairing_invitation_cancel).performClick()
         controller.pause().stop().destroy()
     }

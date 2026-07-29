@@ -1,6 +1,7 @@
 package com.limelight.nvstream.quic
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -354,6 +355,173 @@ class QuicSecurityRuntimeTest {
     }
 
     /**
+     * Verifies current routes win, stored routing is a manually overridable fallback, and the
+     * public directory boundary remains bounded, deterministic, and defensively copied.
+     */
+    @Test
+    fun currentRouteWinsWithPairedFallbackAndDirectoryApisAreBounded() {
+        val laterHostId = HOST_ID.clone().also { it[0] = 2 }
+        val pairedEndpoint = PairedHostEndpoint(HOST_ID, "PAIRED.EXAMPLE", 48000)
+        val directory =
+            FakeEndpointDirectory(
+                listOf(
+                    PairedHostEndpoint(laterHostId, "later.example", 48001),
+                    pairedEndpoint,
+                ),
+            )
+        val factory = FakeActorFactory()
+        val runtime =
+            QuicSecurityRuntime.forTest(
+                factory,
+                endpointDirectory = directory,
+            )
+        try {
+            val snapshot =
+                runtime.openInvitation(
+                    invitationUri("attacker-hint.example"),
+                )
+            assertEquals("attacker-hint.example", snapshot.route)
+            assertEquals(PairingRouteSource.INVITATION_HINT, snapshot.routeSource)
+            assertEquals(47989, snapshot.port)
+            assertEquals(
+                PairingSessionStartResult.STARTED,
+                runtime.confirm(
+                    snapshot.sessionId,
+                    "ignored.example",
+                    "Artemis".toByteArray(StandardCharsets.UTF_8),
+                ),
+            )
+            assertEquals("attacker-hint.example", factory.actors.single().route)
+            assertEquals(47989, factory.actors.single().port)
+            assertTrue(factory.actors.single().authenticateExistingEndpoint)
+
+            val explicit =
+                runtime.openInvitation(
+                    invitationUri("ignored-hint.example"),
+                    explicitRoute = "EXPLICIT.EXAMPLE",
+                )
+            assertEquals("explicit.example", explicit.route)
+            assertEquals(PairingRouteSource.EXPLICIT, explicit.routeSource)
+            assertEquals(47989, explicit.port)
+
+            val fallback = runtime.openInvitation(invitationUri(null))
+            assertEquals("paired.example", fallback.route)
+            assertEquals(PairingRouteSource.PAIRED_ENDPOINT, fallback.routeSource)
+            assertEquals(48000, fallback.port)
+            assertEquals(
+                PairingSessionStartResult.STARTED,
+                runtime.confirm(
+                    fallback.sessionId,
+                    "",
+                    "Artemis".toByteArray(StandardCharsets.UTF_8),
+                ),
+            )
+            assertEquals("paired.example", factory.actors.last().route)
+            assertEquals(48000, factory.actors.last().port)
+            assertFalse(factory.actors.last().authenticateExistingEndpoint)
+
+            val manualOverride = runtime.openInvitation(invitationUri(null))
+            assertEquals(
+                PairingSessionStartResult.STARTED,
+                runtime.confirm(
+                    manualOverride.sessionId,
+                    "MANUAL-REFRESH.EXAMPLE",
+                    "Artemis".toByteArray(StandardCharsets.UTF_8),
+                ),
+            )
+            val overridden = requireNotNull(runtime.getSnapshot(manualOverride.sessionId))
+            assertEquals("manual-refresh.example", overridden.route)
+            assertEquals(PairingRouteSource.MANUAL, overridden.routeSource)
+            assertEquals(47989, overridden.port)
+            assertEquals("manual-refresh.example", factory.actors.last().route)
+            assertEquals(47989, factory.actors.last().port)
+            assertTrue(factory.actors.last().authenticateExistingEndpoint)
+
+            val listed = runtime.listPairedHostEndpoints(2)
+            assertEquals(2, listed.size)
+            assertArrayEquals(HOST_ID, listed.first().hostId)
+            assertThrows(UnsupportedOperationException::class.java) {
+                @Suppress("UNCHECKED_CAST")
+                (listed as MutableList<PairedHostEndpoint>).add(pairedEndpoint)
+            }
+            val returnedId = listed.first().hostId
+            returnedId[0] = 99
+            assertArrayEquals(HOST_ID, listed.first().hostId)
+
+            val loaded = requireNotNull(runtime.getPairedHostEndpoint(HOST_ID))
+            assertEquals("paired.example", loaded.routeHost)
+            assertEquals(48000, loaded.quicPort)
+            assertNull(runtime.getPairedHostEndpoint(ByteArray(16)))
+            assertThrows(IllegalArgumentException::class.java) {
+                runtime.listPairedHostEndpoints(0)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                runtime.listPairedHostEndpoints(
+                    HostSecurityStore.MAXIMUM_ENDPOINT_RESULTS + 1,
+                )
+            }
+        } finally {
+            runtime.close()
+        }
+        assertThrows(IllegalStateException::class.java) {
+            runtime.listPairedHostEndpoints()
+        }
+    }
+
+    /**
+     * Verifies a broken directory cannot substitute keys, overrun a list bound, or duplicate a
+     * cryptographic Host ID across public results.
+     */
+    @Test
+    fun malformedEndpointDirectoryFailsClosed() {
+        val otherHostId = HOST_ID.clone().also { it[0] = 3 }
+        val mismatched =
+            object : PairedHostEndpointDirectory {
+                override fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint =
+                    PairedHostEndpoint(otherHostId, "wrong.example", 47989)
+
+                override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> =
+                    emptyList()
+            }
+        val mismatchRuntime =
+            QuicSecurityRuntime.forTest(
+                FakeActorFactory(),
+                endpointDirectory = mismatched,
+            )
+        try {
+            assertThrows(IllegalStateException::class.java) {
+                mismatchRuntime.getPairedHostEndpoint(HOST_ID)
+            }
+        } finally {
+            mismatchRuntime.close()
+        }
+
+        val endpoint = PairedHostEndpoint(HOST_ID, "host.example", 47989)
+        val malformedList =
+            object : PairedHostEndpointDirectory {
+                override fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint? = null
+
+                override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> =
+                    listOf(endpoint, endpoint)
+            }
+        val listRuntime =
+            QuicSecurityRuntime.forTest(
+                FakeActorFactory(),
+                endpointDirectory = malformedList,
+            )
+        try {
+            assertThrows(IllegalStateException::class.java) {
+                listRuntime.listPairedHostEndpoints(1)
+            }
+            assertThrows(IllegalStateException::class.java) {
+                listRuntime.listPairedHostEndpoints(2)
+            }
+        } finally {
+            listRuntime.close()
+        }
+    }
+
+    /**
      * Test actor factory that snapshots non-secret constructor values.
      */
     private class FakeActorFactory(
@@ -364,6 +532,8 @@ class QuicSecurityRuntimeTest {
 
         override fun create(
             routeHost: String,
+            routePort: Int,
+            authenticateExistingEndpoint: Boolean,
             invitation: PairingInvitation,
             clientNameUtf8: ByteArray,
             listener: PairingConnectionListener,
@@ -374,6 +544,8 @@ class QuicSecurityRuntimeTest {
             val actor =
                 FakeActor(
                     routeHost,
+                    routePort,
+                    authenticateExistingEndpoint,
                     invitation,
                     String(clientNameUtf8, StandardCharsets.UTF_8),
                     listener,
@@ -389,6 +561,8 @@ class QuicSecurityRuntimeTest {
      */
     private class FakeActor(
         val route: String,
+        val port: Int,
+        val authenticateExistingEndpoint: Boolean,
         val invitation: PairingInvitation,
         val clientName: String,
         private val listener: PairingConnectionListener,
@@ -429,6 +603,23 @@ class QuicSecurityRuntimeTest {
                 ),
             )
         }
+    }
+
+    /**
+     * Test endpoint directory that intentionally returns its mutable backing order.
+     */
+    private class FakeEndpointDirectory(
+        endpoints: List<PairedHostEndpoint>,
+    ) : PairedHostEndpointDirectory {
+        private val retained = endpoints.toMutableList()
+
+        override fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint? =
+            retained.firstOrNull {
+                java.security.MessageDigest.isEqual(hostId, it.hostId)
+            }
+
+        override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> =
+            retained.take(maximumResults)
     }
 
     private companion object {
