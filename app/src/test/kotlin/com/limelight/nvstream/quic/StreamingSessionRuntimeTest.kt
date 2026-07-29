@@ -147,6 +147,132 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
+     * Verifies the public handle routes non-blocking Control writes only to its exact current READY
+     * actor and defensively owns every caller array.
+     */
+    @Test
+    fun readyHandleRoutesOutboundControlAndRejectsStaleReplacement() {
+        val factory = FakeStreamingActorFactory()
+        val runtime = runtime(MutableBindingLookup(testBinding()), factory)
+        try {
+            val handle = startedHandle(runtime.startStreamingSession(request()))
+            val actor = factory.actors.single()
+            assertNull(handle.sendControlRequest(0x0200, byteArrayOf(1)))
+            assertFalse(handle.sendPingResponse(3, byteArrayOf()))
+            assertFalse(handle.finishControlStream())
+            assertEquals(0, actor.controlRequestCalls.get())
+
+            actor.ready(admissionResponse())
+            val requestPayload = byteArrayOf(9, 8)
+            val pingToken = byteArrayOf(7, 6, 5)
+            assertEquals(3L, handle.sendControlRequest(0x0200, requestPayload))
+            assertTrue(handle.sendPingResponse(2, pingToken))
+            assertTrue(handle.finishControlStream())
+            requestPayload.fill(0)
+            pingToken.fill(0)
+            assertArrayEquals(byteArrayOf(9, 8), actor.lastRequestPayload.get())
+            assertArrayEquals(byteArrayOf(7, 6, 5), actor.lastPingToken.get())
+            assertEquals(1, actor.controlRequestCalls.get())
+            assertEquals(1, actor.pingResponseCalls.get())
+            assertEquals(1, actor.finishCalls.get())
+
+            actor.closed()
+            assertEquals(StreamingSessionState.CLOSED, handle.snapshot.state)
+            val replacement = startedHandle(runtime.startStreamingSession(request()))
+            val replacementActor = factory.actors.last()
+            replacementActor.ready(admissionResponse())
+            assertNull(handle.sendControlRequest(0x0200, byteArrayOf(2)))
+            assertEquals(0, replacementActor.controlRequestCalls.get())
+            assertEquals(3L, replacement.sendControlRequest(0x0200, byteArrayOf(3)))
+            replacement.close()
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
+     * Verifies actor-level graceful closure removes the reservation and emits a non-failure CLOSED
+     * terminal snapshot after READY.
+     */
+    @Test
+    fun gracefulActorClosePublishesClosedTerminalState() {
+        val states = ArrayList<StreamingSessionSnapshot>()
+        val factory = FakeStreamingActorFactory()
+        val runtime = runtime(MutableBindingLookup(testBinding()), factory)
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(
+                        request(),
+                        stateListener(states),
+                    ),
+                )
+            val actor = factory.actors.single()
+            actor.ready(admissionResponse())
+
+            actor.closed()
+
+            assertEquals(StreamingSessionState.CLOSED, handle.snapshot.state)
+            assertNull(handle.snapshot.failure)
+            assertEquals(
+                listOf(
+                    StreamingSessionState.STARTING,
+                    StreamingSessionState.READY,
+                    StreamingSessionState.CLOSED,
+                ),
+                states.map { it.state },
+            )
+            assertEquals(0, actor.closeCalls.get())
+
+            val replacement = startedHandle(runtime.startStreamingSession(request()))
+            replacement.close()
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
+     * Verifies graceful terminal publication clears blocked queued data and retains only the
+     * bounded CLOSED state callback.
+     */
+    @Test
+    fun gracefulCloseReplacesBlockedMailboxWithClosedTerminal() {
+        val callbacks = ArrayDeque<Runnable>()
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor { callbacks.addLast(it) },
+            )
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request()) {
+                        events.add(it)
+                    },
+                )
+            val actor = factory.actors.single()
+            actor.ready(admissionResponse())
+            actor.control(122, byteArrayOf(9, 8, 7), false)
+
+            actor.closed()
+
+            assertEquals(StreamingSessionState.CLOSED, handle.snapshot.state)
+            assertEquals(1, callbacks.size)
+            drain(callbacks)
+            assertEquals(1, events.size)
+            val terminal = events.single() as StreamingSessionEvent.StateChanged
+            assertEquals(StreamingSessionState.CLOSED, terminal.snapshot.state)
+            assertNull(terminal.snapshot.failure)
+        } finally {
+            runtime.close()
+            drain(callbacks)
+        }
+    }
+
+    /**
      * Verifies a blocked callback executor cannot retain Control payloads beyond the byte budget
      * and that overflow replaces queued data with exactly one bounded FAILED callback.
      */
@@ -840,6 +966,14 @@ class StreamingSessionRuntimeTest {
         val startCalls = AtomicInteger()
         val closeCalls = AtomicInteger()
         val resourceLimitCloseCalls = AtomicInteger()
+        val controlRequestCalls = AtomicInteger()
+        val pingResponseCalls = AtomicInteger()
+        val finishCalls = AtomicInteger()
+        val lastRequestPayload = AtomicReference<ByteArray?>()
+        val lastPingToken = AtomicReference<ByteArray?>()
+        val requestResult = AtomicReference<Long?>(3L)
+        val pingResult = AtomicBoolean(true)
+        val finishResult = AtomicBoolean(true)
         @Volatile
         var resourceLimitCloseAction: (() -> Unit)? = null
 
@@ -849,6 +983,29 @@ class StreamingSessionRuntimeTest {
                 fail(StreamingConnectionFailure.PROTOCOL_FAILED)
             }
             return startResult.get()
+        }
+
+        override fun sendControlRequest(
+            messageType: Int,
+            payload: ByteArray,
+        ): Long? {
+            controlRequestCalls.incrementAndGet()
+            lastRequestPayload.set(payload.clone())
+            return requestResult.get()
+        }
+
+        override fun sendPingResponse(
+            correlationId: Long,
+            token: ByteArray,
+        ): Boolean {
+            pingResponseCalls.incrementAndGet()
+            lastPingToken.set(token.clone())
+            return pingResult.get()
+        }
+
+        override fun finishControlStream(): Boolean {
+            finishCalls.incrementAndGet()
+            return finishResult.get()
         }
 
         override fun close() {
@@ -888,6 +1045,10 @@ class StreamingSessionRuntimeTest {
                     fin,
                 ),
             )
+        }
+
+        fun closed() {
+            listener.onEvent(StreamingConnectionEvent.Closed(41))
         }
     }
 

@@ -81,7 +81,7 @@ enum class StreamingSessionState {
     /** The actor failed closed and was removed from the runtime. */
     FAILED,
 
-    /** The caller or process runtime closed the actor. */
+    /** The caller, process runtime, or complete bidirectional stream shutdown closed the actor. */
     CLOSED,
 }
 
@@ -185,6 +185,42 @@ interface StreamingSessionHandle : Closeable {
     val snapshot: StreamingSessionSnapshot
 
     /**
+     * Queue one canonical post-READY Client request.
+     *
+     * <p>This method never waits for native completion. The payload is copied synchronously.
+     * Native send completion releases only local buffer budget and is not a Host business ACK.
+     *
+     * @param messageType Supported post-READY Client request message type.
+     * @param payload Complete canonical request payload.
+     * @return Newly allocated correlation ID, or `null` if this handle is stale, not READY,
+     * closing, invalid, above its negotiated Host payload maximum, or at its bounded send limit.
+     */
+    fun sendControlRequest(
+        messageType: Int,
+        payload: ByteArray,
+    ): Long?
+
+    /**
+     * Queue one successful response to a peer PING request.
+     *
+     * @param correlationId Correlation ID copied from the peer request.
+     * @param token Raw 0-32 byte PING token.
+     * @return Whether the response fit the negotiated Host payload maximum and was accepted
+     * without waiting for native completion.
+     */
+    fun sendPingResponse(
+        correlationId: Long,
+        token: ByteArray,
+    ): Boolean
+
+    /**
+     * Queue local Control-stream FIN and permanently reject later sends.
+     *
+     * @return Whether this exact READY handle uniquely accepted FIN.
+     */
+    fun finishControlStream(): Boolean
+
+    /**
      * Close the actor and remove this Host from the active-session map.
      *
      * <p>This operation is idempotent. A previously published failure remains the terminal state.
@@ -228,6 +264,37 @@ internal interface StreamingSessionActor : Closeable {
      * @return Whether the actor accepted its start command.
      */
     fun start(): Boolean
+
+    /**
+     * Queue one post-READY request and synchronously copy [payload].
+     *
+     * @param messageType Supported Client request type.
+     * @param payload Canonical payload that must not be retained by reference.
+     * @return Allocated correlation ID, or `null` on bounded or lifecycle rejection.
+     */
+    fun sendControlRequest(
+        messageType: Int,
+        payload: ByteArray,
+    ): Long?
+
+    /**
+     * Queue one canonical PING response and synchronously copy [token].
+     *
+     * @param correlationId Peer request correlation ID.
+     * @param token Raw PING token.
+     * @return Whether the response was accepted.
+     */
+    fun sendPingResponse(
+        correlationId: Long,
+        token: ByteArray,
+    ): Boolean
+
+    /**
+     * Queue local Control-stream FIN.
+     *
+     * @return Whether FIN was uniquely accepted.
+     */
+    fun finishControlStream(): Boolean
 
     /**
      * Fail closed with the fixed protocol-v1 RESOURCE_LIMIT application code.
@@ -342,6 +409,18 @@ internal class StreamingSessionRuntime(
     ) : StreamingSessionHandle {
         override val snapshot: StreamingSessionSnapshot
             get() = session.snapshot
+
+        override fun sendControlRequest(
+            messageType: Int,
+            payload: ByteArray,
+        ): Long? = sendControlRequestFromHandle(session, messageType, payload)
+
+        override fun sendPingResponse(
+            correlationId: Long,
+            token: ByteArray,
+        ): Boolean = sendPingResponseFromHandle(session, correlationId, token)
+
+        override fun finishControlStream(): Boolean = finishControlStreamFromHandle(session)
 
         override fun close() {
             closeSession(session)
@@ -545,7 +624,7 @@ internal class StreamingSessionRuntime(
      * Apply one actor event only while this exact session remains runtime-owned.
      *
      * @param session Session captured by the actor listener.
-     * @param event Ready, ordered control-data, or failed actor event.
+     * @param event Ready, ordered control-data, graceful-close, or failed actor event.
      */
     private fun completeFromActor(
         session: Session,
@@ -594,6 +673,21 @@ internal class StreamingSessionRuntime(
                         }
                     }
 
+                    is StreamingConnectionEvent.Closed -> {
+                        val snapshot =
+                            StreamingSessionSnapshot(
+                                session.key,
+                                StreamingSessionState.CLOSED,
+                                event.generation,
+                                null,
+                                null,
+                            )
+                        session.snapshot = snapshot
+                        session.actor = null
+                        sessions.remove(session.key)
+                        StreamingSessionEvent.StateChanged(snapshot)
+                    }
+
                     is StreamingConnectionEvent.Failed -> {
                         val snapshot =
                             StreamingSessionSnapshot(
@@ -610,7 +704,9 @@ internal class StreamingSessionRuntime(
                     }
                 }
         }
-        if (event is StreamingConnectionEvent.Failed) {
+        if (event is StreamingConnectionEvent.Failed ||
+            event is StreamingConnectionEvent.Closed
+        ) {
             dispatchTerminal(
                 session,
                 publication as StreamingSessionEvent.StateChanged,
@@ -657,6 +753,88 @@ internal class StreamingSessionRuntime(
             session,
             StreamingSessionEvent.StateChanged(snapshot),
         )
+    }
+
+    /**
+     * Route a request only through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @param messageType Supported Client request type.
+     * @param payload Canonical request payload.
+     * @return Actor-allocated correlation ID, or `null` on stale/lifecycle rejection.
+     */
+    private fun sendControlRequestFromHandle(
+        session: Session,
+        messageType: Int,
+        payload: ByteArray,
+    ): Long? {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return null
+        val payloadCopy = payload.clone()
+        return try {
+            actor.sendControlRequest(messageType, payloadCopy)
+        } finally {
+            Arrays.fill(payloadCopy, 0.toByte())
+        }
+    }
+
+    /**
+     * Route a PING response only through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @param correlationId Peer request correlation ID.
+     * @param token Raw PING token.
+     * @return Whether the exact actor accepted the response.
+     */
+    private fun sendPingResponseFromHandle(
+        session: Session,
+        correlationId: Long,
+        token: ByteArray,
+    ): Boolean {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return false
+        val tokenCopy = token.clone()
+        return try {
+            actor.sendPingResponse(correlationId, tokenCopy)
+        } finally {
+            Arrays.fill(tokenCopy, 0.toByte())
+        }
+    }
+
+    /**
+     * Route local FIN only through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @return Whether the exact actor accepted FIN.
+     */
+    private fun finishControlStreamFromHandle(session: Session): Boolean {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return false
+        return actor.finishControlStream()
     }
 
     /**

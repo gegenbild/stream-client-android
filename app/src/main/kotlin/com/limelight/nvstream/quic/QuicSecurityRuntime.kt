@@ -770,6 +770,19 @@ class QuicSecurityRuntime private constructor(
                     object : StreamingSessionActor {
                         override fun start(): Boolean = actor.start()
 
+                        override fun sendControlRequest(
+                            messageType: Int,
+                            payload: ByteArray,
+                        ): Long? = actor.sendControlRequest(messageType, payload)
+
+                        override fun sendPingResponse(
+                            correlationId: Long,
+                            token: ByteArray,
+                        ): Boolean = actor.sendPingResponse(correlationId, token)
+
+                        override fun finishControlStream(): Boolean =
+                            actor.finishControlStream()
+
                         override fun closeForResourceLimit() {
                             actor.closeForResourceLimit()
                         }

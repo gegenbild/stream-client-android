@@ -566,8 +566,997 @@ class StreamingQuicConnectionActorTest {
         }
     }
 
+    /**
+     * Verifies READY publication opens the reentrant send boundary before invoking the listener,
+     * while protocol correlations remain independent from native completion tags.
+     */
+    @Test
+    fun readyListenerCanReentrantlyQueueRequestAndPingResponse() {
+        val fixture = Fixture()
+        val requestCorrelation = AtomicReference<Long?>()
+        val pingAccepted = AtomicBoolean(false)
+        try {
+            fixture.setReadyAction {
+                requestCorrelation.set(
+                    fixture.actor.sendControlRequest(
+                        0x0200,
+                        byteArrayOf(7, 8),
+                    ),
+                )
+                pingAccepted.set(
+                    fixture.actor.sendPingResponse(
+                        1,
+                        byteArrayOf(4, 5, 6),
+                    ),
+                )
+            }
+
+            fixture.becomeReady()
+
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+            assertEquals(3L, requestCorrelation.get())
+            assertTrue(pingAccepted.get())
+            assertEquals(listOf(1L, 2L, 3L), fixture.transport.sends.map { it.tag })
+            assertArrayEquals(
+                byteArrayOf(7, 8),
+                fixture.controlCodec.requestPayloads.single(),
+            )
+            assertArrayEquals(
+                byteArrayOf(4, 5, 6),
+                fixture.controlCodec.pingTokens.single(),
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies caller mutation cannot affect an accepted write and completion overwrites the
+     * actor-retained encoded frame without implying a Host business acknowledgement.
+     */
+    @Test
+    fun outboundRequestCopiesCallerBytesAndZeroizesOnCompletion() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val payload = byteArrayOf(9, 8, 7)
+
+            assertEquals(3L, fixture.actor.sendControlRequest(0x0200, payload))
+            payload.fill(42)
+
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            val send = fixture.transport.sends.last()
+            assertEquals(2L, send.tag)
+            assertArrayEquals(byteArrayOf(9, 8, 7), send.data.copyOfRange(24, 27))
+            val encoded = fixture.controlCodec.encodedReferences.single()
+            assertArrayEquals(byteArrayOf(9, 8, 7), encoded.copyOfRange(24, 27))
+
+            fixture.transport.emitSendComplete(send.tag)
+
+            assertTrue(waitUntil { encoded.all { it == 0.toByte() } })
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies pre-READY calls are empty failures and accepted FIN permanently fences every later
+     * request, response, and duplicate FIN call.
+     */
+    @Test
+    fun outboundBoundaryRejectsPreReadyAndPostFinCalls() {
+        val fixture = Fixture()
+        try {
+            assertNull(fixture.actor.sendControlRequest(0x0200, byteArrayOf(1)))
+            assertFalse(fixture.actor.sendPingResponse(3, byteArrayOf()))
+            assertFalse(fixture.actor.finishControlStream())
+            assertEquals(0, fixture.controlCodec.requestCalls.get())
+            assertEquals(0, fixture.controlCodec.pingCalls.get())
+
+            fixture.becomeReady()
+            assertFalse(fixture.actor.sendPingResponse(0, byteArrayOf()))
+            assertTrue(
+                fixture.actor.sendPingResponse(
+                    Long.MIN_VALUE,
+                    byteArrayOf(),
+                ),
+            )
+            assertTrue(fixture.actor.finishControlStream())
+            assertNull(fixture.actor.sendControlRequest(0x0200, byteArrayOf(2)))
+            assertFalse(fixture.actor.sendPingResponse(3, byteArrayOf()))
+            assertFalse(fixture.actor.finishControlStream())
+
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+            val fin = fixture.transport.sends.last()
+            assertTrue(fin.fin)
+            assertTrue(fin.data.isEmpty())
+            assertEquals(3L, fin.tag)
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies the negotiated Host Control payload maximum is visible before READY listener
+     * reentry and applies to the encoded payload rather than the complete 24-byte frame.
+     */
+    @Test
+    fun negotiatedControlMaximumAcceptsExactRequestAndRejectsPlusOne() {
+        val fixture = Fixture(maximumControlPayload = 3)
+        val exactCorrelation = AtomicReference<Long?>()
+        val oversizedCorrelation = AtomicReference<Long?>()
+        try {
+            fixture.setReadyAction {
+                exactCorrelation.set(
+                    fixture.actor.sendControlRequest(
+                        0x0200,
+                        byteArrayOf(1, 2, 3),
+                    ),
+                )
+                oversizedCorrelation.set(
+                    fixture.actor.sendControlRequest(
+                        0x0200,
+                        byteArrayOf(4, 5, 6, 7),
+                    ),
+                )
+            }
+
+            fixture.becomeReady()
+
+            assertEquals(3L, exactCorrelation.get())
+            assertNull(oversizedCorrelation.get())
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            assertEquals(27, fixture.transport.sends.last().data.size)
+            assertTrue(
+                fixture.controlCodec.encodedReferences[1].all {
+                    it == 0.toByte()
+                },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies the Host payload limit is checked after PING token TLV encoding, including its
+     * eight-byte canonical field header.
+     */
+    @Test
+    fun negotiatedControlMaximumIncludesEncodedPingTokenField() {
+        val fixture = Fixture(maximumControlPayload = 10)
+        try {
+            fixture.becomeReady()
+
+            assertTrue(
+                fixture.actor.sendPingResponse(
+                    1,
+                    byteArrayOf(8, 9),
+                ),
+            )
+            assertFalse(
+                fixture.actor.sendPingResponse(
+                    2,
+                    byteArrayOf(8, 9, 10),
+                ),
+            )
+
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            assertEquals(34, fixture.transport.sends.last().data.size)
+            assertTrue(
+                fixture.controlCodec.encodedReferences[1].all {
+                    it == 0.toByte()
+                },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a codec cannot bypass actor framing defense with a truncated request or response
+     * frame, and every rejected malformed buffer is overwritten without reaching transport.
+     */
+    @Test
+    fun truncatedControlFramesAreRejectedAndZeroized() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            fixture.controlCodec.requestFrameSizeOverride = 23
+            fixture.controlCodec.pingFrameSizeOverride = 7
+
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(1),
+                ),
+            )
+            assertFalse(
+                fixture.actor.sendPingResponse(
+                    1,
+                    byteArrayOf(),
+                ),
+            )
+
+            assertEquals(1, fixture.transport.sends.size)
+            assertEquals(2, fixture.controlCodec.encodedReferences.size)
+            assertTrue(
+                fixture.controlCodec.encodedReferences.all { frame ->
+                    frame.all { it == 0.toByte() }
+                },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a codec callback cannot reenter request submission and invert the monotonic wire
+     * order by queueing correlation four before the outer correlation three.
+     */
+    @Test
+    fun controlCodecCannotReenterRequestSubmission() {
+        val fixture = Fixture()
+        val nestedResult = AtomicReference<Long?>()
+        try {
+            fixture.becomeReady()
+            fixture.controlCodec.requestAction = {
+                nestedResult.set(
+                    fixture.actor.sendControlRequest(
+                        0x0201,
+                        byteArrayOf(4),
+                    ),
+                )
+            }
+
+            assertEquals(
+                3L,
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(3),
+                ),
+            )
+
+            assertNull(nestedResult.get())
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            assertEquals(1, fixture.controlCodec.requestCalls.get())
+            assertEquals(2L, fixture.transport.sends.last().tag)
+            assertArrayEquals(
+                byteArrayOf(3),
+                fixture.transport.sends.last().data.copyOfRange(24, 25),
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a codec callback cannot queue FIN ahead of the request frame that the codec is
+     * currently constructing.
+     */
+    @Test
+    fun controlCodecCannotReenterFinishBeforeOuterRequest() {
+        val fixture = Fixture()
+        val nestedFinish = AtomicBoolean(true)
+        try {
+            fixture.becomeReady()
+            fixture.controlCodec.requestAction = {
+                nestedFinish.set(fixture.actor.finishControlStream())
+            }
+
+            assertEquals(
+                3L,
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(3),
+                ),
+            )
+
+            assertFalse(nestedFinish.get())
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            fixture.controlCodec.requestAction = null
+            assertTrue(fixture.actor.finishControlStream())
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+            assertFalse(fixture.transport.sends[1].fin)
+            assertTrue(fixture.transport.sends[2].fin)
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies caller close reentered from an injectable codec wins the terminal claim and the
+     * outer API recheck cannot report or submit a request afterward.
+     */
+    @Test
+    fun codecReentrantClosePreventsOuterRequestAcceptance() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            fixture.controlCodec.requestAction = {
+                fixture.actor.close()
+            }
+
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(3),
+                ),
+            )
+
+            assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
+            assertEquals(1, fixture.transport.sends.size)
+            assertTrue(
+                fixture.controlCodec.encodedReferences.single().all {
+                    it == 0.toByte()
+                },
+            )
+            assertNull(fixture.failed.get())
+            assertNull(fixture.closed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies bounded actor queue rejection is a local non-acceptance: it clears only the
+     * rejected ledger entry, keeps READY alive, and allows retry after queue recovery.
+     */
+    @Test
+    fun outboundQueueRejectionKeepsReadyAndAllowsRetry() {
+        val fixture = Fixture(actorQueueCapacity = 1)
+        val actorTaskEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseActorTask = java.util.concurrent.CountDownLatch(1)
+        val queuedTaskCompleted = java.util.concurrent.CountDownLatch(1)
+        try {
+            fixture.becomeReady()
+            val actorExecutor = actorExecutor(fixture.actor)
+            actorExecutor.execute {
+                actorTaskEntered.countDown()
+                releaseActorTask.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(actorTaskEntered.await(5, TimeUnit.SECONDS))
+            actorExecutor.execute {
+                queuedTaskCompleted.countDown()
+            }
+
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(5),
+                ),
+            )
+
+            assertEquals(0, fixture.transport.closeCalls.get())
+            assertNull(fixture.failed.get())
+            assertNull(fixture.closed.get())
+            assertTrue(
+                fixture.controlCodec.encodedReferences.single().all {
+                    it == 0.toByte()
+                },
+            )
+
+            releaseActorTask.countDown()
+            assertTrue(queuedTaskCompleted.await(5, TimeUnit.SECONDS))
+            assertEquals(
+                4L,
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(6),
+                ),
+            )
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            assertEquals(0, fixture.transport.closeCalls.get())
+            assertNull(fixture.failed.get())
+        } finally {
+            releaseActorTask.countDown()
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies both logical send-count and encoded-byte limits include queued and native-accepted
+     * writes until exact completion.
+     */
+    @Test
+    fun outboundLedgerEnforcesCountAndByteBudgets() {
+        val countFixture = Fixture()
+        try {
+            countFixture.becomeReady()
+            assertEquals(
+                (3L..10L).toList(),
+                (1..8).map {
+                    countFixture.actor.sendControlRequest(0x0200, byteArrayOf(it.toByte()))
+                },
+            )
+            assertNull(
+                countFixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(99),
+                ),
+            )
+            assertTrue(waitUntil { countFixture.transport.sends.size == 9 })
+
+            countFixture.transport.emitSendComplete(5)
+            assertTrue(
+                waitUntil {
+                    countFixture.controlCodec.encodedReferences[3].all {
+                        it == 0.toByte()
+                    }
+                },
+            )
+            assertEquals(
+                12L,
+                countFixture.actor.sendControlRequest(0x0200, byteArrayOf(11)),
+            )
+            assertNull(countFixture.failed.get())
+        } finally {
+            countFixture.close()
+        }
+
+        val byteFixture = Fixture()
+        try {
+            byteFixture.becomeReady()
+            val maximumPayload = ByteArray(65_536) { 7 }
+            repeat(3) {
+                assertNotNull(
+                    byteFixture.actor.sendControlRequest(
+                        0x0200,
+                        maximumPayload,
+                    ),
+                )
+            }
+            assertNull(
+                byteFixture.actor.sendControlRequest(
+                    0x0200,
+                    maximumPayload,
+                ),
+            )
+            assertNull(byteFixture.failed.get())
+        } finally {
+            byteFixture.close()
+        }
+    }
+
+    /**
+     * Verifies completions may arrive out of order, while an unknown or duplicate completion is a
+     * protocol failure and terminal cleanup overwrites every still-pending frame.
+     */
+    @Test
+    fun outboundCompletionOrderIsFreeButDuplicateFailsClosed() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            assertNotNull(fixture.actor.sendControlRequest(0x0200, byteArrayOf(1)))
+            assertNotNull(fixture.actor.sendControlRequest(0x0201, byteArrayOf(2)))
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+
+            fixture.transport.emitSendComplete(3)
+            fixture.transport.emitSendComplete(2)
+            assertTrue(
+                waitUntil {
+                    fixture.controlCodec.encodedReferences.all { frame ->
+                        frame.all { it == 0.toByte() }
+                    }
+                },
+            )
+            assertNull(fixture.failed.get())
+
+            fixture.transport.emitSendComplete(2)
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies request correlations never wrap into the Host replay window, while private
+     * transport tags may wrap to two and skip tags that are still pending.
+     */
+    @Test
+    fun correlationExhaustsButTransportTagWrapsSafely() {
+        val correlationFixture = Fixture()
+        try {
+            correlationFixture.becomeReady()
+            setPrivateLong(
+                correlationFixture.actor,
+                "nextCorrelationId",
+                Long.MAX_VALUE,
+            )
+
+            assertEquals(
+                Long.MAX_VALUE,
+                correlationFixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(1),
+                ),
+            )
+            assertNull(
+                correlationFixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(2),
+                ),
+            )
+            assertNull(correlationFixture.failed.get())
+        } finally {
+            correlationFixture.close()
+        }
+
+        val tagFixture = Fixture()
+        try {
+            tagFixture.becomeReady()
+            assertEquals(
+                3L,
+                tagFixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(3),
+                ),
+            )
+            setPrivateLong(tagFixture.actor, "nextControlTag", Long.MAX_VALUE)
+            assertEquals(
+                4L,
+                tagFixture.actor.sendControlRequest(
+                    0x0201,
+                    byteArrayOf(4),
+                ),
+            )
+            assertEquals(
+                5L,
+                tagFixture.actor.sendControlRequest(
+                    0x0202,
+                    byteArrayOf(5),
+                ),
+            )
+
+            assertTrue(waitUntil { tagFixture.transport.sends.size == 4 })
+            assertEquals(
+                listOf(2L, Long.MAX_VALUE, 3L),
+                tagFixture.transport.sends.drop(1).map { it.tag },
+            )
+            assertNull(tagFixture.failed.get())
+        } finally {
+            tagFixture.close()
+        }
+    }
+
+    /**
+     * Verifies a failed completion is terminal and overwrites the completed frame plus every
+     * other write still retained by the actor ledger.
+     */
+    @Test
+    fun failedOutboundCompletionFailsClosedAndClearsLedger() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            assertNotNull(fixture.actor.sendControlRequest(0x0200, byteArrayOf(1)))
+            assertNotNull(fixture.actor.sendControlRequest(0x0201, byteArrayOf(2)))
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+
+            fixture.transport.emitSendComplete(2, QuicNativeStatus.TRANSPORT_FAILURE)
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertTrue(
+                fixture.controlCodec.encodedReferences.all { frame ->
+                    frame.all { it == 0.toByte() }
+                },
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a native send rejection fails closed and overwrites the exact encoded request that
+     * was already accepted by the non-blocking public boundary.
+     */
+    @Test
+    fun nativeOutboundRejectionFailsClosedAndZeroizesFrame() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            fixture.transport.acceptSends.set(false)
+
+            assertEquals(
+                3L,
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(9),
+                ),
+            )
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertTrue(
+                fixture.controlCodec.encodedReferences.single().all {
+                    it == 0.toByte()
+                },
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a synchronous non-fatal transport extension failure becomes one protocol failure,
+     * clears the ledger, and cannot escape the bounded actor thread.
+     */
+    @Test
+    fun synchronousNonFatalSendFailureFailsClosedWithoutEscaping() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            fixture.transport.sendFailure = IllegalStateException("send failed")
+
+            assertEquals(
+                3L,
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(9),
+                ),
+            )
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertTrue(
+                fixture.controlCodec.encodedReferences.single().all {
+                    it == 0.toByte()
+                },
+            )
+            assertNull(fixture.actorFatalFailure.get())
+            assertEquals(1, fixture.transport.closeCalls.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a synchronous fatal transport extension failure runs terminal cleanup and then
+     * reaches the actor thread's uncaught-failure boundary with its exact identity.
+     */
+    @Test
+    fun synchronousFatalSendFailureCleansThenRethrows() {
+        val fixture = Fixture()
+        val fatal = TestVirtualMachineError()
+        try {
+            fixture.becomeReady()
+            fixture.transport.sendFailure = fatal
+
+            assertEquals(
+                3L,
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(9),
+                ),
+            )
+
+            assertTrue(waitUntil { fixture.actorFatalFailure.get() === fatal })
+            assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
+            assertTrue(
+                fixture.controlCodec.encodedReferences.single().all {
+                    it == 0.toByte()
+                },
+            )
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies only successful local FIN completion, peer FIN, and exact normal native closure
+     * publish a non-failure terminal Closed event.
+     */
+    @Test
+    fun completeBidirectionalFinPublishesGracefulClosed() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            fixture.transport.emitData(122, ByteArray(0), fin = true)
+            assertTrue(waitUntil { fixture.controlData.singleOrNull()?.fin == true })
+            assertTrue(fixture.actor.finishControlStream())
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            val finTag = fixture.transport.sends.last().tag
+            fixture.transport.emitSendComplete(finTag)
+            fixture.transport.emitClosed()
+
+            assertTrue(waitUntil { fixture.closed.get() != null })
+            assertEquals(fixture.transport.generation, fixture.closed.get()?.generation)
+            assertNull(fixture.failed.get())
+            assertEquals(1, fixture.transport.closeCalls.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a non-fatal Java transport-release exception cannot suppress an already-claimed
+     * graceful Closed publication and strand the runtime reservation.
+     */
+    @Test
+    fun gracefulCloseContainsNonFatalTransportReleaseFailure() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            fixture.transport.emitData(122, ByteArray(0), fin = true)
+            assertTrue(waitUntil { fixture.controlData.singleOrNull()?.fin == true })
+            assertTrue(fixture.actor.finishControlStream())
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            fixture.transport.emitSendComplete(fixture.transport.sends.last().tag)
+            fixture.transport.closeFailure = IllegalStateException("release failed")
+
+            fixture.transport.emitClosed()
+
+            assertTrue(waitUntil { fixture.closed.get() != null })
+            assertNull(fixture.failed.get())
+            assertNull(fixture.actorFatalFailure.get())
+            assertEquals(1, fixture.transport.closeCalls.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies native closure before local FIN completion remains a transport failure even if the
+     * peer has already closed its sending direction.
+     */
+    @Test
+    fun nativeCloseBeforeLocalFinCompletionFailsClosed() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            fixture.transport.emitData(122, ByteArray(0), fin = true)
+            assertTrue(waitUntil { fixture.controlData.singleOrNull()?.fin == true })
+            assertTrue(fixture.actor.finishControlStream())
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+
+            fixture.transport.emitClosed()
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.TRANSPORT_CLOSED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertNull(fixture.closed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies native failure claims the terminal state before cleanup, so concurrent send and
+     * caller close cannot reserve bytes or suppress the already-won Failed publication.
+     */
+    @Test
+    fun nativeFailureClaimFencesSendAndSurvivesConcurrentClose() {
+        val fixture = Fixture()
+        val cleanupEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseCleanup = java.util.concurrent.CountDownLatch(1)
+        try {
+            fixture.becomeReady()
+            fixture.proofs.cancelGenerationAction = {
+                cleanupEntered.countDown()
+                releaseCleanup.await(5, TimeUnit.SECONDS)
+            }
+            fixture.transport.emitClosed(
+                status = QuicNativeStatus.TRANSPORT_FAILURE,
+                appCode = 0x1001,
+            )
+            assertTrue(cleanupEntered.await(5, TimeUnit.SECONDS))
+            val codecCalls = fixture.controlCodec.requestCalls.get()
+
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(9),
+                ),
+            )
+            fixture.actor.close()
+            assertEquals(codecCalls, fixture.controlCodec.requestCalls.get())
+
+            releaseCleanup.countDown()
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.TRANSPORT_CLOSED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertNull(fixture.closed.get())
+            assertEquals(1, fixture.transport.closeCalls.get())
+        } finally {
+            releaseCleanup.countDown()
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies graceful native closure claims terminal publication before cleanup, so a concurrent
+     * caller close cannot replace or suppress the Closed event.
+     */
+    @Test
+    fun gracefulClaimSurvivesConcurrentCallerClose() {
+        val fixture = Fixture()
+        val cleanupEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseCleanup = java.util.concurrent.CountDownLatch(1)
+        try {
+            fixture.becomeReady()
+            fixture.transport.emitData(122, ByteArray(0), fin = true)
+            assertTrue(waitUntil { fixture.controlData.singleOrNull()?.fin == true })
+            assertTrue(fixture.actor.finishControlStream())
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            fixture.transport.emitSendComplete(fixture.transport.sends.last().tag)
+            fixture.proofs.cancelGenerationAction = {
+                cleanupEntered.countDown()
+                releaseCleanup.await(5, TimeUnit.SECONDS)
+            }
+
+            fixture.transport.emitClosed()
+            assertTrue(cleanupEntered.await(5, TimeUnit.SECONDS))
+            val codecCalls = fixture.controlCodec.requestCalls.get()
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(7),
+                ),
+            )
+            assertEquals(codecCalls, fixture.controlCodec.requestCalls.get())
+            fixture.actor.close()
+            releaseCleanup.countDown()
+
+            assertTrue(waitUntil { fixture.closed.get() != null })
+            assertNull(fixture.failed.get())
+            assertEquals(1, fixture.transport.closeCalls.get())
+        } finally {
+            releaseCleanup.countDown()
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies caller close that claims first preserves its original silent-cancellation
+     * semantics and drops a later native Closed callback.
+     */
+    @Test
+    fun callerCloseClaimSuppressesLaterNativeTerminalEvent() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+
+            fixture.actor.close()
+            assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
+            fixture.transport.emitClosed(
+                status = QuicNativeStatus.TRANSPORT_FAILURE,
+                appCode = 0x1001,
+            )
+
+            assertNull(fixture.failed.get())
+            assertNull(fixture.closed.get())
+            assertEquals(1, fixture.transport.closeCalls.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies FIN completion cannot imply graceful shutdown while an earlier write still owns
+     * native-completion budget, because MsQuic completions need not follow submission order.
+     */
+    @Test
+    fun finCompletionBeforeEarlierRequestDoesNotPermitGracefulClose() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            assertEquals(
+                3L,
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(1, 2, 3),
+                ),
+            )
+            assertTrue(fixture.actor.finishControlStream())
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+            fixture.transport.emitData(122, ByteArray(0), fin = true)
+            assertTrue(waitUntil { fixture.controlData.singleOrNull()?.fin == true })
+
+            fixture.transport.emitSendComplete(3)
+            fixture.transport.emitClosed()
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.TRANSPORT_CLOSED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertNull(fixture.closed.get())
+            assertTrue(
+                fixture.controlCodec.encodedReferences.single().all {
+                    it == 0.toByte()
+                },
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies native submission and caller close share one lifecycle boundary: once an outbound
+     * send has entered transport submission, close waits, then terminal cleanup clears its ledger.
+     */
+    @Test
+    fun outboundSendSubmissionLinearizesBeforeConcurrentClose() {
+        val fixture = Fixture()
+        val sendEntered = java.util.concurrent.CountDownLatch(1)
+        val allowSendReturn = java.util.concurrent.CountDownLatch(1)
+        val closeStarted = java.util.concurrent.CountDownLatch(1)
+        val closeReturned = java.util.concurrent.CountDownLatch(1)
+        try {
+            fixture.becomeReady()
+            fixture.transport.sendAction = {
+                sendEntered.countDown()
+                allowSendReturn.await(5, TimeUnit.SECONDS)
+            }
+            assertEquals(
+                3L,
+                fixture.actor.sendControlRequest(
+                    0x0200,
+                    byteArrayOf(9, 8, 7),
+                ),
+            )
+            assertTrue(sendEntered.await(5, TimeUnit.SECONDS))
+            val closer =
+                Thread {
+                    closeStarted.countDown()
+                    fixture.actor.close()
+                    closeReturned.countDown()
+                }
+            closer.start()
+            assertTrue(closeStarted.await(5, TimeUnit.SECONDS))
+            assertFalse(closeReturned.await(50, TimeUnit.MILLISECONDS))
+
+            allowSendReturn.countDown()
+
+            assertTrue(closeReturned.await(5, TimeUnit.SECONDS))
+            closer.join(5_000)
+            assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
+            assertEquals(2L, fixture.transport.sends.last().tag)
+            assertTrue(
+                fixture.controlCodec.encodedReferences.single().all {
+                    it == 0.toByte()
+                },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            allowSendReturn.countDown()
+            fixture.close()
+        }
+    }
+
     private class Fixture(
         responseHostId: ByteArray? = null,
+        maximumControlPayload: Int = 65_536,
         timeoutMillis: Long = 1_000,
         connectionTimeoutMillis: Long = 1_000,
         actorQueueCapacity: Int = 32,
@@ -590,13 +1579,22 @@ class StreamingQuicConnectionActorTest {
             )
         val transport = FakeTransport()
         val proofs = FakeProofScheduler()
-        val codec = FakeAdmissionCodec(responseHostId ?: hostId)
+        val codec =
+            FakeAdmissionCodec(
+                responseHostId ?: hostId,
+                maximumControlPayload,
+            )
         val ready = AtomicReference<StreamingConnectionEvent.Ready?>()
+        val closed = AtomicReference<StreamingConnectionEvent.Closed?>()
         val failed = AtomicReference<StreamingConnectionEvent.Failed?>()
         val controlData = CopyOnWriteArrayList<StreamingConnectionEvent.ControlData>()
         val events = CopyOnWriteArrayList<StreamingConnectionEvent>()
         val actorFatalFailure = AtomicReference<Throwable?>()
         val scheduler = ScheduledThreadPoolExecutor(1)
+        val controlCodec = FakeControlCodec()
+        val readyAction = AtomicReference<(() -> Unit)?>(null)
+        val readyActionCompleted =
+            AtomicReference<java.util.concurrent.CountDownLatch?>(null)
         val actor =
             StreamingQuicConnectionActor(
                 "host.example",
@@ -610,7 +1608,15 @@ class StreamingQuicConnectionActorTest {
                     when (it) {
                         is StreamingConnectionEvent.Ready -> ready.set(it)
                         is StreamingConnectionEvent.ControlData -> controlData.add(it)
+                        is StreamingConnectionEvent.Closed -> closed.set(it)
                         is StreamingConnectionEvent.Failed -> failed.set(it)
+                    }
+                    if (it is StreamingConnectionEvent.Ready) {
+                        try {
+                            readyAction.get()?.invoke()
+                        } finally {
+                            readyActionCompleted.get()?.countDown()
+                        }
                     }
                 },
                 QuicTransportFactory {
@@ -618,6 +1624,7 @@ class StreamingQuicConnectionActorTest {
                     transport
                 },
                 codec,
+                controlCodec,
                 actorQueueCapacity = actorQueueCapacity,
                 connectionTimeoutMillis = connectionTimeoutMillis,
                 admissionTimeoutMillis = timeoutMillis,
@@ -642,6 +1649,23 @@ class StreamingQuicConnectionActorTest {
             assertTrue(waitUntil { transport.lastSend.get() != null })
         }
 
+        fun becomeReady() {
+            startThroughProof()
+            transport.emitData(0, ByteArray(122))
+            assertTrue(waitUntil { ready.get() != null })
+            readyActionCompleted.get()?.let {
+                assertTrue(it.await(5, TimeUnit.SECONDS))
+            }
+        }
+
+        fun setReadyAction(action: () -> Unit) {
+            check(ready.get() == null) {
+                "READY action must be installed before admission completes"
+            }
+            readyActionCompleted.set(java.util.concurrent.CountDownLatch(1))
+            readyAction.set(action)
+        }
+
         fun close() {
             actor.close()
             scheduler.shutdownNow()
@@ -650,14 +1674,25 @@ class StreamingQuicConnectionActorTest {
     }
 
     private class FakeTransport : QuicTransport {
+        data class Send(
+            val data: ByteArray,
+            val fin: Boolean,
+            val tag: Long,
+        )
+
         override val generation: Long = 77
         lateinit var listener: QuicTransportListener
         val started = AtomicBoolean(false)
         val closeCalls = AtomicInteger()
         val promoteCalls = AtomicInteger()
         val lastSend = AtomicReference<ByteArray?>()
+        val sends = CopyOnWriteArrayList<Send>()
         val lastCloseCode = AtomicReference<Long?>()
         var startAction: (() -> Unit)? = null
+        var sendAction: (() -> Unit)? = null
+        var sendFailure: Throwable? = null
+        var closeFailure: Throwable? = null
+        val acceptSends = AtomicBoolean(true)
 
         override fun start(config: QuicTransportConfig): Boolean {
             assertEquals("host.example", config.host)
@@ -672,9 +1707,13 @@ class StreamingQuicConnectionActorTest {
             fin: Boolean,
             tag: Long,
         ): Boolean {
-            assertFalse(fin)
-            assertEquals(1L, tag)
+            sendAction?.invoke()
+            sendFailure?.let { throw it }
+            if (!acceptSends.get()) {
+                return false
+            }
             lastSend.set(data.clone())
+            sends.add(Send(data.clone(), fin, tag))
             return true
         }
 
@@ -686,6 +1725,7 @@ class StreamingQuicConnectionActorTest {
         override fun close(appCode: Long) {
             closeCalls.incrementAndGet()
             lastCloseCode.set(appCode)
+            closeFailure?.let { throw it }
         }
 
         override fun close() {
@@ -703,13 +1743,16 @@ class StreamingQuicConnectionActorTest {
             )
         }
 
-        fun emitSendComplete() {
+        fun emitSendComplete(
+            tag: Long = 1,
+            status: Int = QuicNativeStatus.SUCCESS,
+        ) {
             listener.onEvent(
                 QuicTransportEvent.Stream0SendComplete(
                     generation,
                     2,
-                    1,
-                    QuicNativeStatus.SUCCESS,
+                    tag,
+                    status,
                 ),
             )
         }
@@ -731,6 +1774,20 @@ class StreamingQuicConnectionActorTest {
                 ),
             )
         }
+
+        fun emitClosed(
+            status: Int = QuicNativeStatus.SUCCESS,
+            appCode: Long = 0x1000,
+        ) {
+            listener.onEvent(
+                QuicTransportEvent.Closed(
+                    generation,
+                    9_999,
+                    status,
+                    appCode,
+                ),
+            )
+        }
     }
 
     private class FakeProofScheduler : StreamingProofScheduler {
@@ -746,6 +1803,7 @@ class StreamingQuicConnectionActorTest {
         var lastAdmissionHash = ByteArray(0)
         var cancellationFailure: Throwable? = null
         var cancelGenerationFailure: Throwable? = null
+        var cancelGenerationAction: (() -> Unit)? = null
 
         override fun submit(
             generation: Long,
@@ -766,6 +1824,7 @@ class StreamingQuicConnectionActorTest {
 
         override fun cancelGeneration(generation: Long): Int {
             cancelGenerationCalls.incrementAndGet()
+            cancelGenerationAction?.invoke()
             cancelGenerationFailure?.let { throw it }
             return if (cancelled.compareAndSet(false, true)) 1 else 0
         }
@@ -805,6 +1864,7 @@ class StreamingQuicConnectionActorTest {
 
     private class FakeAdmissionCodec(
         private val responseHostId: ByteArray,
+        private val maximumControlPayload: Int,
     ) : StreamingAdmissionCodec {
         val admissionHash = ByteArray(32) { (it + 5).toByte() }
         val admission = byteArrayOf(2, 4, 6, 8)
@@ -844,9 +1904,60 @@ class StreamingQuicConnectionActorTest {
             return StreamingAdmissionResponse(
                 0x3f,
                 responseHostId,
-                65536,
+                maximumControlPayload,
                 16777216,
             )
+        }
+    }
+
+    private class FakeControlCodec : StreamingControlCodec {
+        val encodedReferences = CopyOnWriteArrayList<ByteArray>()
+        val requestPayloads = CopyOnWriteArrayList<ByteArray>()
+        val pingTokens = CopyOnWriteArrayList<ByteArray>()
+        val requestCalls = AtomicInteger()
+        val pingCalls = AtomicInteger()
+        var requestFrameSizeOverride: Int? = null
+        var pingFrameSizeOverride: Int? = null
+        var requestAction: ((Long) -> Unit)? = null
+        var pingAction: ((Long) -> Unit)? = null
+
+        override fun encodeRequest(
+            messageType: Int,
+            correlationId: Long,
+            payload: ByteArray,
+        ): ByteArray {
+            requestCalls.incrementAndGet()
+            require(messageType > 0 && correlationId >= 3)
+            requestAction?.invoke(correlationId)
+            requestPayloads.add(payload.clone())
+            val encoded =
+                requestFrameSizeOverride?.let { ByteArray(it) { 0x5a } }
+                    ?: (ByteArray(24) + payload)
+            return encoded.also {
+                encodedReferences.add(it)
+            }
+        }
+
+        override fun encodePingResponse(
+            correlationId: Long,
+            token: ByteArray,
+        ): ByteArray {
+            pingCalls.incrementAndGet()
+            require(correlationId != 0L && token.size <= 32)
+            pingAction?.invoke(correlationId)
+            pingTokens.add(token.clone())
+            val payload =
+                if (token.isEmpty()) {
+                    ByteArray(0)
+                } else {
+                    ByteArray(8) + token
+                }
+            val encoded =
+                pingFrameSizeOverride?.let { ByteArray(it) { 0x6b } }
+                    ?: (ByteArray(24) + payload)
+            return encoded.also {
+                encodedReferences.add(it)
+            }
         }
     }
 
@@ -856,6 +1967,23 @@ class StreamingQuicConnectionActorTest {
     private class TestVirtualMachineError : VirtualMachineError()
 
     private companion object {
+        fun actorExecutor(actor: StreamingQuicConnectionActor): Executor =
+            actor.javaClass.getDeclaredField("executor").run {
+                isAccessible = true
+                get(actor) as Executor
+            }
+
+        fun setPrivateLong(
+            target: Any,
+            fieldName: String,
+            value: Long,
+        ) {
+            target.javaClass.getDeclaredField(fieldName).apply {
+                isAccessible = true
+                setLong(target, value)
+            }
+        }
+
         fun waitUntil(
             timeoutMillis: Long = 5_000,
             condition: () -> Boolean,

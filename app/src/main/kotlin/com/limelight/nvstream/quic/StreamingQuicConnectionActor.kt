@@ -247,6 +247,65 @@ class NativeStreamingAdmissionCodec : StreamingAdmissionCodec {
 }
 
 /**
+ * Canonical post-admission Control-frame codec used by a Streaming connection actor.
+ *
+ * <p>The adapter keeps wire framing out of the actor and makes JVM actor tests independent of
+ * JNI. Implementations must return a newly owned complete frame and must not retain input arrays.
+ */
+interface StreamingControlCodec {
+    /**
+     * Encode one post-READY Client request.
+     *
+     * @param messageType Protocol-v1 request message type.
+     * @param correlationId Client correlation ID greater than the reserved IDs 1 and 2.
+     * @param payload Complete canonical message payload.
+     * @return Newly owned, preface-free Control frame.
+     */
+    fun encodeRequest(
+        messageType: Int,
+        correlationId: Long,
+        payload: ByteArray,
+    ): ByteArray
+
+    /**
+     * Encode one successful PING response that echoes the peer token.
+     *
+     * @param correlationId Correlation ID copied from the peer PING request.
+     * @param token Raw token bytes, or an empty array when the request omitted a token.
+     * @return Newly owned, preface-free PING response frame.
+     */
+    fun encodePingResponse(
+        correlationId: Long,
+        token: ByteArray,
+    ): ByteArray
+}
+
+/**
+ * Production post-admission Control codec backed by moonlight-common-c.
+ */
+class NativeStreamingControlCodec : StreamingControlCodec {
+    override fun encodeRequest(
+        messageType: Int,
+        correlationId: Long,
+        payload: ByteArray,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyControlRequest(
+            messageType,
+            correlationId,
+            payload,
+        )
+
+    override fun encodePingResponse(
+        correlationId: Long,
+        token: ByteArray,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyPingResponse(
+            correlationId,
+            token,
+        )
+}
+
+/**
  * Terminal failure categories exposed by a Streaming actor or its production session runtime.
  */
 enum class StreamingConnectionFailure {
@@ -323,6 +382,15 @@ sealed class StreamingConnectionEvent {
     }
 
     /**
+     * Both Control-stream directions and the native connection closed normally.
+     *
+     * @property generation Process-local transport generation.
+     */
+    class Closed(
+        val generation: Long,
+    ) : StreamingConnectionEvent()
+
+    /**
      * The connection failed closed.
      *
      * @property generation Process-local transport generation.
@@ -343,7 +411,7 @@ fun interface StreamingConnectionListener {
     /**
      * Handle one actor event.
      *
-     * @param event Ready state, ordered control data, or terminal failure.
+     * @param event Ready state, ordered control data, graceful close, or terminal failure.
      */
     fun onEvent(event: StreamingConnectionEvent)
 }
@@ -356,7 +424,9 @@ fun interface StreamingConnectionListener {
  * returns to the same executor. The actor publishes [StreamingConnectionEvent.Ready] only after
  * exact Host pinning, a regular exporter-bound Client Proof, canonical CLIENT_HELLO success, and
  * native transport promotion. After promotion, contiguous non-early stream-zero bytes and FIN are
- * published as [StreamingConnectionEvent.ControlData] in absolute-offset order.
+ * published as [StreamingConnectionEvent.ControlData] in absolute-offset order. Post-READY
+ * requests are canonicalized by [StreamingControlCodec], admitted through a bounded send ledger,
+ * and released only by their exact native send-completion tag.
  *
  * @param host Host route selected by discovery or user configuration.
  * @param port Host QUIC UDP port.
@@ -364,9 +434,10 @@ fun interface StreamingConnectionListener {
  * @param capabilityBits Defined Client capability bits.
  * @param softwareVersionUtf8 Canonical UTF-8 Artemis version bytes.
  * @param proofScheduler Process-wide bounded Keystore scheduler.
- * @param listener Ready, ordered control-data, or failure listener.
+ * @param listener Ready, ordered control-data, graceful-close, or failure listener.
  * @param transportFactory Instance transport factory.
  * @param admissionCodec Shared protocol codec.
+ * @param controlCodec Shared post-READY Control-frame codec.
  * @param actorQueueCapacity Maximum queued actor tasks.
  * @param connectionTimeoutMillis Deadline from start until a TLS handshake event is accepted.
  * @param admissionTimeoutMillis Deadline after TLS completion.
@@ -382,6 +453,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     transportFactory: QuicTransportFactory =
         QuicTransportFactory { NativeQuicTransport(it) },
     private val admissionCodec: StreamingAdmissionCodec = NativeStreamingAdmissionCodec(),
+    private val controlCodec: StreamingControlCodec = NativeStreamingControlCodec(),
     actorQueueCapacity: Int = DEFAULT_ACTOR_QUEUE_CAPACITY,
     private val connectionTimeoutMillis: Long = DEFAULT_CONNECTION_TIMEOUT_MILLIS,
     private val admissionTimeoutMillis: Long = DEFAULT_ADMISSION_TIMEOUT_MILLIS,
@@ -396,6 +468,25 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         READY,
         FAILED,
         CLOSED,
+    }
+
+    /**
+     * Winner of the single terminal lifecycle race, guarded by [terminalPublicationLock].
+     */
+    private enum class TerminalClaim {
+        NONE,
+        CALLER_CLOSE,
+        FAILED,
+        GRACEFUL_CLOSED,
+    }
+
+    /**
+     * Terminal action atomically selected while processing one native Closed event.
+     */
+    private enum class NativeCloseDisposition {
+        IGNORE,
+        FAILED,
+        GRACEFUL_CLOSED,
     }
 
     private sealed class OwnedTransportEvent {
@@ -435,6 +526,22 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         }
     }
 
+    /**
+     * One accepted logical Control-stream write retained until native completion or terminal
+     * cleanup.
+     *
+     * @property tag Transport completion tag independent of protocol correlation IDs.
+     * @property correlationId Protocol request correlation ID, or `null` for FIN.
+     * @property bytes Complete encoded frame, empty only for FIN.
+     * @property fin Whether this write closes the local Control-stream direction.
+     */
+    private class PendingOutboundSend(
+        val tag: Long,
+        val correlationId: Long?,
+        val bytes: ByteArray,
+        val fin: Boolean,
+    )
+
     private val softwareVersion = softwareVersionUtf8.clone()
     private val executor: ThreadPoolExecutor
     private val transportRef = AtomicReference<QuicTransport?>()
@@ -444,6 +551,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     private val terminalPublicationLock = Any()
     private val transport: QuicTransport
     private var state = State.NEW
+    private var terminalClaim = TerminalClaim.NONE
     @Volatile
     private var admission: StreamingAdmissionRequest? = null
     private var proofCancellation: StreamingProofCancellation? = null
@@ -454,6 +562,16 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     private var nextControlOffset = STREAMING_RESPONSE_BYTES.toLong()
     private var controlFinReceived = false
     private var proofSendCompleted = false
+    private val outboundSends = LinkedHashMap<Long, PendingOutboundSend>()
+    private var pendingOutboundBytes = 0
+    private var nextControlTag = FIRST_CONTROL_SEND_TAG
+    private var nextCorrelationId = FIRST_CONTROL_CORRELATION_ID
+    private var outboundApiReady = false
+    private var negotiatedMaximumControlPayload = 0
+    private var localFinRequested = false
+    private var localFinSubmitted = false
+    private var localFinCompleted = false
+    private var outboundApiCallInProgress = false
 
     init {
         require(actorQueueCapacity in 1..MAX_ACTOR_QUEUE_CAPACITY) {
@@ -504,6 +622,163 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     }
 
     /**
+     * Queue one canonical post-READY Client request without blocking for native I/O.
+     *
+     * <p>Acceptance reserves one of eight logical sends and its encoded bytes until the matching
+     * native send completion. The encoded payload must also fit the Host maximum negotiated during
+     * admission. The returned correlation ID identifies the protocol request; it is deliberately
+     * independent of the transport completion tag. Invalid input, pre-READY use, local-FIN
+     * submission, terminal state, negotiated-limit rejection, and bounded-ledger exhaustion
+     * return `null`.
+     *
+     * @param messageType Supported post-READY Client request message type.
+     * @param payload Complete canonical request payload. It is copied before this method returns.
+     * @return Newly allocated correlation ID, or `null` when the request was not accepted.
+     */
+    fun sendControlRequest(
+        messageType: Int,
+        payload: ByteArray,
+    ): Long? {
+        val payloadCopy = payload.clone()
+        var encoded: ByteArray? = null
+        var correlationId: Long? = null
+        try {
+            synchronized(terminalPublicationLock) {
+                if (outboundApiCallInProgress || !canAcceptOutboundLocked()) {
+                    return null
+                }
+                outboundApiCallInProgress = true
+                try {
+                    val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
+                    val frame =
+                        try {
+                            controlCodec.encodeRequest(
+                                messageType,
+                                allocatedCorrelationId,
+                                payloadCopy,
+                            )
+                        } catch (_: IllegalArgumentException) {
+                            return null
+                        } catch (_: IllegalStateException) {
+                            return null
+                        }
+                    encoded = frame
+                    if (!canAcceptOutboundLocked() ||
+                        !reserveOutboundLocked(frame, allocatedCorrelationId, false)
+                    ) {
+                        return null
+                    }
+                    correlationId = allocatedCorrelationId
+                    val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
+                    if (!submitActor { submitOutboundOnActor(tag) }) {
+                        discardOutboundLocked(tag)
+                        correlationId = null
+                    } else {
+                        encoded = null
+                    }
+                } finally {
+                    outboundApiCallInProgress = false
+                }
+            }
+        } finally {
+            Arrays.fill(payloadCopy, 0.toByte())
+            encoded?.let { Arrays.fill(it, 0.toByte()) }
+        }
+        return correlationId
+    }
+
+    /**
+     * Queue one canonical successful PING response without exposing a general response builder.
+     *
+     * @param correlationId Correlation ID copied from a post-READY peer PING request.
+     * @param token Raw 0-32 byte peer token. It is copied before this method returns.
+     * @return Whether the bounded actor and negotiated Host payload limit accepted the response.
+     */
+    fun sendPingResponse(
+        correlationId: Long,
+        token: ByteArray,
+    ): Boolean {
+        val tokenCopy = token.clone()
+        var encoded: ByteArray? = null
+        var accepted = false
+        try {
+            synchronized(terminalPublicationLock) {
+                if (outboundApiCallInProgress || !canAcceptOutboundLocked()) {
+                    return false
+                }
+                outboundApiCallInProgress = true
+                try {
+                    val frame =
+                        try {
+                            controlCodec.encodePingResponse(correlationId, tokenCopy)
+                        } catch (_: IllegalArgumentException) {
+                            return false
+                        } catch (_: IllegalStateException) {
+                            return false
+                        }
+                    encoded = frame
+                    if (!canAcceptOutboundLocked() ||
+                        !reserveOutboundLocked(frame, correlationId, false)
+                    ) {
+                        return false
+                    }
+                    val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
+                    if (!submitActor { submitOutboundOnActor(tag) }) {
+                        discardOutboundLocked(tag)
+                    } else {
+                        encoded = null
+                        accepted = true
+                    }
+                } finally {
+                    outboundApiCallInProgress = false
+                }
+            }
+        } finally {
+            Arrays.fill(tokenCopy, 0.toByte())
+            encoded?.let { Arrays.fill(it, 0.toByte()) }
+        }
+        return accepted
+    }
+
+    /**
+     * Queue an empty FIN write that closes the local Control-stream direction.
+     *
+     * <p>FIN shares the bounded send-count ledger, is tracked until its exact successful native
+     * completion, and permanently fences later request or response submissions.
+     *
+     * @return Whether this call uniquely reserved and queued local FIN.
+     */
+    fun finishControlStream(): Boolean {
+        var accepted = false
+        synchronized(terminalPublicationLock) {
+            if (outboundApiCallInProgress ||
+                !canAcceptOutboundLocked() ||
+                localFinRequested
+            ) {
+                return false
+            }
+            outboundApiCallInProgress = true
+            try {
+                val frame = ByteArray(0)
+                if (!reserveOutboundLocked(frame, null, true)) {
+                    return false
+                }
+                localFinRequested = true
+                val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
+                if (!submitActor { submitOutboundOnActor(tag) }) {
+                    discardOutboundLocked(tag)
+                    localFinRequested = false
+                } else {
+                    accepted = true
+                }
+            } finally {
+                outboundApiCallInProgress = false
+            }
+        }
+        return accepted
+    }
+
+    /**
      * Close the actor and its native transport. This operation is idempotent.
      */
     override fun close() {
@@ -528,11 +803,13 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     private fun requestClose(appCode: Long) {
         val claimed =
             synchronized(terminalPublicationLock) {
-                if (closeRequested.get()) {
+                if (terminalClaim != TerminalClaim.NONE) {
                     false
                 } else {
+                    terminalClaim = TerminalClaim.CALLER_CLOSE
                     requestedCloseCode.set(appCode)
                     closeRequested.set(true)
+                    outboundApiReady = false
                     true
                 }
             }
@@ -643,16 +920,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             is OwnedTransportEvent.Handshake -> handleHandshake(event)
             is OwnedTransportEvent.Data -> handleData(event)
             is OwnedTransportEvent.SendComplete -> handleSendComplete(event)
-            is OwnedTransportEvent.Closed -> {
-                if (state != State.FAILED && state != State.CLOSED) {
-                    fail(
-                        StreamingConnectionFailure.TRANSPORT_CLOSED,
-                        IllegalStateException(
-                            "Native transport closed with status ${event.status}, code ${event.appCode}",
-                        ),
-                    )
-                }
-            }
+            is OwnedTransportEvent.Closed -> handleNativeClosed(event)
         }
     }
 
@@ -967,16 +1235,324 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Test whether the public non-blocking send boundary may reserve another write.
+     *
+     * @return Whether READY remains published and local FIN has not been requested.
+     */
+    private fun canAcceptOutboundLocked(): Boolean =
+        terminalClaim == TerminalClaim.NONE &&
+            outboundApiReady &&
+            !localFinRequested &&
+            !closeRequested.get() &&
+            state == State.READY
+
+    /**
+     * Allocate one correlation ID outside the proof/admission namespace.
+     *
+     * <p>Protocol-v1 request correlations in one sending direction are strictly monotonic.
+     * Exhausting the positive 63-bit namespace therefore rejects further requests and requires a
+     * new connection; it must never wrap and replay an older correlation.
+     *
+     * @return Next monotonic correlation ID, or `null` after namespace exhaustion.
+     */
+    private fun allocateCorrelationIdLocked(): Long? {
+        val candidate = nextCorrelationId
+        if (candidate < FIRST_CONTROL_CORRELATION_ID) {
+            return null
+        }
+        nextCorrelationId =
+            if (candidate == Long.MAX_VALUE) {
+                EXHAUSTED_CONTROL_CORRELATION_ID
+            } else {
+                candidate + 1
+            }
+        return candidate
+    }
+
+    /**
+     * Allocate one transport completion tag independent of protocol correlation IDs.
+     *
+     * @return Available positive tag other than the reserved proof tag, or `null`.
+     */
+    private fun allocateControlTagLocked(): Long? {
+        repeat(MAX_PENDING_OUTBOUND_SENDS + 1) {
+            val candidate = nextControlTag
+            nextControlTag =
+                if (candidate == Long.MAX_VALUE) {
+                    FIRST_CONTROL_SEND_TAG
+                } else {
+                    candidate + 1
+                }
+            if (candidate >= FIRST_CONTROL_SEND_TAG && !outboundSends.containsKey(candidate)) {
+                return candidate
+            }
+        }
+        return null
+    }
+
+    /**
+     * Validate one complete frame against the negotiated Host payload limit and charge it to the
+     * logical send ledger.
+     *
+     * @param bytes Actor-owned encoded bytes, empty only for FIN.
+     * @param correlationId Protocol correlation ID, or `null` for FIN.
+     * @param fin Whether the write closes the local stream direction.
+     * @return Whether count, byte, and tag bounds admitted the write.
+     */
+    private fun reserveOutboundLocked(
+        bytes: ByteArray,
+        correlationId: Long?,
+        fin: Boolean,
+    ): Boolean {
+        val invalidFrame =
+            if (fin) {
+                bytes.isNotEmpty() || correlationId != null
+            } else {
+                correlationId == null ||
+                    bytes.size < CONTROL_MESSAGE_ENVELOPE_BYTES ||
+                    negotiatedMaximumControlPayload !in
+                    (1..MAXIMUM_PROTOCOL_CONTROL_PAYLOAD_BYTES) ||
+                    bytes.size - CONTROL_MESSAGE_ENVELOPE_BYTES >
+                    negotiatedMaximumControlPayload
+            }
+        if (invalidFrame ||
+            outboundSends.size >= MAX_PENDING_OUTBOUND_SENDS ||
+            bytes.size > MAX_PENDING_OUTBOUND_BYTES - pendingOutboundBytes ||
+            (bytes.isEmpty() && !fin)
+        ) {
+            return false
+        }
+        val tag = allocateControlTagLocked() ?: return false
+        outboundSends[tag] =
+            PendingOutboundSend(
+                tag,
+                correlationId,
+                bytes,
+                fin,
+            )
+        pendingOutboundBytes += bytes.size
+        return true
+    }
+
+    /**
+     * Submit one already-reserved write while serializing its send-versus-close boundary.
+     *
+     * @param tag Exact reserved transport completion tag.
+     */
+    private fun submitOutboundOnActor(tag: Long) {
+        var rejected = false
+        var shouldClose = false
+        var submissionFailure: Throwable? = null
+        synchronized(terminalPublicationLock) {
+            val pending = outboundSends[tag]
+            if (pending == null) {
+                shouldClose = closeRequested.get()
+            } else if ((!outboundApiReady || closeRequested.get() || state != State.READY) &&
+                !pending.fin
+            ) {
+                discardOutboundLocked(tag)
+                if (closeRequested.get()) {
+                    shouldClose = true
+                } else {
+                    rejected = true
+                }
+            } else if (pending.fin &&
+                (!outboundApiReady || closeRequested.get() || state != State.READY)
+            ) {
+                discardOutboundLocked(tag)
+                if (closeRequested.get()) {
+                    shouldClose = true
+                } else {
+                    rejected = true
+                }
+            } else {
+                val accepted =
+                    try {
+                        transport.sendStream0(pending.bytes, pending.fin, pending.tag)
+                    } catch (failure: Throwable) {
+                        submissionFailure = failure
+                        false
+                    }
+                if (accepted) {
+                    if (pending.fin) {
+                        localFinSubmitted = true
+                    }
+                } else {
+                    discardOutboundLocked(tag)
+                    rejected = true
+                }
+            }
+        }
+        if (shouldClose) {
+            closeOnActor()
+        } else if ((rejected || submissionFailure != null) &&
+            state != State.FAILED &&
+            state != State.CLOSED
+        ) {
+            try {
+                fail(StreamingConnectionFailure.PROTOCOL_FAILED, submissionFailure)
+            } finally {
+                submissionFailure?.takeIf { isFatal(it) }?.let {
+                    val callerCleanupRequired =
+                        synchronized(terminalPublicationLock) {
+                            terminalClaim == TerminalClaim.CALLER_CLOSE &&
+                                state != State.CLOSED
+                        }
+                    if (callerCleanupRequired) {
+                        try {
+                            closeOnActor()
+                        } catch (cleanupFailure: Throwable) {
+                            appendFailure(it, cleanupFailure)
+                        }
+                    }
+                    throw it
+                }
+            }
+        }
+    }
+
+    /**
+     * Release and overwrite one exact pending write.
+     *
+     * @param tag Transport completion tag.
+     * @return Removed write, or `null` for an unknown or already-completed tag.
+     */
+    private fun discardOutboundLocked(tag: Long): PendingOutboundSend? {
+        val pending = outboundSends.remove(tag) ?: return null
+        pendingOutboundBytes -= pending.bytes.size
+        check(pendingOutboundBytes >= 0) {
+            "Streaming outbound byte budget underflow"
+        }
+        Arrays.fill(pending.bytes, 0.toByte())
+        return pending
+    }
+
+    /**
+     * Overwrite every queued or native-accepted Control write at a terminal fence.
+     */
+    private fun clearOutboundLocked() {
+        for (pending in outboundSends.values) {
+            Arrays.fill(pending.bytes, 0.toByte())
+        }
+        outboundSends.clear()
+        pendingOutboundBytes = 0
+        outboundApiReady = false
+        negotiatedMaximumControlPayload = 0
+    }
+
     private fun handleSendComplete(event: OwnedTransportEvent.SendComplete) {
-        if (event.tag != PROOF_SEND_TAG ||
+        if (event.tag == PROOF_SEND_TAG) {
+            if (event.status != QuicNativeStatus.SUCCESS ||
+                proofSendCompleted ||
+                (state != State.AWAITING_RESPONSE && state != State.READY)
+            ) {
+                fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+                return
+            }
+            proofSendCompleted = true
+            return
+        }
+
+        val pending =
+            synchronized(terminalPublicationLock) {
+                discardOutboundLocked(event.tag)
+            }
+        if (pending == null ||
             event.status != QuicNativeStatus.SUCCESS ||
-            proofSendCompleted ||
-            (state != State.AWAITING_RESPONSE && state != State.READY)
+            state != State.READY
         ) {
             fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
             return
         }
-        proofSendCompleted = true
+        if (pending.fin) {
+            if (!localFinSubmitted || localFinCompleted) {
+                fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+                return
+            }
+            localFinCompleted = true
+        }
+    }
+
+    /**
+     * Accept native closure as graceful only after both stream directions completed normally.
+     *
+     * @param event Exact terminal native status and application code.
+     */
+    private fun handleNativeClosed(event: OwnedTransportEvent.Closed) {
+        val disposition =
+            synchronized(terminalPublicationLock) {
+                if (terminalClaim != TerminalClaim.NONE) {
+                    NativeCloseDisposition.IGNORE
+                } else {
+                    val completeOutboundShutdown =
+                        localFinSubmitted &&
+                            localFinCompleted &&
+                            outboundSends.isEmpty() &&
+                            pendingOutboundBytes == 0
+                    if (state == State.READY &&
+                        completeOutboundShutdown &&
+                        controlFinReceived &&
+                        event.status == QuicNativeStatus.SUCCESS &&
+                        event.appCode == NORMAL_CLOSE_CODE
+                    ) {
+                        check(
+                            claimTerminalLocked(
+                                TerminalClaim.GRACEFUL_CLOSED,
+                                State.CLOSED,
+                            ),
+                        )
+                        NativeCloseDisposition.GRACEFUL_CLOSED
+                    } else {
+                        check(
+                            claimTerminalLocked(
+                                TerminalClaim.FAILED,
+                                State.FAILED,
+                            ),
+                        )
+                        NativeCloseDisposition.FAILED
+                    }
+                }
+        }
+        when (disposition) {
+            NativeCloseDisposition.IGNORE -> Unit
+            NativeCloseDisposition.GRACEFUL_CLOSED -> finishGracefulClose()
+            NativeCloseDisposition.FAILED ->
+                finishClaimedFailure(
+                    StreamingConnectionFailure.TRANSPORT_CLOSED,
+                    IllegalStateException(
+                        "Native transport closed with status ${event.status}, " +
+                            "code ${event.appCode}",
+                    ),
+                )
+        }
+    }
+
+    /**
+     * Finish one already-claimed normal bidirectional Control shutdown.
+     */
+    private fun finishGracefulClose() {
+        var terminalFailure = cleanupAdmission()
+        try {
+            closeTransportOnce(NORMAL_CLOSE_CODE)
+        } catch (closeFailure: Throwable) {
+            if (isFatal(closeFailure)) {
+                terminalFailure = appendFailure(terminalFailure, closeFailure)
+            }
+        }
+        try {
+            if (terminalFailure == null) {
+                publishClaimedTerminal(
+                    TerminalClaim.GRACEFUL_CLOSED,
+                    StreamingConnectionEvent.Closed(
+                        transport.generation,
+                    ),
+                )
+            }
+        } finally {
+            executor.shutdown()
+        }
+        terminalFailure?.let { throw it }
     }
 
     private fun completionFailure(completion: ClientProofCompletion): Throwable =
@@ -996,10 +1572,29 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         reason: StreamingConnectionFailure,
         cause: Throwable?,
     ) {
-        if (state == State.FAILED || state == State.CLOSED) {
+        val claimed =
+            synchronized(terminalPublicationLock) {
+                claimTerminalLocked(
+                    TerminalClaim.FAILED,
+                    State.FAILED,
+                )
+            }
+        if (!claimed) {
             return
         }
-        state = State.FAILED
+        finishClaimedFailure(reason, cause)
+    }
+
+    /**
+     * Finish cleanup and publication for one failure already claimed under the lifecycle lock.
+     *
+     * @param reason Stable actor failure.
+     * @param cause Optional local diagnostic.
+     */
+    private fun finishClaimedFailure(
+        reason: StreamingConnectionFailure,
+        cause: Throwable?,
+    ) {
         var cleanupFatal = cleanupAdmission()
         try {
             closeTransportOnce(applicationCloseCode(reason))
@@ -1010,7 +1605,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         }
         try {
             if (cleanupFatal == null) {
-                publishIfOpen(
+                publishClaimedTerminal(
+                    TerminalClaim.FAILED,
                     StreamingConnectionEvent.Failed(
                         transport.generation,
                         reason,
@@ -1025,11 +1621,22 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     }
 
     private fun closeOnActor() {
-        if (state == State.CLOSED || state == State.FAILED) {
+        val claimed =
+            synchronized(terminalPublicationLock) {
+                if (terminalClaim != TerminalClaim.CALLER_CLOSE ||
+                    state == State.CLOSED
+                ) {
+                    false
+                } else {
+                    outboundApiReady = false
+                    state = State.CLOSED
+                    true
+                }
+            }
+        if (!claimed) {
             executor.shutdown()
             return
         }
-        state = State.CLOSED
         var terminalFailure = cleanupAdmission()
         try {
             closeTransportOnce(requestedCloseCode.get())
@@ -1097,20 +1704,46 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         }
         Arrays.fill(responseBytes, 0.toByte())
         Arrays.fill(softwareVersion, 0.toByte())
+        synchronized(terminalPublicationLock) {
+            clearOutboundLocked()
+        }
         return fatalFailure
     }
 
     /**
      * Fail-close when the bounded actor cannot accept a terminal command.
      *
-     * <p>This fallback deliberately does not mutate actor-owned buffers. When rejection means the
-     * queue is full, its next serialized command observes [closeRequested] and performs
-     * [cleanupAdmission]; when rejection means the executor is terminal, cleanup already ran.
-     * Non-fatal cleanup failures are contained so native release and executor shutdown still run.
+     * <p>This fallback does not mutate admission buffers that may be in use on the actor thread.
+     * Outbound buffers are separately protected by [terminalPublicationLock], so they can be
+     * cancelled and overwritten immediately. When rejection means the queue is full, its next
+     * serialized command observes [closeRequested] and performs the remaining [cleanupAdmission];
+     * when rejection means the executor is terminal, cleanup already ran. Non-fatal cleanup
+     * failures are contained so native release and executor shutdown still run.
      */
     private fun cancelOutsideActor() {
-        synchronized(terminalPublicationLock) {
-            closeRequested.set(true)
+        val ownsFallback =
+            synchronized(terminalPublicationLock) {
+                when (terminalClaim) {
+                    TerminalClaim.NONE -> {
+                        terminalClaim = TerminalClaim.CALLER_CLOSE
+                        closeRequested.set(true)
+                        outboundApiReady = false
+                        clearOutboundLocked()
+                        true
+                    }
+                    TerminalClaim.CALLER_CLOSE -> {
+                        closeRequested.set(true)
+                        outboundApiReady = false
+                        clearOutboundLocked()
+                        true
+                    }
+                    TerminalClaim.FAILED,
+                    TerminalClaim.GRACEFUL_CLOSED,
+                    -> false
+                }
+            }
+        if (!ownsFallback) {
+            return
         }
         var fatalFailure: Throwable? = null
         try {
@@ -1143,7 +1776,60 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
      */
     private fun publishIfOpen(event: StreamingConnectionEvent): Boolean =
         synchronized(terminalPublicationLock) {
-            if (closeRequested.get()) {
+            if (terminalClaim != TerminalClaim.NONE || closeRequested.get()) {
+                false
+            } else {
+                if (event is StreamingConnectionEvent.Ready) {
+                    negotiatedMaximumControlPayload =
+                        event.response.maximumControlPayload
+                    outboundApiReady = true
+                }
+                listener.onEvent(event)
+                true
+            }
+        }
+
+    /**
+     * Atomically claim one actor-owned terminal state and fence every public outbound API.
+     *
+     * @param claim Failure or graceful-close claim.
+     * @param terminalState Matching actor terminal state.
+     * @return Whether no caller or actor terminal path had already won.
+     */
+    private fun claimTerminalLocked(
+        claim: TerminalClaim,
+        terminalState: State,
+    ): Boolean {
+        require(
+            (claim == TerminalClaim.FAILED && terminalState == State.FAILED) ||
+                (claim == TerminalClaim.GRACEFUL_CLOSED && terminalState == State.CLOSED),
+        ) {
+            "Actor terminal claim and state do not match"
+        }
+        if (terminalClaim != TerminalClaim.NONE) {
+            return false
+        }
+        terminalClaim = claim
+        outboundApiReady = false
+        state = terminalState
+        return true
+    }
+
+    /**
+     * Publish the terminal event owned by an already-won actor terminal claim.
+     *
+     * <p>Later caller close cannot suppress this event because it cannot replace [terminalClaim].
+     *
+     * @param claim Exact actor terminal winner.
+     * @param event Matching failure or graceful-close event.
+     * @return Whether the claim still owned terminal publication.
+     */
+    private fun publishClaimedTerminal(
+        claim: TerminalClaim,
+        event: StreamingConnectionEvent,
+    ): Boolean =
+        synchronized(terminalPublicationLock) {
+            if (terminalClaim != claim) {
                 false
             } else {
                 listener.onEvent(event)
@@ -1243,6 +1929,13 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         const val MAX_ADMISSION_TIMEOUT_MILLIS = 10_000L
         const val STREAMING_RESPONSE_BYTES = 122
         const val PROOF_SEND_TAG = 1L
+        const val FIRST_CONTROL_SEND_TAG = 2L
+        const val FIRST_CONTROL_CORRELATION_ID = 3L
+        const val EXHAUSTED_CONTROL_CORRELATION_ID = 0L
+        const val MAX_PENDING_OUTBOUND_SENDS = 8
+        const val MAX_PENDING_OUTBOUND_BYTES = 256 * 1024
+        const val CONTROL_MESSAGE_ENVELOPE_BYTES = 24
+        const val MAXIMUM_PROTOCOL_CONTROL_PAYLOAD_BYTES = 65_536
         const val NORMAL_CLOSE_CODE = 0x1000L
         const val PROTOCOL_VIOLATION_CODE = 0x1001L
         const val AUTHENTICATION_FAILURE_CODE = 0x1002L
