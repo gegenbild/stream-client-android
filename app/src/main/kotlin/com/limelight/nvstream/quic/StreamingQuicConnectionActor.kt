@@ -21,6 +21,7 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -246,7 +247,7 @@ class NativeStreamingAdmissionCodec : StreamingAdmissionCodec {
 }
 
 /**
- * Terminal failure categories exposed by [StreamingQuicConnectionActor].
+ * Terminal failure categories exposed by a Streaming actor or its production session runtime.
  */
 enum class StreamingConnectionFailure {
     /** The actor or native transport could not start. */
@@ -269,10 +270,13 @@ enum class StreamingConnectionFailure {
 
     /** The native transport closed before admission completed. */
     TRANSPORT_CLOSED,
+
+    /** The bounded application callback mailbox could not retain another event. */
+    CALLBACK_MAILBOX_OVERFLOW,
 }
 
 /**
- * Published terminal or ready state from a Streaming actor.
+ * Published state or promoted control-stream data from a Streaming actor.
  */
 sealed class StreamingConnectionEvent {
     /**
@@ -285,6 +289,38 @@ sealed class StreamingConnectionEvent {
         val generation: Long,
         val response: StreamingAdmissionResponse,
     ) : StreamingConnectionEvent()
+
+    /**
+     * Ordered application bytes received after Streaming admission.
+     *
+     * <p>[offset] is the absolute stream-zero offset, including the 122-byte admission response.
+     * The retained bytes are private and [copyData] returns a new array on every call.
+     *
+     * @property generation Process-local transport generation.
+     * @property offset Absolute stream-zero offset of the first retained byte.
+     * @property fin Whether the Host closed its sending side after these bytes.
+     * @constructor Defensively retain promoted control-stream bytes.
+     * @param data Contiguous bytes beginning at [offset].
+     */
+    class ControlData internal constructor(
+        val generation: Long,
+        val offset: Long,
+        data: ByteArray,
+        val fin: Boolean,
+    ) : StreamingConnectionEvent() {
+        private val retainedData = data.clone()
+
+        /** Number of retained control-stream bytes. */
+        val size: Int
+            get() = retainedData.size
+
+        /**
+         * Copy the promoted control-stream bytes.
+         *
+         * @return Independently owned data at [offset].
+         */
+        fun copyData(): ByteArray = retainedData.clone()
+    }
 
     /**
      * The connection failed closed.
@@ -301,13 +337,13 @@ sealed class StreamingConnectionEvent {
 }
 
 /**
- * Receives ready or failed connection state on the actor thread.
+ * Receives state or promoted control-stream data on the actor thread.
  */
 fun interface StreamingConnectionListener {
     /**
      * Handle one actor event.
      *
-     * @param event Ready or terminal failure.
+     * @param event Ready state, ordered control data, or terminal failure.
      */
     fun onEvent(event: StreamingConnectionEvent)
 }
@@ -319,7 +355,8 @@ fun interface StreamingConnectionListener {
  * their event into this executor; Android Keystore work runs in [StreamingProofScheduler] and
  * returns to the same executor. The actor publishes [StreamingConnectionEvent.Ready] only after
  * exact Host pinning, a regular exporter-bound Client Proof, canonical CLIENT_HELLO success, and
- * native transport promotion.
+ * native transport promotion. After promotion, contiguous non-early stream-zero bytes and FIN are
+ * published as [StreamingConnectionEvent.ControlData] in absolute-offset order.
  *
  * @param host Host route selected by discovery or user configuration.
  * @param port Host QUIC UDP port.
@@ -327,7 +364,7 @@ fun interface StreamingConnectionListener {
  * @param capabilityBits Defined Client capability bits.
  * @param softwareVersionUtf8 Canonical UTF-8 Artemis version bytes.
  * @param proofScheduler Process-wide bounded Keystore scheduler.
- * @param listener Ready or failure listener.
+ * @param listener Ready, ordered control-data, or failure listener.
  * @param transportFactory Instance transport factory.
  * @param admissionCodec Shared protocol codec.
  * @param actorQueueCapacity Maximum queued actor tasks.
@@ -403,6 +440,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     private val transportRef = AtomicReference<QuicTransport?>()
     private val startRequested = AtomicBoolean(false)
     private val closeRequested = AtomicBoolean(false)
+    private val requestedCloseCode = AtomicLong(NORMAL_CLOSE_CODE)
     private val terminalPublicationLock = Any()
     private val transport: QuicTransport
     private var state = State.NEW
@@ -413,6 +451,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     private var admissionTimeout: ScheduledFuture<*>? = null
     private val responseBytes = ByteArray(STREAMING_RESPONSE_BYTES)
     private var responseSize = 0
+    private var nextControlOffset = STREAMING_RESPONSE_BYTES.toLong()
+    private var controlFinReceived = false
     private var proofSendCompleted = false
 
     init {
@@ -467,9 +507,34 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
      * Close the actor and its native transport. This operation is idempotent.
      */
     override fun close() {
+        requestClose(NORMAL_CLOSE_CODE)
+    }
+
+    /**
+     * Fail closed with protocol-v1 RESOURCE_LIMIT.
+     *
+     * <p>This narrow internal boundary prevents application callers from selecting arbitrary QUIC
+     * close codes. It races idempotently with ordinary caller close and every terminal actor path.
+     */
+    internal fun closeForResourceLimit() {
+        requestClose(RESOURCE_LIMIT_CODE)
+    }
+
+    /**
+     * Linearize one caller-initiated close code and submit serialized cleanup.
+     *
+     * @param appCode Fixed protocol-v1 application close code.
+     */
+    private fun requestClose(appCode: Long) {
         val claimed =
             synchronized(terminalPublicationLock) {
-                closeRequested.compareAndSet(false, true)
+                if (closeRequested.get()) {
+                    false
+                } else {
+                    requestedCloseCode.set(appCode)
+                    closeRequested.set(true)
+                    true
+                }
             }
         if (!claimed) {
             return
@@ -728,21 +793,61 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     }
 
     private fun handleData(event: OwnedTransportEvent.Data) {
-        if (state != State.AWAITING_RESPONSE ||
-            event.early ||
-            event.fin ||
-            event.offset != responseSize.toLong() ||
-            event.bytes.size > responseBytes.size - responseSize
-        ) {
+        if (event.early || event.offset < 0) {
             fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
             return
         }
-        System.arraycopy(event.bytes, 0, responseBytes, responseSize, event.bytes.size)
-        responseSize += event.bytes.size
+
+        when (state) {
+            State.AWAITING_RESPONSE -> handleAdmissionData(event)
+            State.READY -> publishControlData(event.offset, event.bytes, 0, event.fin)
+            else -> fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+        }
+    }
+
+    /**
+     * Consume only the remaining admission prefix and hand any same-callback suffix to READY.
+     *
+     * @param event Contiguous non-early stream-zero data at the exact expected response offset.
+     */
+    private fun handleAdmissionData(event: OwnedTransportEvent.Data) {
+        if (event.offset != responseSize.toLong()) {
+            fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+            return
+        }
+        val responseRemaining = responseBytes.size - responseSize
+        val responseByteCount = minOf(event.bytes.size, responseRemaining)
+        if (event.fin && responseByteCount < responseRemaining) {
+            fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+            return
+        }
+        System.arraycopy(event.bytes, 0, responseBytes, responseSize, responseByteCount)
+        responseSize += responseByteCount
         if (responseSize != responseBytes.size) {
             return
         }
+        if (!completeAdmission()) {
+            return
+        }
 
+        val suffixOffset = event.offset + responseByteCount
+        val hasSuffix = responseByteCount != event.bytes.size
+        if (hasSuffix || event.fin) {
+            publishControlData(
+                suffixOffset,
+                event.bytes,
+                responseByteCount,
+                event.fin,
+            )
+        }
+    }
+
+    /**
+     * Decode, promote, and publish READY after the exact admission response is complete.
+     *
+     * @return Whether the actor remains open and ready for normal control-stream delivery.
+     */
+    private fun completeAdmission(): Boolean {
         try {
             val encodedResponse = responseBytes.clone()
             val response =
@@ -753,17 +858,17 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 }
             if (closeRequested.get()) {
                 closeOnActor()
-                return
+                return false
             }
             if (!MessageDigest.isEqual(binding.hostId, response.hostId) ||
                 !transport.promote()
             ) {
                 fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
-                return
+                return false
             }
             if (closeRequested.get()) {
                 closeOnActor()
-                return
+                return false
             }
             state = State.READY
             admissionTimeout?.cancel(false)
@@ -772,7 +877,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             admission = null
             if (closeRequested.get()) {
                 closeOnActor()
-                return
+                return false
             }
             if (!publishIfOpen(
                     StreamingConnectionEvent.Ready(
@@ -782,7 +887,13 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 )
             ) {
                 closeOnActor()
+                return false
             }
+            if (closeRequested.get()) {
+                closeOnActor()
+                return false
+            }
+            return state == State.READY
         } catch (failure: Throwable) {
             if (closeRequested.get()) {
                 closeOnActor()
@@ -791,6 +902,68 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             }
         } finally {
             Arrays.fill(responseBytes, 0.toByte())
+        }
+        return false
+    }
+
+    /**
+     * Validate and publish one contiguous piece of the promoted control-stream receive side.
+     *
+     * @param offset Absolute stream-zero offset of [bytes].
+     * @param bytes Actor-owned callback bytes.
+     * @param startIndex First application byte within [bytes].
+     * @param fin Whether the peer closed its sending side after this callback.
+     */
+    private fun publishControlData(
+        offset: Long,
+        bytes: ByteArray,
+        startIndex: Int,
+        fin: Boolean,
+    ) {
+        if (state != State.READY ||
+            controlFinReceived ||
+            startIndex !in 0..bytes.size ||
+            offset != nextControlOffset
+        ) {
+            fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+            return
+        }
+        val dataSize = bytes.size - startIndex
+        if (nextControlOffset > Long.MAX_VALUE - dataSize) {
+            fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+            return
+        }
+        if (dataSize == 0 && !fin) {
+            return
+        }
+
+        val promotedData = bytes.copyOfRange(startIndex, bytes.size)
+        try {
+            nextControlOffset += dataSize
+            controlFinReceived = fin
+            if (!publishIfOpen(
+                    StreamingConnectionEvent.ControlData(
+                        transport.generation,
+                        offset,
+                        promotedData,
+                        fin,
+                    ),
+                )
+            ) {
+                closeOnActor()
+                return
+            }
+            if (closeRequested.get()) {
+                closeOnActor()
+            }
+        } catch (failure: Throwable) {
+            if (closeRequested.get()) {
+                closeOnActor()
+            } else {
+                fail(StreamingConnectionFailure.PROTOCOL_FAILED, failure)
+            }
+        } finally {
+            Arrays.fill(promotedData, 0.toByte())
         }
     }
 
@@ -859,7 +1032,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         state = State.CLOSED
         var terminalFailure = cleanupAdmission()
         try {
-            closeTransportOnce(NORMAL_CLOSE_CODE)
+            closeTransportOnce(requestedCloseCode.get())
         } catch (closeFailure: Throwable) {
             terminalFailure = appendFailure(terminalFailure, closeFailure)
         } finally {
@@ -948,7 +1121,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             }
         }
         try {
-            closeTransportOnce(NORMAL_CLOSE_CODE)
+            closeTransportOnce(requestedCloseCode.get())
         } catch (failure: Throwable) {
             if (isFatal(failure)) {
                 fatalFailure = appendFailure(fatalFailure, failure)
@@ -960,12 +1133,12 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     }
 
     /**
-     * Publish one terminal actor event only if caller close has not linearized first.
+     * Publish one actor event only if caller close has not linearized first.
      *
      * <p>The listener runs while holding the reentrant publication lock. Therefore an external
      * [close] either wins before this check or waits until the already-won publication completes.
      *
-     * @param event Ready or failed event owned by this actor.
+     * @param event State or control-data event owned by this actor.
      * @return Whether the listener received the event.
      */
     private fun publishIfOpen(event: StreamingConnectionEvent): Boolean =
@@ -1036,6 +1209,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             StreamingConnectionFailure.CONNECTION_TIMED_OUT,
             StreamingConnectionFailure.ADMISSION_TIMED_OUT,
             -> IDLE_TIMEOUT_CODE
+            StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW -> RESOURCE_LIMIT_CODE
             StreamingConnectionFailure.START_FAILED,
             StreamingConnectionFailure.TRANSPORT_CLOSED,
             -> NORMAL_CLOSE_CODE
@@ -1072,6 +1246,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         const val NORMAL_CLOSE_CODE = 0x1000L
         const val PROTOCOL_VIOLATION_CODE = 0x1001L
         const val AUTHENTICATION_FAILURE_CODE = 0x1002L
+        const val RESOURCE_LIMIT_CODE = 0x1004L
         const val IDLE_TIMEOUT_CODE = 0x1005L
 
         val deadlineScheduler: ScheduledExecutorService =

@@ -5,6 +5,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.ArrayDeque
 import java.util.Arrays
 import java.util.LinkedHashMap
 import java.util.Locale
@@ -102,15 +103,76 @@ class StreamingSessionSnapshot internal constructor(
 )
 
 /**
- * Receives sanitized Streaming state changes on the security runtime's callback executor.
+ * Sanitized event published by one runtime-owned Streaming session.
+ */
+sealed class StreamingSessionEvent {
+    /**
+     * One immutable lifecycle transition.
+     *
+     * @property snapshot Current non-sensitive session state.
+     */
+    class StateChanged(
+        val snapshot: StreamingSessionSnapshot,
+    ) : StreamingSessionEvent()
+
+    /**
+     * Ordered application bytes from the promoted reliable control stream.
+     *
+     * <p>[offset] is the absolute stream-zero offset, including the 122-byte admission response.
+     * Event bytes are privately retained; [copyData] returns a new array on every call.
+     *
+     * @property hostId Canonical Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property offset Absolute stream-zero offset of the first retained byte.
+     * @property fin Whether the Host closed its sending side after these bytes.
+     * @constructor Defensively retain one promoted control-stream event.
+     * @param data Contiguous bytes beginning at [offset].
+     */
+    class ControlData internal constructor(
+        val hostId: String,
+        val generation: Long,
+        val offset: Long,
+        data: ByteArray,
+        val fin: Boolean,
+    ) : StreamingSessionEvent() {
+        private val retainedData = data.clone()
+
+        /** Number of retained control-stream bytes. */
+        val size: Int
+            get() = retainedData.size
+
+        /**
+         * Copy the promoted control-stream bytes.
+         *
+         * @return Independently owned data at [offset].
+         */
+        fun copyData(): ByteArray = retainedData.clone()
+
+        /**
+         * Overwrite payload bytes when the runtime discards this event before delivery.
+         */
+        internal fun clearForDiscard() {
+            Arrays.fill(retainedData, 0.toByte())
+        }
+    }
+}
+
+/**
+ * Receives ordered Streaming lifecycle and control-data events on the runtime callback executor.
+ *
+ * <p>If that executor rejects the sole terminal callback, the runtime invokes that terminal
+ * synchronously on the rejecting producer thread after releasing all runtime and session locks.
  */
 fun interface StreamingSessionListener {
     /**
-     * Observe one immutable state snapshot.
+     * Observe one immutable session event.
      *
-     * @param snapshot Current non-sensitive session state.
+     * <p>Events for one session are serialized in actor publication order, including READY before
+     * control data coalesced with the admission response.
+     *
+     * @param event Current state or promoted control-stream data.
      */
-    fun onStateChanged(snapshot: StreamingSessionSnapshot)
+    fun onEvent(event: StreamingSessionEvent)
 }
 
 /**
@@ -168,6 +230,11 @@ internal interface StreamingSessionActor : Closeable {
     fun start(): Boolean
 
     /**
+     * Fail closed with the fixed protocol-v1 RESOURCE_LIMIT application code.
+     */
+    fun closeForResourceLimit()
+
+    /**
      * Destroy actor-owned state and close the transport.
      */
     override fun close()
@@ -188,7 +255,7 @@ internal fun interface StreamingSessionActorFactory {
      * @param binding Exact durable binding loaded by cryptographic Host ID.
      * @param capabilityBits Defined Client capability bits.
      * @param softwareVersionUtf8 Canonical Client software-version bytes.
-     * @param listener Ready or terminal actor event.
+     * @param listener Ready, ordered control-data, or terminal actor event.
      * @return Unstarted actor owner.
      */
     fun create(
@@ -224,15 +291,31 @@ internal fun interface HostSecurityBindingLookup {
  *
  * @param bindingLookup Durable security binding lookup.
  * @param actorFactory Unstarted Streaming actor factory.
- * @param callbackExecutor Sanitized state callback executor.
+ * @param callbackExecutor Sanitized state and control-data callback executor.
  * @param maximumSessions Maximum simultaneous starting, ready, or closing sessions.
+ * @param maximumPendingCallbackEvents Per-session queued and executing callback-event budget.
+ * @param maximumPendingControlBytes Per-session queued and executing Control payload-byte budget.
  */
 internal class StreamingSessionRuntime(
     private val bindingLookup: HostSecurityBindingLookup,
     private val actorFactory: StreamingSessionActorFactory,
     private val callbackExecutor: Executor,
     private val maximumSessions: Int,
+    private val maximumPendingCallbackEvents: Int = DEFAULT_MAXIMUM_PENDING_CALLBACK_EVENTS,
+    private val maximumPendingControlBytes: Int = DEFAULT_MAXIMUM_PENDING_CONTROL_BYTES,
 ) : Closeable {
+    private enum class MailboxEnqueueResult {
+        ACCEPTED,
+        TERMINAL,
+        OVERFLOW,
+    }
+
+    private enum class CallbackDrainScheduleResult {
+        ACCEPTED,
+        NON_TERMINAL_REJECTED,
+        TERMINAL_FALLBACK_DELIVERED,
+    }
+
     private class Session(
         val key: String,
         val listener: StreamingSessionListener,
@@ -247,6 +330,11 @@ internal class StreamingSessionRuntime(
                 null,
             )
         var actor: StreamingSessionActor? = null
+        val callbackQueue = ArrayDeque<StreamingSessionEvent>()
+        var callbackDrainScheduled = false
+        var pendingCallbackEvents = 0
+        var pendingControlBytes = 0
+        var acceptingCallbacks = true
     }
 
     private inner class Handle(
@@ -267,13 +355,21 @@ internal class StreamingSessionRuntime(
         require(maximumSessions in 1..MAXIMUM_SESSIONS) {
             "maximumSessions must be between 1 and $MAXIMUM_SESSIONS"
         }
+        require(maximumPendingCallbackEvents in 2..MAXIMUM_PENDING_CALLBACK_EVENTS) {
+            "maximumPendingCallbackEvents must be between 2 and " +
+                "$MAXIMUM_PENDING_CALLBACK_EVENTS"
+        }
+        require(maximumPendingControlBytes in 1..MAXIMUM_PENDING_CONTROL_BYTES) {
+            "maximumPendingControlBytes must be between 1 and " +
+                "$MAXIMUM_PENDING_CONTROL_BYTES"
+        }
     }
 
     /**
      * Load the Host binding, create one actor, and transfer it to runtime ownership.
      *
      * @param request Validated immutable connection request.
-     * @param listener Sanitized state listener.
+     * @param listener Ordered state and control-data listener.
      * @return Typed start disposition.
      */
     fun start(
@@ -364,7 +460,10 @@ internal class StreamingSessionRuntime(
             return StreamingSessionStartResult.FailedToStart
         }
 
-        dispatch(listener, session.snapshot)
+        dispatchNonTerminal(
+            session,
+            StreamingSessionEvent.StateChanged(session.snapshot),
+        )
         if (!isCurrent(session)) {
             return StreamingSessionStartResult.FailedToStart
         }
@@ -434,7 +533,10 @@ internal class StreamingSessionRuntime(
                     sessions.remove(session.key)
                 }
             }
-            dispatch(session.listener, session.snapshot)
+            dispatchTerminal(
+                session,
+                StreamingSessionEvent.StateChanged(session.snapshot),
+            )
         }
         fatalFailure?.let { throw it }
     }
@@ -443,13 +545,13 @@ internal class StreamingSessionRuntime(
      * Apply one actor event only while this exact session remains runtime-owned.
      *
      * @param session Session captured by the actor listener.
-     * @param event Ready or failed actor event.
+     * @param event Ready, ordered control-data, or failed actor event.
      */
     private fun completeFromActor(
         session: Session,
         event: StreamingConnectionEvent,
     ) {
-        val snapshot: StreamingSessionSnapshot
+        val publication: StreamingSessionEvent
         synchronized(this) {
             if (sessions[session.key] !== session ||
                 session.snapshot.state == StreamingSessionState.CLOSED ||
@@ -457,33 +559,65 @@ internal class StreamingSessionRuntime(
             ) {
                 return
             }
-            snapshot =
+            publication =
                 when (event) {
-                    is StreamingConnectionEvent.Ready ->
-                        StreamingSessionSnapshot(
-                            session.key,
-                            StreamingSessionState.READY,
-                            event.generation,
-                            event.response,
-                            null,
-                        )
+                    is StreamingConnectionEvent.Ready -> {
+                        val snapshot =
+                            StreamingSessionSnapshot(
+                                session.key,
+                                StreamingSessionState.READY,
+                                event.generation,
+                                event.response,
+                                null,
+                            )
+                        session.snapshot = snapshot
+                        StreamingSessionEvent.StateChanged(snapshot)
+                    }
 
-                    is StreamingConnectionEvent.Failed ->
-                        StreamingSessionSnapshot(
-                            session.key,
-                            StreamingSessionState.FAILED,
-                            event.generation,
-                            null,
-                            event.reason,
-                        )
+                    is StreamingConnectionEvent.ControlData -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        val data = event.copyData()
+                        try {
+                            StreamingSessionEvent.ControlData(
+                                session.key,
+                                event.generation,
+                                event.offset,
+                                data,
+                                event.fin,
+                            )
+                        } finally {
+                            Arrays.fill(data, 0.toByte())
+                        }
+                    }
+
+                    is StreamingConnectionEvent.Failed -> {
+                        val snapshot =
+                            StreamingSessionSnapshot(
+                                session.key,
+                                StreamingSessionState.FAILED,
+                                event.generation,
+                                null,
+                                event.reason,
+                            )
+                        session.snapshot = snapshot
+                        session.actor = null
+                        sessions.remove(session.key)
+                        StreamingSessionEvent.StateChanged(snapshot)
+                    }
                 }
-            session.snapshot = snapshot
-            if (event is StreamingConnectionEvent.Failed) {
-                session.actor = null
-                sessions.remove(session.key)
-            }
         }
-        dispatch(session.listener, snapshot)
+        if (event is StreamingConnectionEvent.Failed) {
+            dispatchTerminal(
+                session,
+                publication as StreamingSessionEvent.StateChanged,
+            )
+        } else {
+            dispatchNonTerminal(session, publication)
+        }
     }
 
     /**
@@ -519,7 +653,10 @@ internal class StreamingSessionRuntime(
                 }
             }
         }
-        dispatch(session.listener, snapshot)
+        dispatchTerminal(
+            session,
+            StreamingSessionEvent.StateChanged(snapshot),
+        )
     }
 
     /**
@@ -555,7 +692,10 @@ internal class StreamingSessionRuntime(
                 }
             }
         }
-        dispatch(session.listener, snapshot)
+        dispatchTerminal(
+            session,
+            StreamingSessionEvent.StateChanged(snapshot),
+        )
     }
 
     /**
@@ -598,25 +738,13 @@ internal class StreamingSessionRuntime(
     }
 
     /**
-     * Submit one sanitized callback without trusting application listener code.
+     * Close an actor through the narrow fixed RESOURCE_LIMIT boundary.
      *
-     * @param listener Observer.
-     * @param snapshot Immutable state.
+     * @param actor Exact overflowed actor to close.
      */
-    private fun dispatch(
-        listener: StreamingSessionListener,
-        snapshot: StreamingSessionSnapshot,
-    ) {
+    private fun closeActorForResourceLimit(actor: StreamingSessionActor) {
         try {
-            callbackExecutor.execute {
-                try {
-                    listener.onStateChanged(snapshot)
-                } catch (failure: Throwable) {
-                    if (isStreamingFatal(failure)) {
-                        throw failure
-                    }
-                }
-            }
+            actor.closeForResourceLimit()
         } catch (failure: Throwable) {
             if (isStreamingFatal(failure)) {
                 throw failure
@@ -624,8 +752,340 @@ internal class StreamingSessionRuntime(
         }
     }
 
-    private companion object {
+    /**
+     * Enqueue one non-terminal callback within both per-session mailbox budgets.
+     *
+     * <p>The budgets include the callback currently executing. Overflow atomically removes the
+     * exact session, requests actor close outside every runtime and mailbox lock, discards queued
+     * data, and retains only one bounded FAILED state callback.
+     *
+     * @param session Exact callback owner.
+     * @param event Immutable state or defensively owned control data.
+     */
+    private fun dispatchNonTerminal(
+        session: Session,
+        event: StreamingSessionEvent,
+    ) {
+        var scheduleDrain = false
+        val result =
+            synchronized(session) {
+                if (!session.acceptingCallbacks) {
+                    MailboxEnqueueResult.TERMINAL
+                } else {
+                    val payloadBytes = callbackPayloadBytes(event)
+                    if (session.pendingCallbackEvents >= maximumPendingCallbackEvents ||
+                        payloadBytes >
+                        maximumPendingControlBytes - session.pendingControlBytes
+                    ) {
+                        MailboxEnqueueResult.OVERFLOW
+                    } else {
+                        session.callbackQueue.addLast(event)
+                        session.pendingCallbackEvents += 1
+                        session.pendingControlBytes += payloadBytes
+                        if (!session.callbackDrainScheduled) {
+                            session.callbackDrainScheduled = true
+                            scheduleDrain = true
+                        }
+                        MailboxEnqueueResult.ACCEPTED
+                    }
+                }
+            }
+
+        when (result) {
+            MailboxEnqueueResult.ACCEPTED -> {
+                if (scheduleDrain &&
+                    scheduleCallbackDrain(session) ==
+                    CallbackDrainScheduleResult.NON_TERMINAL_REJECTED
+                ) {
+                    failCallbackMailbox(session)
+                }
+            }
+            MailboxEnqueueResult.OVERFLOW -> {
+                clearDiscardedCallback(event)
+                failCallbackMailbox(session)
+            }
+            MailboxEnqueueResult.TERMINAL -> clearDiscardedCallback(event)
+        }
+    }
+
+    /**
+     * Replace every queued callback with one terminal state event.
+     *
+     * <p>An event already executing cannot be retracted, but remains charged to the mailbox until
+     * its listener returns. No listener or actor extension point runs while [session] is locked.
+     *
+     * @param session Exact callback owner.
+     * @param event FAILED or CLOSED state callback.
+     */
+    private fun dispatchTerminal(
+        session: Session,
+        event: StreamingSessionEvent.StateChanged,
+    ) {
+        if (installTerminal(session, event)) {
+            scheduleCallbackDrain(session)
+        }
+    }
+
+    /**
+     * Install one terminal callback without invoking the executor or any actor extension point.
+     *
+     * @param session Exact callback owner.
+     * @param event FAILED or CLOSED state callback.
+     * @return Whether a new drain task must be scheduled after external cleanup.
+     */
+    private fun installTerminal(
+        session: Session,
+        event: StreamingSessionEvent.StateChanged,
+    ): Boolean {
+        var scheduleDrain = false
+        synchronized(session) {
+            if (!session.acceptingCallbacks) {
+                return false
+            }
+            session.acceptingCallbacks = false
+            clearQueuedCallbacks(session)
+            check(session.pendingCallbackEvents < maximumPendingCallbackEvents) {
+                "terminal callback reservation exceeds the event budget"
+            }
+            session.callbackQueue.addLast(event)
+            session.pendingCallbackEvents += 1
+            if (!session.callbackDrainScheduled) {
+                session.callbackDrainScheduled = true
+                scheduleDrain = true
+            }
+        }
+        return scheduleDrain
+    }
+
+    /**
+     * Remove one overflowed session and close only its exact actor outside all locks.
+     *
+     * @param session Session whose mailbox rejected an event.
+     */
+    private fun failCallbackMailbox(session: Session) {
+        val actor: StreamingSessionActor?
+        val snapshot: StreamingSessionSnapshot
+        synchronized(this) {
+            if (sessions[session.key] !== session ||
+                session.snapshot.state == StreamingSessionState.CLOSED ||
+                session.snapshot.state == StreamingSessionState.FAILED
+            ) {
+                return
+            }
+            snapshot =
+                StreamingSessionSnapshot(
+                    session.key,
+                    StreamingSessionState.FAILED,
+                    session.snapshot.generation,
+                    null,
+                    StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
+                )
+            session.snapshot = snapshot
+            actor = session.actor
+            session.actor = null
+            sessions.remove(session.key)
+        }
+
+        val scheduleDrain =
+            installTerminal(
+                session,
+                StreamingSessionEvent.StateChanged(snapshot),
+            )
+        var fatalFailure: Throwable? = null
+        try {
+            if (actor != null) {
+                closeActorForResourceLimit(actor)
+            }
+        } catch (failure: Throwable) {
+            fatalFailure = failure
+        } finally {
+            if (scheduleDrain) {
+                scheduleCallbackDrain(session)
+            }
+            fatalFailure?.let { throw it }
+        }
+    }
+
+    /**
+     * Submit the sole drain task for one session.
+     *
+     * <p>If the executor rejects a non-terminal drain, the caller converts the session to a
+     * resource-limit failure. If it rejects the sole terminal drain, this method removes and
+     * accounts that terminal under the mailbox lock, then invokes the listener synchronously after
+     * releasing every runtime and mailbox lock. That terminal-only fallback is the documented
+     * exception to the configured callback-executor thread.
+     *
+     * @param session Exact callback owner.
+     * @return Executor acceptance, non-terminal rejection, or completed terminal fallback.
+     */
+    private fun scheduleCallbackDrain(session: Session): CallbackDrainScheduleResult {
+        val drainStarted = AtomicBoolean(false)
+        return try {
+            callbackExecutor.execute {
+                drainStarted.set(true)
+                drainCallbacks(session)
+            }
+            CallbackDrainScheduleResult.ACCEPTED
+        } catch (failure: Throwable) {
+            if (drainStarted.get()) {
+                throw failure
+            }
+            val terminalFallback =
+                synchronized(session) {
+                    val terminal =
+                        if (session.acceptingCallbacks) {
+                            clearQueuedCallbacks(session)
+                            null
+                        } else {
+                            check(session.callbackQueue.size == 1) {
+                                "terminal callback fallback requires exactly one queued event"
+                            }
+                            val event = session.callbackQueue.removeFirst()
+                            check(event is StreamingSessionEvent.StateChanged) {
+                                "terminal callback fallback requires a state event"
+                            }
+                            releaseCallbackBudget(session, event)
+                            event
+                        }
+                    session.callbackDrainScheduled = false
+                    terminal
+                }
+
+            var fatalFailure: Throwable? =
+                if (isStreamingFatal(failure)) {
+                    failure
+                } else {
+                    null
+                }
+            if (terminalFallback != null) {
+                try {
+                    session.listener.onEvent(terminalFallback)
+                } catch (listenerFailure: Throwable) {
+                    if (isStreamingFatal(listenerFailure)) {
+                        fatalFailure =
+                            appendStreamingFailure(
+                                fatalFailure,
+                                listenerFailure,
+                            )
+                    }
+                }
+            }
+            fatalFailure?.let { throw it }
+            if (terminalFallback == null) {
+                CallbackDrainScheduleResult.NON_TERMINAL_REJECTED
+            } else {
+                CallbackDrainScheduleResult.TERMINAL_FALLBACK_DELIVERED
+            }
+        }
+    }
+
+    /**
+     * Deliver one session's callbacks serially even when the configured executor is concurrent.
+     *
+     * @param session Exact callback owner.
+     */
+    private fun drainCallbacks(session: Session) {
+        while (true) {
+            val event =
+                synchronized(session) {
+                    if (session.callbackQueue.isEmpty()) {
+                        session.callbackDrainScheduled = false
+                        return
+                    }
+                    session.callbackQueue.removeFirst()
+                }
+            var fatalFailure: Throwable? = null
+            try {
+                session.listener.onEvent(event)
+            } catch (failure: Throwable) {
+                if (isStreamingFatal(failure)) {
+                    fatalFailure = failure
+                }
+            } finally {
+                synchronized(session) {
+                    releaseCallbackBudget(session, event)
+                    if (fatalFailure != null) {
+                        clearQueuedCallbacks(session)
+                        session.callbackDrainScheduled = false
+                    }
+                }
+            }
+            fatalFailure?.let { throw it }
+        }
+    }
+
+    /**
+     * Remove queued events while preserving any callback currently executing.
+     *
+     * @param session Locked session owner.
+     */
+    private fun clearQueuedCallbacks(session: Session) {
+        while (session.callbackQueue.isNotEmpty()) {
+            val event = session.callbackQueue.removeFirst()
+            clearDiscardedCallback(event)
+            releaseCallbackBudget(session, event)
+        }
+    }
+
+    /**
+     * Overwrite retained payload bytes for one callback that will never reach the listener.
+     *
+     * @param event Undelivered callback event.
+     */
+    private fun clearDiscardedCallback(event: StreamingSessionEvent) {
+        if (event is StreamingSessionEvent.ControlData) {
+            event.clearForDiscard()
+        }
+    }
+
+    /**
+     * Release one queued or executing callback from both per-session budgets.
+     *
+     * @param session Locked callback owner.
+     * @param event Event whose budget reservation is being released.
+     */
+    private fun releaseCallbackBudget(
+        session: Session,
+        event: StreamingSessionEvent,
+    ) {
+        session.pendingCallbackEvents -= 1
+        session.pendingControlBytes -= callbackPayloadBytes(event)
+        check(session.pendingCallbackEvents >= 0) {
+            "Streaming callback event budget underflow"
+        }
+        check(session.pendingControlBytes >= 0) {
+            "Streaming callback byte budget underflow"
+        }
+    }
+
+    /**
+     * Return the retained payload charged to the per-session byte budget.
+     *
+     * @param event Candidate state or Control event.
+     * @return Retained Control byte count, or zero for a state transition.
+     */
+    private fun callbackPayloadBytes(event: StreamingSessionEvent): Int =
+        if (event is StreamingSessionEvent.ControlData) {
+            event.size
+        } else {
+            0
+        }
+
+    companion object {
+        /** Maximum simultaneous runtime-owned Streaming sessions. */
         const val MAXIMUM_SESSIONS = 32
+
+        /** Default queued-plus-executing callback-event budget for one session. */
+        const val DEFAULT_MAXIMUM_PENDING_CALLBACK_EVENTS = 64
+
+        /** Hard validation ceiling for a test- or production-selected event budget. */
+        const val MAXIMUM_PENDING_CALLBACK_EVENTS = 1_024
+
+        /** Default queued-plus-executing Control payload budget for one session. */
+        const val DEFAULT_MAXIMUM_PENDING_CONTROL_BYTES = 1024 * 1024
+
+        /** Hard validation ceiling for a test- or production-selected payload budget. */
+        const val MAXIMUM_PENDING_CONTROL_BYTES = 16 * 1024 * 1024
     }
 }
 

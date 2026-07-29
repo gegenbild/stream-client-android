@@ -5,11 +5,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -41,9 +43,7 @@ class StreamingSessionRuntimeTest {
         val runtime = runtime(lookup, factory)
         try {
             val result =
-                runtime.startStreamingSession(request) {
-                    states.add(it)
-                }
+                runtime.startStreamingSession(request, stateListener(states))
             val handle = startedHandle(result)
             val actor = factory.actors.single()
 
@@ -76,6 +76,462 @@ class StreamingSessionRuntimeTest {
             assertNull(handle.snapshot.response)
         } finally {
             runtime.close()
+        }
+    }
+
+    /**
+     * Verifies the production listener serializes READY before promoted Control data and retains
+     * every payload behind defensive-copy accessors.
+     */
+    @Test
+    fun controlDataIsSerializedAfterReadyWithDefensiveOwnership() {
+        val callbacks = ArrayDeque<Runnable>()
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor { callbacks.addLast(it) },
+            )
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request()) {
+                        events.add(it)
+                    },
+                )
+            val actor = factory.actors.single()
+            val firstPayload = byteArrayOf(9, 8, 7)
+
+            actor.ready(admissionResponse())
+            actor.control(122, firstPayload, false)
+            firstPayload.fill(42)
+
+            assertTrue(events.isEmpty())
+            assertEquals(StreamingSessionState.READY, handle.snapshot.state)
+            drain(callbacks)
+            assertEquals(3, events.size)
+            assertTrue(events[0] is StreamingSessionEvent.StateChanged)
+            assertTrue(events[1] is StreamingSessionEvent.StateChanged)
+            assertTrue(events[2] is StreamingSessionEvent.ControlData)
+            assertEquals(
+                StreamingSessionState.STARTING,
+                (events[0] as StreamingSessionEvent.StateChanged).snapshot.state,
+            )
+            assertEquals(
+                StreamingSessionState.READY,
+                (events[1] as StreamingSessionEvent.StateChanged).snapshot.state,
+            )
+            val first = events[2] as StreamingSessionEvent.ControlData
+            assertEquals(HOST_ID_TEXT, first.hostId)
+            assertEquals(41L, first.generation)
+            assertEquals(122L, first.offset)
+            assertEquals(3, first.size)
+            assertFalse(first.fin)
+            assertArrayEquals(byteArrayOf(9, 8, 7), first.copyData())
+            val callerCopy = first.copyData()
+            callerCopy.fill(0)
+            assertArrayEquals(byteArrayOf(9, 8, 7), first.copyData())
+
+            actor.control(125, byteArrayOf(6), true)
+            drain(callbacks)
+            val final = events.last() as StreamingSessionEvent.ControlData
+            assertEquals(125L, final.offset)
+            assertArrayEquals(byteArrayOf(6), final.copyData())
+            assertTrue(final.fin)
+        } finally {
+            runtime.close()
+            drain(callbacks)
+        }
+    }
+
+    /**
+     * Verifies a blocked callback executor cannot retain Control payloads beyond the byte budget
+     * and that overflow replaces queued data with exactly one bounded FAILED callback.
+     */
+    @Test
+    fun blockedCallbackExecutorByteOverflowFailsClosedOnce() {
+        val callbacks = ArrayDeque<Runnable>()
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor { callbacks.addLast(it) },
+                pendingCallbackEvents = 8,
+                pendingControlBytes = 4,
+            )
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request()) {
+                        events.add(it)
+                    },
+                )
+            val actor = factory.actors.single()
+            actor.ready(admissionResponse())
+            actor.control(122, byteArrayOf(1, 2, 3), false)
+            actor.control(125, byteArrayOf(4, 5), false)
+
+            assertEquals(1, actor.closeCalls.get())
+            assertEquals(1, actor.resourceLimitCloseCalls.get())
+            assertEquals(StreamingSessionState.FAILED, handle.snapshot.state)
+            assertEquals(
+                StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
+                handle.snapshot.failure,
+            )
+            assertEquals(1, callbacks.size)
+            assertTrue(events.isEmpty())
+
+            drain(callbacks)
+            assertEquals(1, events.size)
+            val terminal = events.single() as StreamingSessionEvent.StateChanged
+            assertEquals(StreamingSessionState.FAILED, terminal.snapshot.state)
+            assertEquals(
+                StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
+                terminal.snapshot.failure,
+            )
+        } finally {
+            runtime.close()
+            drain(callbacks)
+        }
+    }
+
+    /**
+     * Verifies one rejected non-terminal drain fails closed and a recovered executor receives the
+     * sole terminal callback.
+     */
+    @Test
+    fun callbackExecutorRejectsOnceThenDeliversSoleTerminal() {
+        val executor = RejectingCallbackExecutor(1)
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                executor,
+            )
+        try {
+            assertEquals(
+                StreamingSessionStartResult.FailedToStart,
+                runtime.startStreamingSession(request()) {
+                    events.add(it)
+                },
+            )
+
+            val actor = factory.actors.single()
+            assertEquals(0, actor.startCalls.get())
+            assertEquals(1, actor.closeCalls.get())
+            assertEquals(1, actor.resourceLimitCloseCalls.get())
+            assertEquals(2, executor.executeCalls.get())
+            assertEquals(1, executor.callbacks.size)
+            assertTrue(events.isEmpty())
+
+            drain(executor.callbacks)
+            assertEquals(1, events.size)
+            val terminal = events.single() as StreamingSessionEvent.StateChanged
+            assertEquals(StreamingSessionState.FAILED, terminal.snapshot.state)
+            assertEquals(
+                StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
+                terminal.snapshot.failure,
+            )
+        } finally {
+            runtime.close()
+            drain(executor.callbacks)
+        }
+    }
+
+    /**
+     * Verifies permanent executor rejection delivers the sole terminal synchronously after actor
+     * resource-limit close instead of deleting it.
+     */
+    @Test
+    fun callbackExecutorPermanentRejectionUsesTerminalFallbackOnce() {
+        val executor = RejectingCallbackExecutor(Int.MAX_VALUE)
+        val events = ArrayList<StreamingSessionEvent>()
+        val callbackThread = AtomicReference<Thread?>()
+        val callerThread = Thread.currentThread()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                executor,
+            )
+        try {
+            assertEquals(
+                StreamingSessionStartResult.FailedToStart,
+                runtime.startStreamingSession(request()) {
+                    callbackThread.set(Thread.currentThread())
+                    events.add(it)
+                },
+            )
+
+            val actor = factory.actors.single()
+            assertEquals(1, actor.closeCalls.get())
+            assertEquals(1, actor.resourceLimitCloseCalls.get())
+            assertEquals(2, executor.executeCalls.get())
+            assertTrue(executor.callbacks.isEmpty())
+            assertSame(callerThread, callbackThread.get())
+            assertEquals(1, events.size)
+            val terminal = events.single() as StreamingSessionEvent.StateChanged
+            assertEquals(StreamingSessionState.FAILED, terminal.snapshot.state)
+            assertEquals(
+                StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
+                terminal.snapshot.failure,
+            )
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
+     * Verifies a Handler-style false post result is exposed as executor rejection while main-thread
+     * calls still execute inline without posting.
+     */
+    @Test
+    fun mainThreadCallbackExecutorHonorsPostRejectionContract() {
+        val postCalls = AtomicInteger()
+        val inlineCalls = AtomicInteger()
+        mainThreadCallbackExecutor(
+            { true },
+            {
+                postCalls.incrementAndGet()
+                false
+            },
+        ).execute {
+            inlineCalls.incrementAndGet()
+        }
+        assertEquals(1, inlineCalls.get())
+        assertEquals(0, postCalls.get())
+
+        val rejected =
+            mainThreadCallbackExecutor(
+                { false },
+                {
+                    postCalls.incrementAndGet()
+                    false
+                },
+            )
+        assertThrows(RejectedExecutionException::class.java) {
+            rejected.execute {
+                inlineCalls.incrementAndGet()
+            }
+        }
+        assertEquals(1, inlineCalls.get())
+        assertEquals(1, postCalls.get())
+    }
+
+    /**
+     * Verifies an undelivered Control event can overwrite its private retained payload before the
+     * mailbox discards it.
+     */
+    @Test
+    fun discardedControlEventZeroizesRetainedPayload() {
+        val source = byteArrayOf(9, 8, 7, 6)
+        val event =
+            StreamingSessionEvent.ControlData(
+                HOST_ID_TEXT,
+                41,
+                122,
+                source,
+                false,
+            )
+        source.fill(1)
+        assertArrayEquals(byteArrayOf(9, 8, 7, 6), event.copyData())
+
+        event.clearForDiscard()
+
+        assertArrayEquals(ByteArray(4), event.copyData())
+    }
+
+    /**
+     * Verifies concurrent actor publications can trigger the event-count bound only once, close
+     * only the exact actor, and retain only one terminal callback.
+     */
+    @Test
+    fun concurrentEventOverflowClosesExactActorAndPublishesOneFailure() {
+        val callbacks = ArrayDeque<Runnable>()
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor { callbacks.addLast(it) },
+                pendingCallbackEvents = 4,
+                pendingControlBytes = 1_024,
+            )
+        val publishers = ArrayList<Thread>()
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request()) {
+                        events.add(it)
+                    },
+                )
+            val actor = factory.actors.single()
+            actor.ready(admissionResponse())
+            repeat(16) { index ->
+                publishers.add(
+                    Thread {
+                        actor.control(
+                            122L + index,
+                            byteArrayOf(index.toByte()),
+                            false,
+                        )
+                    },
+                )
+            }
+            publishers.forEach(Thread::start)
+            publishers.forEach { it.join(5_000) }
+
+            assertTrue(publishers.none(Thread::isAlive))
+            assertEquals(1, actor.closeCalls.get())
+            assertEquals(1, actor.resourceLimitCloseCalls.get())
+            assertEquals(StreamingSessionState.FAILED, handle.snapshot.state)
+            assertEquals(
+                StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
+                handle.snapshot.failure,
+            )
+            assertEquals(1, callbacks.size)
+
+            drain(callbacks)
+            assertEquals(1, events.size)
+            val terminal = events.single() as StreamingSessionEvent.StateChanged
+            assertEquals(StreamingSessionState.FAILED, terminal.snapshot.state)
+            assertEquals(
+                StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
+                terminal.snapshot.failure,
+            )
+        } finally {
+            publishers.forEach { it.join(5_000) }
+            runtime.close()
+            drain(callbacks)
+        }
+    }
+
+    /**
+     * Verifies RESOURCE_LIMIT close runs after both runtime and mailbox locks are released.
+     *
+     * <p>The fake close boundary waits for another thread to drain the original terminal mailbox
+     * and start then close a replacement session. Either retained lock would prevent completion.
+     */
+    @Test
+    fun resourceLimitCloseRunsOutsideRuntimeAndMailboxLocks() {
+        val callbacks = ArrayDeque<Runnable>()
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor { callbacks.addLast(it) },
+                pendingCallbackEvents = 2,
+                pendingControlBytes = 16,
+            )
+        val boundaryUnlocked = AtomicBoolean(false)
+        val probeSucceeded = AtomicBoolean(false)
+        val probeThread = AtomicReference<Thread?>()
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request()) {
+                        events.add(it)
+                    },
+                )
+            val actor = factory.actors.single()
+            actor.resourceLimitCloseAction = {
+                val queuedDrain = callbacks.removeFirst()
+                val completed = CountDownLatch(1)
+                val probe =
+                    Thread {
+                        queuedDrain.run()
+                        val replacement =
+                            runtime.startStreamingSession(request("lock-probe.local"))
+                        if (replacement is StreamingSessionStartResult.Started) {
+                            replacement.handle.close()
+                            probeSucceeded.set(true)
+                        }
+                        completed.countDown()
+                    }
+                probeThread.set(probe)
+                probe.start()
+                boundaryUnlocked.set(completed.await(5, TimeUnit.SECONDS))
+            }
+
+            actor.ready(admissionResponse())
+            actor.control(122, byteArrayOf(1), false)
+
+            probeThread.get()?.join(5_000)
+            assertTrue(boundaryUnlocked.get())
+            assertTrue(probeSucceeded.get())
+            assertEquals(1, actor.resourceLimitCloseCalls.get())
+            assertEquals(1, actor.closeCalls.get())
+            assertEquals(StreamingSessionState.FAILED, handle.snapshot.state)
+            assertEquals(1, events.size)
+            assertEquals(
+                StreamingSessionState.FAILED,
+                (events.single() as StreamingSessionEvent.StateChanged).snapshot.state,
+            )
+        } finally {
+            probeThread.get()?.join(5_000)
+            runtime.close()
+            drain(callbacks)
+        }
+    }
+
+    /**
+     * Verifies delivered callbacks release both mailbox budgets before later full-sized payloads
+     * are admitted.
+     */
+    @Test
+    fun deliveredCallbacksReleaseEventAndPayloadCapacity() {
+        val callbacks = ArrayDeque<Runnable>()
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor { callbacks.addLast(it) },
+                pendingCallbackEvents = 2,
+                pendingControlBytes = 3,
+            )
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request()) {
+                        events.add(it)
+                    },
+                )
+            val actor = factory.actors.single()
+            drain(callbacks)
+            actor.ready(admissionResponse())
+            drain(callbacks)
+
+            actor.control(122, byteArrayOf(1, 2, 3), false)
+            drain(callbacks)
+            actor.control(125, byteArrayOf(4, 5, 6), false)
+            drain(callbacks)
+
+            assertEquals(0, actor.closeCalls.get())
+            assertEquals(StreamingSessionState.READY, handle.snapshot.state)
+            assertEquals(
+                listOf(
+                    StreamingSessionEvent.StateChanged::class.java,
+                    StreamingSessionEvent.StateChanged::class.java,
+                    StreamingSessionEvent.ControlData::class.java,
+                    StreamingSessionEvent.ControlData::class.java,
+                ),
+                events.map { it.javaClass },
+            )
+        } finally {
+            runtime.close()
+            drain(callbacks)
         }
     }
 
@@ -176,9 +632,7 @@ class StreamingSessionRuntimeTest {
         try {
             val handle =
                 startedHandle(
-                    runtime.startStreamingSession(request()) {
-                        states.add(it)
-                    },
+                    runtime.startStreamingSession(request(), stateListener(states)),
                 )
             val actor = factory.actors.single()
 
@@ -216,9 +670,7 @@ class StreamingSessionRuntimeTest {
         try {
             val failedHandle =
                 startedHandle(
-                    runtime.startStreamingSession(request()) {
-                        states.add(it)
-                    },
+                    runtime.startStreamingSession(request(), stateListener(states)),
                 )
             drain(callbacks)
             val failedActor = factory.actors.single()
@@ -272,9 +724,7 @@ class StreamingSessionRuntimeTest {
             val states = ArrayList<StreamingSessionSnapshot>()
             assertEquals(
                 StreamingSessionStartResult.FailedToStart,
-                runtime.startStreamingSession(request()) {
-                    states.add(it)
-                },
+                runtime.startStreamingSession(request(), stateListener(states)),
             )
             val rejected = factory.actors.single()
             assertEquals(1, rejected.startCalls.get())
@@ -309,9 +759,7 @@ class StreamingSessionRuntimeTest {
         try {
             assertEquals(
                 StreamingSessionStartResult.FailedToStart,
-                runtime.startStreamingSession(request()) {
-                    states.add(it)
-                },
+                runtime.startStreamingSession(request(), stateListener(states)),
             )
             val actor = factory.actors.single()
             assertEquals(1, actor.startCalls.get())
@@ -391,6 +839,9 @@ class StreamingSessionRuntimeTest {
     ) : StreamingSessionActor {
         val startCalls = AtomicInteger()
         val closeCalls = AtomicInteger()
+        val resourceLimitCloseCalls = AtomicInteger()
+        @Volatile
+        var resourceLimitCloseAction: (() -> Unit)? = null
 
         override fun start(): Boolean {
             startCalls.incrementAndGet()
@@ -402,6 +853,12 @@ class StreamingSessionRuntimeTest {
 
         override fun close() {
             closeCalls.incrementAndGet()
+        }
+
+        override fun closeForResourceLimit() {
+            resourceLimitCloseCalls.incrementAndGet()
+            closeCalls.incrementAndGet()
+            resourceLimitCloseAction?.invoke()
         }
 
         fun ready(response: StreamingAdmissionResponse) {
@@ -417,16 +874,52 @@ class StreamingSessionRuntimeTest {
                 ),
             )
         }
+
+        fun control(
+            offset: Long,
+            data: ByteArray,
+            fin: Boolean,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.ControlData(
+                    41,
+                    offset,
+                    data,
+                    fin,
+                ),
+            )
+        }
+    }
+
+    private class RejectingCallbackExecutor(
+        private var rejectionsRemaining: Int,
+    ) : Executor {
+        val callbacks = ArrayDeque<Runnable>()
+        val executeCalls = AtomicInteger()
+
+        override fun execute(command: Runnable) {
+            executeCalls.incrementAndGet()
+            if (rejectionsRemaining > 0) {
+                rejectionsRemaining -= 1
+                throw RejectedExecutionException("rejected for test")
+            }
+            callbacks.addLast(command)
+        }
     }
 
     private companion object {
         val HOST_ID = ByteArray(16) { (it + 1).toByte() }
         val HOST_IDENTITY = ByteArray(32) { (it + 33).toByte() }
+        const val HOST_ID_TEXT = "01020304-0506-0708-090a-0b0c0d0e0f10"
 
         fun runtime(
             lookup: HostSecurityBindingLookup,
             factory: StreamingSessionActorFactory,
             callbackExecutor: Executor = Executor { it.run() },
+            pendingCallbackEvents: Int =
+                StreamingSessionRuntime.DEFAULT_MAXIMUM_PENDING_CALLBACK_EVENTS,
+            pendingControlBytes: Int =
+                StreamingSessionRuntime.DEFAULT_MAXIMUM_PENDING_CONTROL_BYTES,
         ): QuicSecurityRuntime =
             QuicSecurityRuntime.forTest(
                 actorFactory =
@@ -441,6 +934,8 @@ class StreamingSessionRuntimeTest {
                 callbackExecutor = callbackExecutor,
                 hostSecurityBindingLookup = lookup,
                 streamingActorFactory = factory,
+                maximumStreamingCallbackEvents = pendingCallbackEvents,
+                maximumStreamingControlBytes = pendingControlBytes,
             )
 
         fun request(routeHost: String = "sunshine.local"): StreamingSessionRequest =
@@ -479,6 +974,13 @@ class StreamingSessionRuntimeTest {
             assertTrue(result is StreamingSessionStartResult.Started)
             return (result as StreamingSessionStartResult.Started).handle
         }
+
+        fun stateListener(states: MutableList<StreamingSessionSnapshot>): StreamingSessionListener =
+            StreamingSessionListener { event ->
+                if (event is StreamingSessionEvent.StateChanged) {
+                    states.add(event.snapshot)
+                }
+            }
 
         fun drain(callbacks: ArrayDeque<Runnable>) {
             while (callbacks.isNotEmpty()) {

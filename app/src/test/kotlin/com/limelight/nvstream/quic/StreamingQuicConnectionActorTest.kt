@@ -6,6 +6,7 @@ import com.limelight.nvstream.quic.transport.QuicTransportConfig
 import com.limelight.nvstream.quic.transport.QuicTransportEvent
 import com.limelight.nvstream.quic.transport.QuicTransportListener
 import java.util.Arrays
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -55,6 +56,125 @@ class StreamingQuicConnectionActorTest {
             assertNull(fixture.failed.get())
         } finally {
             fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a native callback containing the complete admission response and ordinary Control
+     * bytes publishes READY before exposing the suffix at its absolute stream offset.
+     */
+    @Test
+    fun coalescedAdmissionAndControlDataPublishReadyBeforeSuffix() {
+        val fixture = Fixture()
+        try {
+            fixture.startThroughProof()
+            val suffix = byteArrayOf(7, 6, 5, 4)
+            val coalesced = ByteArray(122) { 3 } + suffix
+
+            fixture.transport.emitData(0, coalesced)
+            coalesced.fill(99)
+
+            assertTrue(waitUntil { fixture.controlData.size == 1 })
+            assertEquals(2, fixture.events.size)
+            assertTrue(fixture.events[0] is StreamingConnectionEvent.Ready)
+            assertTrue(fixture.events[1] is StreamingConnectionEvent.ControlData)
+            val control = fixture.controlData.single()
+            assertEquals(122L, control.offset)
+            assertEquals(suffix.size, control.size)
+            assertFalse(control.fin)
+            assertArrayEquals(suffix, control.copyData())
+            val callerCopy = control.copyData()
+            callerCopy.fill(42)
+            assertArrayEquals(suffix, control.copyData())
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies READY accepts later contiguous callbacks and publishes the final callback with FIN
+     * while retaining absolute stream offsets.
+     */
+    @Test
+    fun readyAcceptsLaterControlDataAndFin() {
+        val fixture = Fixture()
+        try {
+            fixture.startThroughProof()
+            fixture.transport.emitData(0, ByteArray(122))
+            assertTrue(waitUntil { fixture.ready.get() != null })
+
+            fixture.transport.emitData(122, byteArrayOf(1, 2, 3))
+            fixture.transport.emitData(125, byteArrayOf(4, 5), fin = true)
+
+            assertTrue(waitUntil { fixture.controlData.size == 2 })
+            val first = fixture.controlData[0]
+            val second = fixture.controlData[1]
+            assertEquals(122L, first.offset)
+            assertArrayEquals(byteArrayOf(1, 2, 3), first.copyData())
+            assertFalse(first.fin)
+            assertEquals(125L, second.offset)
+            assertArrayEquals(byteArrayOf(4, 5), second.copyData())
+            assertTrue(second.fin)
+            assertEquals(
+                listOf(
+                    StreamingConnectionEvent.Ready::class.java,
+                    StreamingConnectionEvent.ControlData::class.java,
+                    StreamingConnectionEvent.ControlData::class.java,
+                ),
+                fixture.events.map { it.javaClass },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies FIN before the exact admission-response boundary fails closed without promotion.
+     */
+    @Test
+    fun finBeforeCompleteAdmissionFailsClosed() {
+        val fixture = Fixture()
+        try {
+            fixture.startThroughProof()
+            fixture.transport.emitData(0, ByteArray(121), fin = true)
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertEquals(0, fixture.transport.promoteCalls.get())
+            assertTrue(fixture.controlData.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies READY rejects both overlap and gap offsets instead of silently reassembling them.
+     */
+    @Test
+    fun readyRejectsControlOffsetOverlapOrGap() {
+        for (offset in listOf(121L, 123L)) {
+            val fixture = Fixture()
+            try {
+                fixture.startThroughProof()
+                fixture.transport.emitData(0, ByteArray(122))
+                assertTrue(waitUntil { fixture.ready.get() != null })
+
+                fixture.transport.emitData(offset, byteArrayOf(9))
+
+                assertTrue(waitUntil { fixture.failed.get() != null })
+                assertEquals(
+                    StreamingConnectionFailure.PROTOCOL_FAILED,
+                    requireNotNull(fixture.failed.get()).reason,
+                )
+                assertTrue(fixture.controlData.isEmpty())
+            } finally {
+                fixture.close()
+            }
         }
     }
 
@@ -231,6 +351,26 @@ class StreamingQuicConnectionActorTest {
             assertNull(fixture.ready.get())
             assertNull(fixture.failed.get())
             assertEquals(0x1000L, fixture.transport.lastCloseCode.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies the narrow runtime overload boundary uses RESOURCE_LIMIT exactly once and cannot be
+     * replaced by a later ordinary caller close.
+     */
+    @Test
+    fun resourceLimitCloseUsesFixedApplicationCodeExactlyOnce() {
+        val fixture = Fixture()
+        try {
+            fixture.actor.closeForResourceLimit()
+            assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
+
+            fixture.actor.close()
+            Thread.sleep(100)
+            assertEquals(1, fixture.transport.closeCalls.get())
+            assertEquals(0x1004L, fixture.transport.lastCloseCode.get())
         } finally {
             fixture.close()
         }
@@ -453,6 +593,8 @@ class StreamingQuicConnectionActorTest {
         val codec = FakeAdmissionCodec(responseHostId ?: hostId)
         val ready = AtomicReference<StreamingConnectionEvent.Ready?>()
         val failed = AtomicReference<StreamingConnectionEvent.Failed?>()
+        val controlData = CopyOnWriteArrayList<StreamingConnectionEvent.ControlData>()
+        val events = CopyOnWriteArrayList<StreamingConnectionEvent>()
         val actorFatalFailure = AtomicReference<Throwable?>()
         val scheduler = ScheduledThreadPoolExecutor(1)
         val actor =
@@ -464,8 +606,10 @@ class StreamingQuicConnectionActorTest {
                 "Artemis/test".toByteArray(),
                 proofs,
                 {
+                    events.add(it)
                     when (it) {
                         is StreamingConnectionEvent.Ready -> ready.set(it)
+                        is StreamingConnectionEvent.ControlData -> controlData.add(it)
                         is StreamingConnectionEvent.Failed -> failed.set(it)
                     }
                 },
@@ -574,6 +718,7 @@ class StreamingQuicConnectionActorTest {
             offset: Long,
             bytes: ByteArray,
             early: Boolean = false,
+            fin: Boolean = false,
         ) {
             listener.onEvent(
                 QuicTransportEvent.Stream0Data(
@@ -581,7 +726,7 @@ class StreamingQuicConnectionActorTest {
                     3 + offset,
                     offset,
                     bytes,
-                    false,
+                    fin,
                     early,
                 ),
             )

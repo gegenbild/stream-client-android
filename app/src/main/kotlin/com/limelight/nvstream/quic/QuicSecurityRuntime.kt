@@ -9,6 +9,7 @@ import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -241,7 +242,7 @@ class QuicSecurityRuntime private constructor(
      * for one Host ID.
      *
      * @param request Validated immutable Streaming request.
-     * @param listener Sanitized state listener on the runtime callback executor.
+     * @param listener Ordered state and promoted control-data listener on the callback executor.
      * @return Typed start disposition containing a caller-closeable handle on success.
      * @throws IllegalStateException If the process runtime is closed.
      */
@@ -743,13 +744,10 @@ class QuicSecurityRuntime private constructor(
                 }
             val mainHandler = Handler(Looper.getMainLooper())
             val callbackExecutor =
-                Executor { command ->
-                    if (Looper.myLooper() == Looper.getMainLooper()) {
-                        command.run()
-                    } else {
-                        mainHandler.post(command)
-                    }
-                }
+                mainThreadCallbackExecutor(
+                    { Looper.myLooper() == Looper.getMainLooper() },
+                    { command -> mainHandler.post(command) },
+                )
             val streamingActorFactory =
                 StreamingSessionActorFactory {
                     routeHost,
@@ -771,6 +769,10 @@ class QuicSecurityRuntime private constructor(
                         )
                     object : StreamingSessionActor {
                         override fun start(): Boolean = actor.start()
+
+                        override fun closeForResourceLimit() {
+                            actor.closeForResourceLimit()
+                        }
 
                         override fun close() {
                             actor.close()
@@ -809,6 +811,8 @@ class QuicSecurityRuntime private constructor(
          * @param maximumSessions Session bound.
          * @param hostSecurityBindingLookup Test durable binding lookup.
          * @param streamingActorFactory Test Streaming actor boundary.
+         * @param maximumStreamingCallbackEvents Per-session Streaming callback-event budget.
+         * @param maximumStreamingControlBytes Per-session Streaming Control payload budget.
          * @return Test runtime.
          */
         internal fun forTest(
@@ -830,6 +834,10 @@ class QuicSecurityRuntime private constructor(
                     ->
                     throw IllegalStateException("Streaming actor factory is unavailable")
                 },
+            maximumStreamingCallbackEvents: Int =
+                StreamingSessionRuntime.DEFAULT_MAXIMUM_PENDING_CALLBACK_EVENTS,
+            maximumStreamingControlBytes: Int =
+                StreamingSessionRuntime.DEFAULT_MAXIMUM_PENDING_CONTROL_BYTES,
         ): QuicSecurityRuntime {
             val streamingSessions =
                 StreamingSessionRuntime(
@@ -837,6 +845,8 @@ class QuicSecurityRuntime private constructor(
                     streamingActorFactory,
                     callbackExecutor,
                     maximumSessions,
+                    maximumStreamingCallbackEvents,
+                    maximumStreamingControlBytes,
                 )
             return QuicSecurityRuntime(
                 null,
@@ -893,6 +903,29 @@ class QuicSecurityRuntime private constructor(
         private const val FINGERPRINT_BYTES = 8
     }
 }
+
+/**
+ * Create an executor that runs inline on the main thread and otherwise posts to its Handler.
+ *
+ * <p>A Handler can reject work by returning `false` without throwing. Converting that result to
+ * [RejectedExecutionException] lets bounded session mailboxes fail closed instead of retaining a
+ * drain that was never scheduled.
+ *
+ * @param isMainThread Whether the calling thread is the target main thread.
+ * @param post Submit one command to the target Handler.
+ * @return Executor with explicit post-rejection semantics.
+ */
+internal fun mainThreadCallbackExecutor(
+    isMainThread: () -> Boolean,
+    post: (Runnable) -> Boolean,
+): Executor =
+    Executor { command ->
+        if (isMainThread()) {
+            command.run()
+        } else if (!post(command)) {
+            throw RejectedExecutionException("Main-thread callback Handler rejected work")
+        }
+    }
 
 /**
  * Identify fatal failures that must not be converted to local start failures.
