@@ -28,6 +28,7 @@ LOCAL_SRC_FILES := moonlight-common-c/src/AudioStream.c \
                    moonlight-common-c/src/SimpleStun.c \
                    moonlight-common-c/src/VideoDepacketizer.c \
                    moonlight-common-c/src/VideoStream.c \
+                   moonlight-common-c/src/protocol/catalog.c \
                    moonlight-common-c/src/protocol/client_proof.c \
                    moonlight-common-c/src/protocol/control.c \
                    moonlight-common-c/src/protocol/media.c \

@@ -48,6 +48,15 @@
         android:textColor="#BDBDBD"
         android:textSize="14sp" />
 
+    <TextView
+        android:id="@+id/paired_quic_host_applications"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:textColor="#D0D0D0"
+        android:textIsSelectable="true"
+        android:textSize="14sp" />
+
     <Button
         android:id="@+id/paired_quic_host_test_connection"
         android:layout_width="wrap_content"

@@ -170,6 +170,36 @@ sealed class StreamingSessionEvent {
     ) : StreamingSessionEvent()
 
     /**
+     * Strict successful GET_APP_LIST response for one current READY generation.
+     *
+     * <p>The corresponding wire bytes are independently preserved in [ControlData].
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property page Immutable correlated catalog page.
+     */
+    class AppListPageReceived(
+        val hostId: String,
+        val generation: Long,
+        val page: AppListPage,
+    ) : StreamingSessionEvent()
+
+    /**
+     * Canonical empty non-success response to one current GET_APP_LIST request.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property correlationId Exact failed Client request correlation.
+     * @property status Defined protocol-v1 failure status.
+     */
+    class AppListRequestFailed(
+        val hostId: String,
+        val generation: Long,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingSessionEvent()
+
+    /**
      * Canonical Host-initiated PING request awaiting an application echo response.
      *
      * @property hostId Canonical cryptographic Host UUID text.
@@ -236,6 +266,18 @@ interface StreamingSessionHandle : Closeable {
     fun sendControlRequest(
         messageType: Int,
         payload: ByteArray,
+    ): Long?
+
+    /**
+     * Queue one strict GET_APP_LIST request on the exact current READY session.
+     *
+     * @param cursor Absent first-page cursor or exact 16-byte continuation cursor.
+     * @param maximumEntries Zero for the Host default or an explicit value from 1 through 128.
+     * @return Newly allocated correlation ID, or `null` on stale/lifecycle/budget rejection.
+     */
+    fun sendGetAppListRequest(
+        cursor: ByteArray?,
+        maximumEntries: Int,
     ): Long?
 
     /**
@@ -313,6 +355,18 @@ internal interface StreamingSessionActor : Closeable {
     fun sendControlRequest(
         messageType: Int,
         payload: ByteArray,
+    ): Long?
+
+    /**
+     * Queue one strict catalog request and synchronously copy [cursor].
+     *
+     * @param cursor Absent first-page cursor or exact 16-byte continuation cursor.
+     * @param maximumEntries Zero for the Host default or an explicit value from 1 through 128.
+     * @return Allocated correlation ID, or `null` on bounded or lifecycle rejection.
+     */
+    fun sendGetAppListRequest(
+        cursor: ByteArray?,
+        maximumEntries: Int,
     ): Long?
 
     /**
@@ -452,6 +506,11 @@ internal class StreamingSessionRuntime(
             messageType: Int,
             payload: ByteArray,
         ): Long? = sendControlRequestFromHandle(session, messageType, payload)
+
+        override fun sendGetAppListRequest(
+            cursor: ByteArray?,
+            maximumEntries: Int,
+        ): Long? = sendGetAppListRequestFromHandle(session, cursor, maximumEntries)
 
         override fun sendPingResponse(
             correlationId: Long,
@@ -724,6 +783,33 @@ internal class StreamingSessionRuntime(
                         )
                     }
 
+                    is StreamingConnectionEvent.AppListPageReceived -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.AppListPageReceived(
+                            session.key,
+                            event.generation,
+                            event.page,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.AppListRequestFailed -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.AppListRequestFailed(
+                            session.key,
+                            event.generation,
+                            event.correlationId,
+                            event.status,
+                        )
+                    }
+
                     is StreamingConnectionEvent.HostPingRequest -> {
                         if (session.snapshot.state != StreamingSessionState.READY ||
                             session.snapshot.generation != event.generation
@@ -853,6 +939,37 @@ internal class StreamingSessionRuntime(
             actor.sendControlRequest(messageType, payloadCopy)
         } finally {
             Arrays.fill(payloadCopy, 0.toByte())
+        }
+    }
+
+    /**
+     * Route one strict catalog request only through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @param cursor Absent first-page cursor or exact 16-byte continuation cursor.
+     * @param maximumEntries Zero for the Host default or an explicit value from 1 through 128.
+     * @return Actor-allocated correlation ID, or `null` on stale/lifecycle rejection.
+     */
+    private fun sendGetAppListRequestFromHandle(
+        session: Session,
+        cursor: ByteArray?,
+        maximumEntries: Int,
+    ): Long? {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return null
+        val cursorCopy = cursor?.clone()
+        return try {
+            actor.sendGetAppListRequest(cursorCopy, maximumEntries)
+        } finally {
+            cursorCopy?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 

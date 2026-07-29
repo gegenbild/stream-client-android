@@ -3,12 +3,16 @@ package com.limelight.nvstream.jni;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 
+import com.limelight.nvstream.quic.AppListPage;
 import com.limelight.nvstream.quic.HostInfoResponse;
 import com.limelight.nvstream.quic.HostSecurityBinding;
+import com.limelight.nvstream.quic.QuicApplication;
 import com.limelight.nvstream.quic.StreamingAdmissionResponse;
 
 import org.junit.Test;
@@ -27,7 +31,6 @@ public final class ProtocolV1BridgeInstrumentedTest {
     private static final int[] ALLOWED_REQUEST_TYPES = {
             ProtocolV1Bridge.MESSAGE_PING,
             ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
-            ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
             ProtocolV1Bridge.MESSAGE_LIST_APPLICATION_INSTANCES,
             ProtocolV1Bridge.MESSAGE_START_APPLICATION,
             ProtocolV1Bridge.MESSAGE_STOP_APPLICATION,
@@ -46,6 +49,7 @@ public final class ProtocolV1BridgeInstrumentedTest {
             0x0003,
             0x0004,
             0x0100,
+            ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
             0x0302,
             0x0323,
             0x0330,
@@ -132,27 +136,67 @@ public final class ProtocolV1BridgeInstrumentedTest {
      * Verifies canonical envelope bytes, payload ownership, and absence of a lane preface.
      */
     @Test
-    public void requestEncodingIsCanonicalAndOwnsPayload() {
-        byte[] payload = tlv(1, new byte[]{0x10, 0x20, 0x30, 0x40});
+    public void getAppListRequestEncodingIsCanonicalAndOwnsCursor() {
+        byte[] cursor = {
+                0x01, 0x02, 0x03, 0x04,
+                0x05, 0x06, 0x07, 0x08,
+                0x09, 0x0a, 0x0b, 0x0c,
+                0x0d, 0x0e, 0x0f, 0x10,
+        };
         byte[] expected = {
                 0x53, 0x51, 0x4d, 0x31,
                 0x02, 0x01,
                 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x0c,
+                0x00, 0x00, 0x00, 0x22,
                 0x00, 0x00, 0x00, 0x00,
                 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
                 0x00, 0x01, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x04,
-                0x10, 0x20, 0x30, 0x40,
+                0x00, 0x00, 0x00, 0x10,
+                0x01, 0x02, 0x03, 0x04,
+                0x05, 0x06, 0x07, 0x08,
+                0x09, 0x0a, 0x0b, 0x0c,
+                0x0d, 0x0e, 0x0f, 0x10,
+                0x00, 0x02, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x02,
+                0x00, 0x40,
         };
-        byte[] encoded = ProtocolV1Bridge.encodePostReadyControlRequest(
-                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+        byte[] encoded = ProtocolV1Bridge.encodePostReadyGetAppListRequest(
                 0x0102030405060708L,
-                payload);
+                cursor,
+                64);
 
         assertArrayEquals(expected, encoded);
-        Arrays.fill(payload, (byte) 0x7f);
+        Arrays.fill(cursor, (byte) 0x7f);
         assertArrayEquals(expected, encoded);
+        assertEquals(
+                24,
+                ProtocolV1Bridge.encodePostReadyGetAppListRequest(
+                        3,
+                        null,
+                        0).length);
+        assertEquals(
+                34,
+                ProtocolV1Bridge.encodePostReadyGetAppListRequest(
+                        3,
+                        null,
+                        1).length);
+        assertEquals(
+                34,
+                ProtocolV1Bridge.encodePostReadyGetAppListRequest(
+                        3,
+                        null,
+                        128).length);
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyGetAppListRequest(2, null, 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyGetAppListRequest(3, new byte[15], 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyGetAppListRequest(3, new byte[17], 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyGetAppListRequest(3, null, -1));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyGetAppListRequest(3, null, 129));
     }
 
     /**
@@ -189,17 +233,17 @@ public final class ProtocolV1BridgeInstrumentedTest {
                         null));
         expectIllegalArgument(
                 () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+                        ProtocolV1Bridge.MESSAGE_LIST_APPLICATION_INSTANCES,
                         4,
                         new byte[]{0x00}));
         expectIllegalArgument(
                 () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+                        ProtocolV1Bridge.MESSAGE_LIST_APPLICATION_INSTANCES,
                         4,
                         malformedLengthTlv()));
         expectIllegalArgument(
                 () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+                        ProtocolV1Bridge.MESSAGE_LIST_APPLICATION_INSTANCES,
                         4,
                         descendingTlv()));
     }
@@ -322,6 +366,147 @@ public final class ProtocolV1BridgeInstrumentedTest {
                         mutatedHostInfoFrame(32, new byte[16])));
     }
 
+    /**
+     * Verifies strict nested GET_APP_LIST response decoding, immutable ownership, ordering, and
+     * envelope rejection.
+     */
+    @Test
+    public void appListResponseDecoderValidatesCompleteFrame() {
+        byte[] iconDigest = new byte[32];
+        byte[] cursor = new byte[16];
+        for (int index = 0; index < iconDigest.length; ++index) {
+            iconDigest[index] = (byte) (0x80 + index);
+        }
+        for (int index = 0; index < cursor.length; ++index) {
+            cursor[index] = (byte) (index + 1);
+        }
+        byte[] frame = appListFrame(
+                0x0102030405060708L,
+                cursor,
+                applicationRecord("desktop", "Desktop", null),
+                applicationRecord("steam", "Steam 🌞", iconDigest));
+
+        AppListPage page = ProtocolV1Bridge.decodePostReadyGetAppListResponse(frame);
+
+        assertEquals(0x0102030405060708L, page.getCorrelationId());
+        assertEquals(2, page.getApplications().size());
+        QuicApplication desktop = page.getApplications().get(0);
+        QuicApplication steam = page.getApplications().get(1);
+        assertEquals("desktop", desktop.getApplicationId());
+        assertEquals("Desktop", desktop.getDisplayName());
+        assertNull(desktop.copyIconAssetSha256());
+        assertEquals("steam", steam.getApplicationId());
+        assertEquals("Steam 🌞", steam.getDisplayName());
+        assertArrayEquals(iconDigest, steam.copyIconAssetSha256());
+        assertTrue(page.getHasNextPage());
+        assertArrayEquals(cursor, page.copyNextCursor());
+
+        Arrays.fill(frame, (byte) 0);
+        Arrays.fill(cursor, (byte) 0);
+        Arrays.fill(iconDigest, (byte) 0);
+        assertEquals("desktop", page.getApplications().get(0).getApplicationId());
+        assertArrayEquals(
+                new byte[]{
+                        1, 2, 3, 4, 5, 6, 7, 8,
+                        9, 10, 11, 12, 13, 14, 15, 16,
+                },
+                page.copyNextCursor());
+
+        AppListPage empty = ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                appListFrame(3, null));
+        assertTrue(empty.getApplications().isEmpty());
+        assertNull(empty.copyNextCursor());
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(null));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(new byte[23]));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
+                                1,
+                                0,
+                                3,
+                                new byte[0])));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+                                0,
+                                0,
+                                3,
+                                new byte[0])));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+                                3,
+                                7,
+                                3,
+                                new byte[0])));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        appListFrame(2, null)));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        Arrays.copyOf(
+                                appListFrame(3, null),
+                                appListFrame(3, null).length + 1)));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        appListFrame(
+                                3,
+                                null,
+                                applicationRecord("steam", "Steam", null),
+                                applicationRecord("desktop", "Desktop", null))));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        appListFrame(
+                                3,
+                                null,
+                                applicationRecord("desktop", "Desktop", null),
+                                applicationRecord("desktop", "Duplicate", null))));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+                                1,
+                                0,
+                                3,
+                                tlvWithFlags(
+                                        1,
+                                        0,
+                                        applicationRecord("desktop", "Desktop", null)))));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+                                1,
+                                0,
+                                3,
+                                tlvWithFlags(
+                                        1,
+                                        1,
+                                        tlv(1, "desktop".getBytes(StandardCharsets.UTF_8))))));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+                                1,
+                                0,
+                                3,
+                                tlv(2, new byte[15]))));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+                                1,
+                                0,
+                                3,
+                                tlv(2, new byte[16]))));
+    }
+
     private static byte[] maximumCanonicalPayload(int payloadSize) {
         ByteBuffer payload = ByteBuffer.allocate(payloadSize).order(ByteOrder.BIG_ENDIAN);
         payload.putShort((short) 1);
@@ -345,10 +530,14 @@ public final class ProtocolV1BridgeInstrumentedTest {
     }
 
     private static byte[] tlv(int fieldId, byte[] value) {
+        return tlvWithFlags(fieldId, 0, value);
+    }
+
+    private static byte[] tlvWithFlags(int fieldId, int flags, byte[] value) {
         return ByteBuffer.allocate(8 + value.length)
                 .order(ByteOrder.BIG_ENDIAN)
                 .putShort((short) fieldId)
-                .putShort((short) 0)
+                .putShort((short) flags)
                 .putInt(value.length)
                 .put(value)
                 .array();
@@ -381,6 +570,55 @@ public final class ProtocolV1BridgeInstrumentedTest {
                 .putShort((short) 1)
                 .putInt(payload.length)
                 .putInt(0)
+                .putLong(correlationId)
+                .put(payload)
+                .array();
+    }
+
+    private static byte[] applicationRecord(
+            String applicationId,
+            String displayName,
+            byte[] iconDigest) {
+        byte[] record = concatenate(
+                tlv(1, applicationId.getBytes(StandardCharsets.UTF_8)),
+                tlv(2, displayName.getBytes(StandardCharsets.UTF_8)));
+        return iconDigest == null
+                ? record
+                : concatenate(record, tlv(3, iconDigest));
+    }
+
+    private static byte[] appListFrame(
+            long correlationId,
+            byte[] nextCursor,
+            byte[]... records) {
+        byte[] payload = new byte[0];
+        for (byte[] record : records) {
+            payload = concatenate(payload, tlvWithFlags(1, 1, record));
+        }
+        if (nextCursor != null) {
+            payload = concatenate(payload, tlv(2, nextCursor));
+        }
+        return controlFrame(
+                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+                1,
+                0,
+                correlationId,
+                payload);
+    }
+
+    private static byte[] controlFrame(
+            int messageType,
+            int flags,
+            int status,
+            long correlationId,
+            byte[] payload) {
+        return ByteBuffer.allocate(24 + payload.length)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putInt(0x53514d31)
+                .putShort((short) messageType)
+                .putShort((short) flags)
+                .putInt(payload.length)
+                .putInt(status)
                 .putLong(correlationId)
                 .put(payload)
                 .array();

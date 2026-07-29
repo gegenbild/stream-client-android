@@ -125,6 +125,200 @@ class StreamingQuicConnectionActorTest {
     }
 
     /**
+     * Verifies only the typed request boundary can reserve GET_APP_LIST, and a strict decoded page
+     * is published in addition to the unchanged raw Control callback.
+     */
+    @Test
+    fun appListUsesExactPendingTypeAndPublishesTypedPageWithRawControlData() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val cursor = ByteArray(16) { (it + 1).toByte() }
+            val nextCursor = ByteArray(16) { (it + 17).toByte() }
+            val page =
+                AppListPage(
+                    3,
+                    listOf(
+                        QuicApplication(
+                            "desktop".toByteArray(),
+                            "Desktop".toByteArray(),
+                            null,
+                        ),
+                    ),
+                    nextCursor,
+                )
+            fixture.controlCodec.appListPage = page
+
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0201,
+                    ByteArray(0),
+                ),
+            )
+            assertEquals(
+                3L,
+                fixture.actor.sendGetAppListRequest(
+                    cursor,
+                    64,
+                ),
+            )
+            cursor.fill(0)
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            assertEquals(0, fixture.controlCodec.requestCalls.get())
+            assertEquals(1, fixture.controlCodec.appListRequestCalls.get())
+            assertArrayEquals(
+                ByteArray(16) { (it + 1).toByte() },
+                fixture.controlCodec.appListCursors.single(),
+            )
+            assertEquals(64, fixture.controlCodec.appListMaximumEntries.single())
+
+            val frame = controlResponseFrame(0x0201, 3, byteArrayOf(9))
+            fixture.transport.emitData(122, frame)
+
+            assertTrue(waitUntil { fixture.appListPages.size == 1 })
+            assertEquals(page, fixture.appListPages.single().page)
+            assertEquals(fixture.transport.generation, fixture.appListPages.single().generation)
+            assertEquals(1, fixture.controlData.size)
+            assertArrayEquals(frame, fixture.controlData.single().copyData())
+            assertTrue(
+                fixture.events.indexOf(fixture.appListPages.single()) <
+                    fixture.events.indexOf(fixture.controlData.single()),
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies each pending catalog response is bounded by its normalized requested page size.
+     */
+    @Test
+    fun appListResponseCannotExceedNormalizedRequestedMaximumEntries() {
+        data class LimitCase(
+            val requestedMaximumEntries: Int,
+            val returnedEntries: Int,
+        )
+
+        val cases =
+            listOf(
+                LimitCase(requestedMaximumEntries = 1, returnedEntries = 2),
+                LimitCase(requestedMaximumEntries = 0, returnedEntries = 65),
+            )
+        for (limitCase in cases) {
+            val fixture = Fixture()
+            try {
+                fixture.becomeReady()
+                fixture.controlCodec.appListPage =
+                    AppListPage(
+                        3,
+                        List(limitCase.returnedEntries) { index ->
+                            val identifier = "application-${index.toString().padStart(3, '0')}"
+                            QuicApplication(
+                                identifier.toByteArray(),
+                                "Application $index".toByteArray(),
+                                null,
+                            )
+                        },
+                        null,
+                    )
+
+                assertEquals(
+                    3L,
+                    fixture.actor.sendGetAppListRequest(
+                        null,
+                        limitCase.requestedMaximumEntries,
+                    ),
+                )
+                assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+                assertEquals(
+                    limitCase.requestedMaximumEntries,
+                    fixture.controlCodec.appListMaximumEntries.single(),
+                )
+                fixture.transport.emitData(
+                    122,
+                    controlResponseFrame(0x0201, 3, byteArrayOf(9)),
+                )
+
+                assertTrue(waitUntil { fixture.failed.get() != null })
+                assertEquals(
+                    StreamingConnectionFailure.PROTOCOL_FAILED,
+                    requireNotNull(fixture.failed.get()).reason,
+                )
+                assertTrue(fixture.appListPages.isEmpty())
+                assertTrue(fixture.controlData.isEmpty())
+            } finally {
+                fixture.close()
+            }
+        }
+    }
+
+    /**
+     * Verifies a canonical empty GET_APP_LIST error consumes only its exact correlation, remains
+     * READY, publishes a typed status plus raw bytes, and permits a later retry.
+     */
+    @Test
+    fun appListErrorStatusRemainsReadyAndAllowsRetry() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            assertEquals(3L, fixture.actor.sendGetAppListRequest(null, 64))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            val errorFrame =
+                controlFrame(
+                    messageType = 0x0201,
+                    flags = 3,
+                    correlationId = 3,
+                    payload = ByteArray(0),
+                    status = ProtocolV1FailureStatus.CONFLICT.wireValue,
+                )
+
+            fixture.transport.emitData(122, errorFrame)
+
+            assertTrue(waitUntil { fixture.appListFailures.size == 1 })
+            val failure = fixture.appListFailures.single()
+            assertEquals(3L, failure.correlationId)
+            assertEquals(ProtocolV1FailureStatus.CONFLICT, failure.status)
+            assertArrayEquals(errorFrame, fixture.controlData.single().copyData())
+            assertNull(fixture.failed.get())
+            assertEquals(4L, fixture.actor.sendGetAppListRequest(null, 64))
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a GET_APP_LIST error payload is never accepted as a typed Host failure.
+     */
+    @Test
+    fun appListErrorPayloadFailsClosed() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            assertEquals(3L, fixture.actor.sendGetAppListRequest(null, 64))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+
+            fixture.transport.emitData(
+                122,
+                controlFrame(
+                    messageType = 0x0201,
+                    flags = 3,
+                    correlationId = 3,
+                    payload = byteArrayOf(1),
+                    status = ProtocolV1FailureStatus.INTERNAL.wireValue,
+                ),
+            )
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertTrue(fixture.appListFailures.isEmpty())
+            assertTrue(fixture.controlData.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
      * Verifies unknown response correlation fails before schema decode or durable mutation.
      */
     @Test
@@ -1005,7 +1199,7 @@ class StreamingQuicConnectionActorTest {
             fixture.controlCodec.requestAction = {
                 nestedResult.set(
                     fixture.actor.sendControlRequest(
-                        0x0201,
+                        0x0202,
                         byteArrayOf(4),
                     ),
                 )
@@ -1235,7 +1429,7 @@ class StreamingQuicConnectionActorTest {
         try {
             fixture.becomeReady()
             assertNotNull(fixture.actor.sendControlRequest(0x0200, byteArrayOf(1)))
-            assertNotNull(fixture.actor.sendControlRequest(0x0201, byteArrayOf(2)))
+            assertNotNull(fixture.actor.sendControlRequest(0x0202, byteArrayOf(2)))
             assertTrue(waitUntil { fixture.transport.sends.size == 3 })
 
             fixture.transport.emitSendComplete(3)
@@ -1308,14 +1502,14 @@ class StreamingQuicConnectionActorTest {
             assertEquals(
                 4L,
                 tagFixture.actor.sendControlRequest(
-                    0x0201,
+                    0x0202,
                     byteArrayOf(4),
                 ),
             )
             assertEquals(
                 5L,
                 tagFixture.actor.sendControlRequest(
-                    0x0202,
+                    0x0300,
                     byteArrayOf(5),
                 ),
             )
@@ -1341,7 +1535,7 @@ class StreamingQuicConnectionActorTest {
         try {
             fixture.becomeReady()
             assertNotNull(fixture.actor.sendControlRequest(0x0200, byteArrayOf(1)))
-            assertNotNull(fixture.actor.sendControlRequest(0x0201, byteArrayOf(2)))
+            assertNotNull(fixture.actor.sendControlRequest(0x0202, byteArrayOf(2)))
             assertTrue(waitUntil { fixture.transport.sends.size == 3 })
 
             fixture.transport.emitSendComplete(2, QuicNativeStatus.TRANSPORT_FAILURE)
@@ -1784,6 +1978,10 @@ class StreamingQuicConnectionActorTest {
         val failed = AtomicReference<StreamingConnectionEvent.Failed?>()
         val controlData = CopyOnWriteArrayList<StreamingConnectionEvent.ControlData>()
         val hostInfoUpdates = CopyOnWriteArrayList<StreamingConnectionEvent.HostInfoUpdated>()
+        val appListPages =
+            CopyOnWriteArrayList<StreamingConnectionEvent.AppListPageReceived>()
+        val appListFailures =
+            CopyOnWriteArrayList<StreamingConnectionEvent.AppListRequestFailed>()
         val hostPingRequests = CopyOnWriteArrayList<StreamingConnectionEvent.HostPingRequest>()
         val events = CopyOnWriteArrayList<StreamingConnectionEvent>()
         val actorFatalFailure = AtomicReference<Throwable?>()
@@ -1809,6 +2007,8 @@ class StreamingQuicConnectionActorTest {
                         is StreamingConnectionEvent.Ready -> ready.set(it)
                         is StreamingConnectionEvent.ControlData -> controlData.add(it)
                         is StreamingConnectionEvent.HostInfoUpdated -> hostInfoUpdates.add(it)
+                        is StreamingConnectionEvent.AppListPageReceived -> appListPages.add(it)
+                        is StreamingConnectionEvent.AppListRequestFailed -> appListFailures.add(it)
                         is StreamingConnectionEvent.HostPingRequest -> hostPingRequests.add(it)
                         is StreamingConnectionEvent.Closed -> closed.set(it)
                         is StreamingConnectionEvent.Failed -> failed.set(it)
@@ -2133,13 +2333,17 @@ class StreamingQuicConnectionActorTest {
         val encodedReferences = CopyOnWriteArrayList<ByteArray>()
         val requestPayloads = CopyOnWriteArrayList<ByteArray>()
         val pingTokens = CopyOnWriteArrayList<ByteArray>()
+        val appListCursors = CopyOnWriteArrayList<ByteArray?>()
+        val appListMaximumEntries = CopyOnWriteArrayList<Int>()
         val requestCalls = AtomicInteger()
         val pingCalls = AtomicInteger()
+        val appListRequestCalls = AtomicInteger()
         var requestFrameSizeOverride: Int? = null
         var pingFrameSizeOverride: Int? = null
         var requestAction: ((Long) -> Unit)? = null
         var pingAction: ((Long) -> Unit)? = null
         var hostInfoResponse: HostInfoResponse? = null
+        var appListPage: AppListPage? = null
 
         override fun encodeRequest(
             messageType: Int,
@@ -2180,10 +2384,31 @@ class StreamingQuicConnectionActorTest {
             }
         }
 
+        override fun encodeGetAppListRequest(
+            correlationId: Long,
+            cursor: ByteArray?,
+            maximumEntries: Int,
+        ): ByteArray {
+            appListRequestCalls.incrementAndGet()
+            require(correlationId >= 3)
+            appListCursors.add(cursor?.clone())
+            appListMaximumEntries.add(maximumEntries)
+            return ByteArray(24).also {
+                encodedReferences.add(it)
+            }
+        }
+
         override fun decodeHostInfoResponse(responseFrame: ByteArray): HostInfoResponse {
             require(responseFrame.size >= 24)
             return requireNotNull(hostInfoResponse) {
                 "Fake GET_HOST_INFO response is unavailable"
+            }
+        }
+
+        override fun decodeGetAppListResponse(responseFrame: ByteArray): AppListPage {
+            require(responseFrame.size >= 24)
+            return requireNotNull(appListPage) {
+                "Fake GET_APP_LIST response is unavailable"
             }
         }
     }
@@ -2236,6 +2461,7 @@ class StreamingQuicConnectionActorTest {
             flags: Int,
             correlationId: Long,
             payload: ByteArray,
+            status: Int = 0,
         ): ByteArray =
             ByteBuffer
                 .allocate(24 + payload.size)
@@ -2244,7 +2470,7 @@ class StreamingQuicConnectionActorTest {
                 .putShort(messageType.toShort())
                 .putShort(flags.toShort())
                 .putInt(payload.size)
-                .putInt(0)
+                .putInt(status)
                 .putLong(correlationId)
                 .put(payload)
                 .array()

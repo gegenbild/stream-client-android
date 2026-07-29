@@ -58,6 +58,13 @@
      MOONLIGHT_PROTOCOL_V1_HOST_INFO_RESPONSE_PAYLOAD_MAX)
 
 /**
+ * @brief Maximum complete preface-free GET_APP_LIST success response.
+ */
+#define GET_APP_LIST_RESPONSE_FRAME_MAX                                                         \
+    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
+     MOONLIGHT_PROTOCOL_V1_GET_APP_LIST_RESPONSE_PAYLOAD_MAX)
+
+/**
  * @brief Maximum raw token carried by a PING request or response.
  */
 #define PING_TOKEN_MAX 32u
@@ -97,6 +104,19 @@
  */
 static void throw_illegal_argument(JNIEnv *env, const char *message) {
     jclass exception_class = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+    if (exception_class != NULL) {
+        (*env)->ThrowNew(env, exception_class, message);
+    }
+}
+
+/**
+ * @brief Throws a Java IllegalStateException for one impossible JNI collection result.
+ *
+ * @param env JNI environment.
+ * @param message Stable failure description.
+ */
+static void throw_illegal_state(JNIEnv *env, const char *message) {
+    jclass exception_class = (*env)->FindClass(env, "java/lang/IllegalStateException");
     if (exception_class != NULL) {
         (*env)->ThrowNew(env, exception_class, message);
     }
@@ -181,7 +201,6 @@ static bool post_ready_control_request_type_is_allowed(jint message_type) {
     switch (message_type) {
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_PING:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_HOST_INFO:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_APP_LIST:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_LIST_APPLICATION_INSTANCES:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_START_APPLICATION:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_STOP_APPLICATION:
@@ -571,7 +590,11 @@ static jbyteArray create_byte_array(
             0,
             (jsize) source_size,
             (const jbyte *) source);
-    return (*env)->ExceptionCheck(env) ? NULL : result;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, result);
+        return NULL;
+    }
+    return result;
 }
 
 /**
@@ -635,6 +658,80 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyControlReq
 
 cleanup:
     clear_and_free(payload, payload_size);
+    return output;
+}
+
+/**
+ * @brief Encodes one strict post-READY GET_APP_LIST Client request.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param correlation_id Positive non-reserved Client correlation identifier.
+ * @param cursor_input Optional exact opaque continuation cursor.
+ * @param maximum_entries Zero for the protocol default or an explicit 1-128 page size.
+ * @return Owned preface-free frame, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyGetAppListRequest(
+        JNIEnv *env,
+        jclass clazz,
+        jlong correlation_id,
+        jbyteArray cursor_input,
+        jint maximum_entries) {
+    MoonlightProtocolV1GetAppListRequest request;
+    uint8_t payload[MOONLIGHT_PROTOCOL_V1_GET_APP_LIST_REQUEST_PAYLOAD_MAX];
+    size_t payload_size = 0;
+    MoonlightProtocolResult result;
+    jbyteArray output = NULL;
+    (void) clazz;
+    memset(&request, 0, sizeof(request));
+    memset(payload, 0, sizeof(payload));
+
+    if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+        throw_illegal_argument(
+                env,
+                "correlationId must be positive and greater than reserved IDs 1 and 2");
+        goto cleanup;
+    }
+    if (maximum_entries < 0 ||
+            maximum_entries > (jint) MOONLIGHT_PROTOCOL_V1_APP_LIST_MAX_ENTRIES) {
+        throw_illegal_argument(
+                env,
+                "maximumEntries must be zero or between 1 and 128");
+        goto cleanup;
+    }
+    if (cursor_input != NULL) {
+        if (!copy_exact(
+                    env,
+                    cursor_input,
+                    request.cursor,
+                    sizeof(request.cursor),
+                    "cursor must be absent or contain exactly 16 bytes")) {
+            goto cleanup;
+        }
+        request.cursor_size = sizeof(request.cursor);
+    }
+    request.maximum_entries = (uint16_t) maximum_entries;
+    result = MoonlightProtocolV1EncodeGetAppListRequest(
+            &request,
+            payload,
+            sizeof(payload),
+            &payload_size);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "GET_APP_LIST request payload", result);
+        goto cleanup;
+    }
+    output = encode_post_ready_control_frame(
+            env,
+            MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_APP_LIST,
+            0,
+            (uint64_t) correlation_id,
+            payload,
+            payload_size);
+
+cleanup:
+    secure_clear(payload, sizeof(payload));
+    secure_clear(&request, sizeof(request));
     return output;
 }
 
@@ -1364,8 +1461,11 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePairingAdmissionRes
             env,
             response.client_principal_id,
             sizeof(response.client_principal_id));
+    if (principal_id == NULL) {
+        goto cleanup;
+    }
     host_id = create_byte_array(env, response.host_id, sizeof(response.host_id));
-    if (principal_id == NULL || host_id == NULL) {
+    if (host_id == NULL) {
         goto cleanup;
     }
     output = (*env)->NewObject(
@@ -1567,15 +1667,21 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyHostInfoRe
         goto cleanup;
     }
     host_id = create_byte_array(env, response.host_id, sizeof(response.host_id));
+    if (host_id == NULL) {
+        goto cleanup;
+    }
     display_name = create_byte_array(
             env,
             response.display_name,
             response.display_name_size);
+    if (display_name == NULL) {
+        goto cleanup;
+    }
     software_version = create_byte_array(
             env,
             response.software_version,
             response.software_version_size);
-    if (host_id == NULL || display_name == NULL || software_version == NULL) {
+    if (software_version == NULL) {
         goto cleanup;
     }
     output = (*env)->NewObject(
@@ -1610,6 +1716,257 @@ cleanup:
     secure_clear(response_bytes, sizeof(response_bytes));
     secure_clear(&envelope, sizeof(envelope));
     secure_clear(&response, sizeof(response));
+    return output;
+}
+
+/**
+ * @brief Decodes one complete successful post-READY GET_APP_LIST response frame.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param response_bytes_input Complete preface-free response frame.
+ * @return Immutable Kotlin catalog page, or null with an exception pending.
+ */
+JNIEXPORT jobject JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyGetAppListResponse(
+        JNIEnv *env,
+        jclass clazz,
+        jbyteArray response_bytes_input) {
+    uint8_t *response_bytes = NULL;
+    MoonlightProtocolV1GetAppListResponse *response = NULL;
+    MoonlightProtocolV1MessageEnvelope envelope;
+    MoonlightProtocolResult result;
+    jclass application_class = NULL;
+    jclass list_class = NULL;
+    jclass page_class = NULL;
+    jmethodID application_constructor = NULL;
+    jmethodID list_constructor = NULL;
+    jmethodID list_add = NULL;
+    jmethodID page_constructor = NULL;
+    jobject applications = NULL;
+    jbyteArray next_cursor = NULL;
+    jobject output = NULL;
+    jsize response_size = 0;
+    size_t index;
+    (void) clazz;
+    memset(&envelope, 0, sizeof(envelope));
+
+    if (response_bytes_input == NULL) {
+        throw_illegal_argument(env, "GET_APP_LIST response frame is required");
+        goto cleanup;
+    }
+    response_size = (*env)->GetArrayLength(env, response_bytes_input);
+    if (response_size < (jsize) MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE ||
+            response_size > (jsize) GET_APP_LIST_RESPONSE_FRAME_MAX) {
+        throw_illegal_argument(env, "GET_APP_LIST response has an unexpected byte count");
+        goto cleanup;
+    }
+    response_bytes = (uint8_t *) malloc((size_t) response_size);
+    response = (MoonlightProtocolV1GetAppListResponse *) calloc(1, sizeof(*response));
+    if (response_bytes == NULL || response == NULL) {
+        throw_out_of_memory(env, "Unable to allocate native GET_APP_LIST decode storage");
+        goto cleanup;
+    }
+    (*env)->GetByteArrayRegion(
+            env,
+            response_bytes_input,
+            0,
+            response_size,
+            (jbyte *) response_bytes);
+    if ((*env)->ExceptionCheck(env)) {
+        goto cleanup;
+    }
+
+    result = MoonlightProtocolV1DecodeMessageEnvelope(
+            response_bytes,
+            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
+            &envelope);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "GET_APP_LIST response envelope", result);
+        goto cleanup;
+    }
+    if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_APP_LIST ||
+            envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+            envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+            envelope.correlation_id < (uint64_t) POST_READY_CORRELATION_ID_MIN ||
+            envelope.correlation_id > (uint64_t) INT64_MAX ||
+            envelope.payload_length !=
+                    (uint32_t) response_size - MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+        throw_illegal_argument(
+                env,
+                "GET_APP_LIST response does not match a post-READY Client request");
+        goto cleanup;
+    }
+    result = MoonlightProtocolV1DecodeGetAppListResponse(
+            response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+            envelope.payload_length,
+            response);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "GET_APP_LIST response payload", result);
+        goto cleanup;
+    }
+    if (response->entry_count > MOONLIGHT_PROTOCOL_V1_APP_LIST_MAX_ENTRIES) {
+        throw_illegal_argument(env, "GET_APP_LIST decoder returned too many applications");
+        goto cleanup;
+    }
+
+    application_class = (*env)->FindClass(
+            env,
+            "com/limelight/nvstream/quic/QuicApplication");
+    if (application_class == NULL) {
+        goto cleanup;
+    }
+    list_class = (*env)->FindClass(env, "java/util/ArrayList");
+    if (list_class == NULL) {
+        goto cleanup;
+    }
+    page_class = (*env)->FindClass(
+            env,
+            "com/limelight/nvstream/quic/AppListPage");
+    if (page_class == NULL) {
+        goto cleanup;
+    }
+    application_constructor = (*env)->GetMethodID(
+            env,
+            application_class,
+            "<init>",
+            "([B[B[B)V");
+    if (application_constructor == NULL) {
+        goto cleanup;
+    }
+    list_constructor = (*env)->GetMethodID(env, list_class, "<init>", "(I)V");
+    if (list_constructor == NULL) {
+        goto cleanup;
+    }
+    list_add = (*env)->GetMethodID(env, list_class, "add", "(Ljava/lang/Object;)Z");
+    if (list_add == NULL) {
+        goto cleanup;
+    }
+    page_constructor = (*env)->GetMethodID(
+            env,
+            page_class,
+            "<init>",
+            "(JLjava/util/List;[B)V");
+    if (page_constructor == NULL) {
+        goto cleanup;
+    }
+    applications = (*env)->NewObject(
+            env,
+            list_class,
+            list_constructor,
+            (jint) response->entry_count);
+    if (applications == NULL) {
+        goto cleanup;
+    }
+
+    for (index = 0; index < response->entry_count; ++index) {
+        MoonlightProtocolV1ApplicationRecord *record = &response->entries[index];
+        jbyteArray application_id = NULL;
+        jbyteArray display_name = NULL;
+        jbyteArray icon_digest = NULL;
+        jobject application = NULL;
+        jboolean added = JNI_FALSE;
+
+        application_id = create_byte_array(
+                env,
+                record->application_id,
+                record->application_id_size);
+        if (application_id == NULL) {
+            goto cleanup;
+        }
+        display_name = create_byte_array(
+                env,
+                record->display_name,
+                record->display_name_size);
+        if (display_name == NULL) {
+            (*env)->DeleteLocalRef(env, application_id);
+            goto cleanup;
+        }
+        if (record->icon_asset_sha256_size != 0) {
+            icon_digest = create_byte_array(
+                    env,
+                    record->icon_asset_sha256,
+                    record->icon_asset_sha256_size);
+            if (icon_digest == NULL) {
+                (*env)->DeleteLocalRef(env, display_name);
+                (*env)->DeleteLocalRef(env, application_id);
+                goto cleanup;
+            }
+        }
+        application = (*env)->NewObject(
+                env,
+                application_class,
+                application_constructor,
+                application_id,
+                display_name,
+                icon_digest);
+        if (application == NULL) {
+            if (icon_digest != NULL) {
+                (*env)->DeleteLocalRef(env, icon_digest);
+            }
+            (*env)->DeleteLocalRef(env, display_name);
+            (*env)->DeleteLocalRef(env, application_id);
+            goto cleanup;
+        }
+        added = (*env)->CallBooleanMethod(
+                env,
+                applications,
+                list_add,
+                application);
+        if (!(*env)->ExceptionCheck(env) && added != JNI_TRUE) {
+            throw_illegal_state(env, "ArrayList rejected a decoded GET_APP_LIST application");
+        }
+        (*env)->DeleteLocalRef(env, application);
+        if (icon_digest != NULL) {
+            (*env)->DeleteLocalRef(env, icon_digest);
+        }
+        (*env)->DeleteLocalRef(env, display_name);
+        (*env)->DeleteLocalRef(env, application_id);
+        if ((*env)->ExceptionCheck(env) || added != JNI_TRUE) {
+            goto cleanup;
+        }
+    }
+
+    if (response->next_cursor_size != 0) {
+        next_cursor = create_byte_array(
+                env,
+                response->next_cursor,
+                response->next_cursor_size);
+        if (next_cursor == NULL) {
+            goto cleanup;
+        }
+    }
+    output = (*env)->NewObject(
+            env,
+            page_class,
+            page_constructor,
+            (jlong) envelope.correlation_id,
+            applications,
+            next_cursor);
+    if (output == NULL && !(*env)->ExceptionCheck(env)) {
+        throw_illegal_state(env, "Unable to construct decoded GET_APP_LIST page");
+    }
+
+cleanup:
+    if (next_cursor != NULL) {
+        (*env)->DeleteLocalRef(env, next_cursor);
+    }
+    if (applications != NULL) {
+        (*env)->DeleteLocalRef(env, applications);
+    }
+    if (page_class != NULL) {
+        (*env)->DeleteLocalRef(env, page_class);
+    }
+    if (list_class != NULL) {
+        (*env)->DeleteLocalRef(env, list_class);
+    }
+    if (application_class != NULL) {
+        (*env)->DeleteLocalRef(env, application_class);
+    }
+    clear_and_free((uint8_t *) response, response == NULL ? 0 : sizeof(*response));
+    clear_and_free(response_bytes, response_size < 0 ? 0 : (size_t) response_size);
+    secure_clear(&envelope, sizeof(envelope));
     return output;
 }
 

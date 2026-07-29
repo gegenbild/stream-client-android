@@ -522,6 +522,11 @@ class QuicSecurityRuntimeTest {
                         payload: ByteArray,
                     ): Long? = null
 
+                    override fun sendGetAppListRequest(
+                        cursor: ByteArray?,
+                        maximumEntries: Int,
+                    ): Long? = null
+
                     override fun sendPingResponse(
                         correlationId: Long,
                         token: ByteArray,

@@ -997,6 +997,15 @@ class QuicSecurityRuntime private constructor(
                             payload: ByteArray,
                         ): Long? = actor.sendControlRequest(messageType, payload)
 
+                        override fun sendGetAppListRequest(
+                            cursor: ByteArray?,
+                            maximumEntries: Int,
+                        ): Long? =
+                            actor.sendGetAppListRequest(
+                                cursor,
+                                maximumEntries,
+                            )
+
                         override fun sendPingResponse(
                             correlationId: Long,
                             token: ByteArray,

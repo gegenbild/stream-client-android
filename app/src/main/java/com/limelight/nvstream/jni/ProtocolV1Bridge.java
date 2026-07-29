@@ -1,6 +1,7 @@
 package com.limelight.nvstream.jni;
 
 import com.limelight.nvstream.quic.CredentialScheme;
+import com.limelight.nvstream.quic.AppListPage;
 import com.limelight.nvstream.quic.HostInfoResponse;
 import com.limelight.nvstream.quic.PairingAdmissionResponse;
 import com.limelight.nvstream.quic.StreamingAdmissionResponse;
@@ -320,13 +321,68 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode one strict post-READY GET_APP_LIST request.
+     *
+     * <p>The shared native codec constructs both the canonical request payload and the complete
+     * preface-free Control envelope. An absent cursor selects the first page. A zero
+     * {@code maximumEntries} omits that field and selects the protocol default of 64; explicit
+     * values must be from 1 through 128.
+     *
+     * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
+     * @param cursor Optional exact 16-byte opaque cursor returned by the preceding response.
+     * @param maximumEntries Zero for the protocol default, or an explicit value from 1 through 128.
+     * @return One complete preface-free canonical GET_APP_LIST request frame.
+     * @throws IllegalArgumentException If correlation, cursor, or maximum entries is invalid.
+     * @throws OutOfMemoryError If native storage for the owned frame cannot be allocated.
+     */
+    public static byte[] encodePostReadyGetAppListRequest(
+            long correlationId,
+            byte[] cursor,
+            int maximumEntries) {
+        byte[] encoded =
+                nativeEncodePostReadyGetAppListRequest(
+                        correlationId,
+                        cursor,
+                        maximumEntries);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 GET_APP_LIST encoder returned no result");
+        }
+        return encoded;
+    }
+
+    /**
+     * Decode one complete successful post-READY GET_APP_LIST response.
+     *
+     * <p>The shared native codec requires the exact message type, successful response flags and
+     * status, a positive post-admission correlation, strict nested application records in raw
+     * application-ID byte order, an optional exact cursor, and no trailing bytes.
+     *
+     * @param responseBytes Complete message envelope and payload without a Control Lane preface.
+     * @return Immutable validated application page including the echoed request correlation.
+     * @throws IllegalArgumentException If the frame, envelope, payload, or any record is invalid.
+     * @throws OutOfMemoryError If native decode storage cannot be allocated.
+     */
+    public static AppListPage decodePostReadyGetAppListResponse(
+            byte[] responseBytes) {
+        AppListPage decoded = nativeDecodePostReadyGetAppListResponse(responseBytes);
+        if (decoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 GET_APP_LIST decoder returned no result");
+        }
+        return decoded;
+    }
+
+    /**
      * Encode one canonical post-admission Client request on the Streaming Control Lane.
      *
      * <p>The native shared codec validates the exact post-READY Client request allowlist,
      * correlation namespace, Control payload ceiling, and canonical top-level TLV structure.
-     * Payload field semantics remain the responsibility of the message-specific coordinator
-     * until those schemas are available in the shared codec. A PING payload is additionally
-     * required to be empty or contain exactly one canonical 1-32 byte token field.
+     * GET_APP_LIST is deliberately excluded and must use
+     * {@link #encodePostReadyGetAppListRequest(long, byte[], int)}. Other payload field semantics
+     * remain the responsibility of the message-specific coordinator until strict schemas are
+     * exposed. A PING payload is additionally required to be empty or contain exactly one
+     * canonical 1-32 byte token field.
      *
      * <p>The result contains one 24-byte message envelope followed by an owned copy of
      * {@code payload}. It deliberately excludes the Control Lane preface.
@@ -468,6 +524,14 @@ public final class ProtocolV1Bridge {
             byte[] responseBytes);
 
     private static native HostInfoResponse nativeDecodePostReadyHostInfoResponse(
+            byte[] responseBytes);
+
+    private static native byte[] nativeEncodePostReadyGetAppListRequest(
+            long correlationId,
+            byte[] cursor,
+            int maximumEntries);
+
+    private static native AppListPage nativeDecodePostReadyGetAppListResponse(
             byte[] responseBytes);
 
     private static native byte[] nativeEncodePostReadyControlRequest(

@@ -25,6 +25,11 @@ public final class HostSecurityBinding {
      */
     public static final long ACL_PERMISSION_MASK = 0x7fL;
 
+    /**
+     * ACL permission required to read the visible application catalog.
+     */
+    public static final long ACL_PERMISSION_VIEW_CATALOG = 0x10L;
+
     private final byte[] hostId;
     private final byte[] hostIdentity;
     private final byte[] principalId;

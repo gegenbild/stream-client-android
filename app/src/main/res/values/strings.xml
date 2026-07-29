@@ -778,7 +778,7 @@
     <string name="pairing_invitation_cancel">Cancel</string>
     <string name="pairing_invitation_done">Done</string>
     <string name="paired_quic_hosts_title">Paired QUIC Hosts</string>
-    <string name="paired_quic_hosts_intro">This tests Sunshine’s authenticated QUIC admission and control channel only. READY does not mean media is playable: Artemis media streaming is not connected yet. After READY, Artemis requests authenticated Host information and displays it only after the correlated response updates durable authorization state.</string>
+    <string name="paired_quic_hosts_intro">This tests Sunshine’s authenticated QUIC admission and control channel only. READY does not mean media is playable: Artemis media streaming is not connected yet. After READY, Artemis authenticates Host information, then retrieves and validates the complete visible application catalog without starting an application.</string>
     <string name="paired_quic_hosts_refresh">Refresh paired Hosts</string>
     <string name="paired_quic_hosts_close">Close</string>
     <string name="paired_quic_hosts_empty">No securely paired QUIC Hosts are stored yet. Complete Sunshine secure pairing first.</string>
@@ -798,6 +798,15 @@
     <string name="paired_quic_hosts_visibility_owner_only">owner only</string>
     <string name="paired_quic_hosts_visibility_shared">shared</string>
     <string name="paired_quic_hosts_ping_rejected">Authenticated Host information: the local send path rejected the request and the connection failed closed.</string>
+    <string name="paired_quic_hosts_apps_not_requested">Visible applications: waiting for authenticated Host information</string>
+    <string name="paired_quic_hosts_apps_not_authorized">Visible applications: not requested because this Principal lacks VIEW_CATALOG</string>
+    <string name="paired_quic_hosts_apps_loading">Visible applications: validating the complete paged catalog…</string>
+    <string name="paired_quic_hosts_apps_complete">Visible applications (%1$d):\n%2$s</string>
+    <string name="paired_quic_hosts_apps_item">%1$s — %2$s</string>
+    <string name="paired_quic_hosts_apps_more">… %1$d more applications not shown</string>
+    <string name="paired_quic_hosts_apps_failed">Visible applications: synchronization failed (%1$s); no partial catalog was published.</string>
+    <string name="paired_quic_hosts_apps_failed_with_previous">Visible applications: synchronization failed (%1$s); the last complete catalog remains visible:\n%2$s</string>
+    <string name="paired_quic_hosts_apps_protocol_failure">protocol validation failed</string>
     <string name="paired_quic_hosts_test_connection">Test secure connection</string>
     <string name="paired_quic_hosts_retest_connection">Retest secure connection</string>
     <string name="paired_quic_hosts_failure_unknown_host">the durable endpoint disappeared</string>
@@ -808,5 +817,6 @@
     <string name="paired_quic_hosts_failure_closed">the secure control connection closed</string>
     <string name="paired_quic_hosts_failure_host_info">authenticated Host information was rejected or failed validation</string>
     <string name="paired_quic_hosts_failure_control_probe">a valid Host PING could not be echoed and the connection failed closed</string>
+    <string name="paired_quic_hosts_failure_app_list">the application catalog violated correlation, ordering, cursor, or resource limits</string>
     <string name="paired_quic_hosts_pc_view_button">Open paired QUIC Hosts and secure connection probes</string>
 </resources>

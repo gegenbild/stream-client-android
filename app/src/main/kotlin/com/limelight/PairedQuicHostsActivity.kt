@@ -11,6 +11,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.limelight.nvstream.quic.HostSecurityBinding
+import com.limelight.nvstream.quic.QuicApplication
 
 /**
  * Displays durable paired QUIC endpoints and runs an authenticated control-channel probe.
@@ -168,6 +169,8 @@ class PairedQuicHostsActivity : AppCompatActivity() {
             connectionStateText(host)
         row.findViewById<TextView>(R.id.paired_quic_host_ping).text =
             hostInfoProbeText(host)
+        row.findViewById<TextView>(R.id.paired_quic_host_applications).text =
+            appListText(host)
 
         val testButton =
             row.findViewById<Button>(R.id.paired_quic_host_test_connection)
@@ -265,6 +268,93 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         }
 
     /**
+     * Render only a fully validated typed QUIC application catalog.
+     *
+     * @param host Host presentation model.
+     * @return Localized catalog status or application identifiers and names.
+     */
+    private fun appListText(host: PairedQuicHostModel): String =
+        when (host.appListState) {
+            PairedQuicAppListState.NOT_REQUESTED -> {
+                getString(R.string.paired_quic_hosts_apps_not_requested)
+            }
+
+            PairedQuicAppListState.NOT_AUTHORIZED -> {
+                getString(R.string.paired_quic_hosts_apps_not_authorized)
+            }
+
+            PairedQuicAppListState.LOADING -> {
+                getString(R.string.paired_quic_hosts_apps_loading)
+            }
+
+            PairedQuicAppListState.COMPLETE -> {
+                getString(
+                    R.string.paired_quic_hosts_apps_complete,
+                    host.applications.size,
+                    applicationRows(host.applications),
+                )
+            }
+
+            PairedQuicAppListState.FAILED -> {
+                val failure =
+                    host.appListFailureStatus?.name
+                        ?: getString(R.string.paired_quic_hosts_apps_protocol_failure)
+                if (host.applications.isEmpty()) {
+                    getString(R.string.paired_quic_hosts_apps_failed, failure)
+                } else {
+                    getString(
+                        R.string.paired_quic_hosts_apps_failed_with_previous,
+                        failure,
+                        applicationRows(host.applications),
+                    )
+                }
+            }
+        }
+
+    /**
+     * Render a bounded application preview for the single Host-row TextView.
+     *
+     * <p>The complete catalog remains available in the controller model, while the main thread
+     * formats at most [MAXIMUM_VISIBLE_APPLICATION_ROWS] records and one omitted-count summary.
+     *
+     * @param applications Complete validated application catalog.
+     * @return Bounded localized preview.
+     */
+    private fun applicationRows(applications: List<QuicApplication>): String =
+        buildString {
+            val visibleCount =
+                minOf(
+                    applications.size,
+                    MAXIMUM_VISIBLE_APPLICATION_ROWS,
+                )
+            for (index in 0 until visibleCount) {
+                if (isNotEmpty()) {
+                    append('\n')
+                }
+                val application = applications[index]
+                append(
+                    getString(
+                        R.string.paired_quic_hosts_apps_item,
+                        application.applicationId,
+                        application.displayName,
+                    ),
+                )
+            }
+            val hiddenCount = applications.size - visibleCount
+            if (hiddenCount > 0) {
+                if (isNotEmpty()) {
+                    append('\n')
+                }
+                append(
+                    getString(
+                        R.string.paired_quic_hosts_apps_more,
+                        hiddenCount,
+                    ),
+                )
+            }
+        }
+
+    /**
      * Render a stable sanitized failure detail.
      *
      * @param host Failed Host model.
@@ -305,6 +395,10 @@ class PairedQuicHostsActivity : AppCompatActivity() {
                 getString(R.string.paired_quic_hosts_failure_control_probe)
             }
 
+            PairedQuicHostFailure.APP_LIST_FAILED -> {
+                getString(R.string.paired_quic_hosts_failure_app_list)
+            }
+
             null -> {
                 getString(R.string.paired_quic_hosts_failure_session)
             }
@@ -321,6 +415,9 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     }
 
     companion object {
+        /** Maximum application records formatted into one Host-row TextView. */
+        internal const val MAXIMUM_VISIBLE_APPLICATION_ROWS = 32
+
         /**
          * Build an explicit in-app Intent for the paired QUIC Host directory.
          *
@@ -328,7 +425,6 @@ class PairedQuicHostsActivity : AppCompatActivity() {
          * @return Explicit Activity Intent.
          */
         @JvmStatic
-        fun createIntent(context: Context): Intent =
-            Intent(context, PairedQuicHostsActivity::class.java)
+        fun createIntent(context: Context): Intent = Intent(context, PairedQuicHostsActivity::class.java)
     }
 }
