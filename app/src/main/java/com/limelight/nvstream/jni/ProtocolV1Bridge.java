@@ -21,6 +21,71 @@ public final class ProtocolV1Bridge {
      */
     public static final int PROFILE_STREAMING = 2;
 
+    /**
+     * Protocol-v1 PING request/response message type.
+     */
+    public static final int MESSAGE_PING = 0x0002;
+
+    /**
+     * Protocol-v1 GET_HOST_INFO request/response message type.
+     */
+    public static final int MESSAGE_GET_HOST_INFO = 0x0200;
+
+    /**
+     * Protocol-v1 GET_APP_LIST request/response message type.
+     */
+    public static final int MESSAGE_GET_APP_LIST = 0x0201;
+
+    /**
+     * Protocol-v1 LIST_APPLICATION_INSTANCES request/response message type.
+     */
+    public static final int MESSAGE_LIST_APPLICATION_INSTANCES = 0x0202;
+
+    /**
+     * Protocol-v1 START_APPLICATION request/response message type.
+     */
+    public static final int MESSAGE_START_APPLICATION = 0x0300;
+
+    /**
+     * Protocol-v1 STOP_APPLICATION request/response message type.
+     */
+    public static final int MESSAGE_STOP_APPLICATION = 0x0301;
+
+    /**
+     * Protocol-v1 ATTACH_APPLICATION request/response message type.
+     */
+    public static final int MESSAGE_ATTACH_APPLICATION = 0x0310;
+
+    /**
+     * Protocol-v1 DETACH_APPLICATION request/response message type.
+     */
+    public static final int MESSAGE_DETACH_APPLICATION = 0x0311;
+
+    /**
+     * Protocol-v1 START_SESSION request/response message type.
+     */
+    public static final int MESSAGE_START_SESSION = 0x0320;
+
+    /**
+     * Protocol-v1 SESSION_READY request/response message type.
+     */
+    public static final int MESSAGE_SESSION_READY = 0x0321;
+
+    /**
+     * Protocol-v1 STOP_SESSION request/response message type.
+     */
+    public static final int MESSAGE_STOP_SESSION = 0x0322;
+
+    /**
+     * Protocol-v1 MEDIA_EPOCH_READY request/response message type.
+     */
+    public static final int MESSAGE_MEDIA_EPOCH_READY = 0x0331;
+
+    /**
+     * Protocol-v1 REQUEST_IDR request/response message type.
+     */
+    public static final int MESSAGE_REQUEST_IDR = 0x0332;
+
     static {
         System.loadLibrary("moonlight-core");
     }
@@ -232,6 +297,67 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode one canonical post-admission Client request on the Streaming Control Lane.
+     *
+     * <p>The native shared codec validates the exact post-READY Client request allowlist,
+     * correlation namespace, Control payload ceiling, and canonical top-level TLV structure.
+     * Payload field semantics remain the responsibility of the message-specific coordinator
+     * until those schemas are available in the shared codec. A PING payload is additionally
+     * required to be empty or contain exactly one canonical 1-32 byte token field.
+     *
+     * <p>The result contains one 24-byte message envelope followed by an owned copy of
+     * {@code payload}. It deliberately excludes the Control Lane preface.
+     *
+     * @param messageType One of the post-READY Client request message constants in this class.
+     * @param correlationId Positive request correlation ID greater than the reserved admission
+     *     IDs 1 and 2.
+     * @param payload Complete canonical top-level TLV payload, which may be empty.
+     * @return One complete preface-free canonical Control request frame.
+     * @throws IllegalArgumentException If any input is null, reserved, malformed, unsupported,
+     *     or exceeds the 65536-byte Control payload ceiling.
+     * @throws OutOfMemoryError If native storage for the owned frame cannot be allocated.
+     */
+    public static byte[] encodePostReadyControlRequest(
+            int messageType,
+            long correlationId,
+            byte[] payload) {
+        byte[] encoded =
+                nativeEncodePostReadyControlRequest(messageType, correlationId, payload);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 request encoder returned no result");
+        }
+        return encoded;
+    }
+
+    /**
+     * Encode one successful PING response on the post-admission Streaming Control Lane.
+     *
+     * <p>{@code token} is the raw token from the peer's PING request, not a pre-encoded TLV
+     * payload. An empty array represents an absent token. The native shared codec constructs
+     * the canonical field and envelope so callers cannot select another response type or status.
+     *
+     * @param correlationId Exact nonzero unsigned correlation ID bit pattern copied from the
+     *     peer PING request. Host requests use an independent correlation namespace, so values
+     *     1 and 2 are valid here.
+     * @param token Exact 1-32 byte request token to echo, or an empty array when absent.
+     * @return One complete preface-free canonical PING success response frame.
+     * @throws IllegalArgumentException If the correlation ID is zero, the token is null, or the
+     *     token exceeds 32 bytes.
+     * @throws OutOfMemoryError If native storage for the owned frame cannot be allocated.
+     */
+    public static byte[] encodePostReadyPingResponse(
+            long correlationId,
+            byte[] token) {
+        byte[] encoded = nativeEncodePostReadyPingResponse(correlationId, token);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 PING response encoder returned no result");
+        }
+        return encoded;
+    }
+
+    /**
      * Require native acceptance of one exact canonical credential SPKI.
      *
      * @param scheme Fixed credential scheme.
@@ -317,6 +443,15 @@ public final class ProtocolV1Bridge {
 
     private static native StreamingAdmissionResponse nativeDecodeStreamingAdmissionResponse(
             byte[] responseBytes);
+
+    private static native byte[] nativeEncodePostReadyControlRequest(
+            int messageType,
+            long correlationId,
+            byte[] payload);
+
+    private static native byte[] nativeEncodePostReadyPingResponse(
+            long correlationId,
+            byte[] token);
 
     private static native void nativeValidateCredentialSpki(
             int scheme,

@@ -1,12 +1,14 @@
 #include <jni.h>
 #include <moonlight/protocol/client_proof.h>
 #include <moonlight/protocol/pairing.h>
+#include <moonlight/protocol/wire.h>
 #include <openssl/sha.h>
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /**
@@ -28,6 +30,22 @@
  * @brief Second Client request correlation identifier on stream zero.
  */
 #define ADMISSION_CORRELATION_ID UINT64_C(2)
+
+/**
+ * @brief First correlation identifier available after proof-first admission.
+ */
+#define POST_READY_CORRELATION_ID_MIN INT64_C(3)
+
+/**
+ * @brief Largest complete preface-free post-READY Control frame.
+ */
+#define POST_READY_CONTROL_FRAME_MAX                                                           \
+    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX)
+
+/**
+ * @brief Maximum raw token carried by a PING request or response.
+ */
+#define PING_TOKEN_MAX 32u
 
 /**
  * @brief Largest canonical admission envelope and payload.
@@ -64,6 +82,19 @@
  */
 static void throw_illegal_argument(JNIEnv *env, const char *message) {
     jclass exception_class = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+    if (exception_class != NULL) {
+        (*env)->ThrowNew(env, exception_class, message);
+    }
+}
+
+/**
+ * @brief Throws a Java OutOfMemoryError for one failed native allocation.
+ *
+ * @param env JNI environment.
+ * @param message Stable failure description.
+ */
+static void throw_out_of_memory(JNIEnv *env, const char *message) {
+    jclass exception_class = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
     if (exception_class != NULL) {
         (*env)->ThrowNew(env, exception_class, message);
     }
@@ -123,6 +154,245 @@ static bool constant_time_equal(const uint8_t *left, const uint8_t *right, size_
         difference |= (uint8_t)(left[offset] ^ right[offset]);
     }
     return difference == 0;
+}
+
+/**
+ * @brief Tests whether a message type is a Client request legal on post-READY Control.
+ *
+ * @param message_type Candidate Java message-type integer.
+ * @return True only for the hard-coded safe Client request allowlist.
+ */
+static bool post_ready_control_request_type_is_allowed(jint message_type) {
+    switch (message_type) {
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_PING:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_HOST_INFO:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_APP_LIST:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_LIST_APPLICATION_INSTANCES:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_START_APPLICATION:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_STOP_APPLICATION:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_ATTACH_APPLICATION:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_DETACH_APPLICATION:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_START_SESSION:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_SESSION_READY:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_STOP_SESSION:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_MEDIA_EPOCH_READY:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_REQUEST_IDR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/**
+ * @brief Copies one bounded Java Control payload into scrubbed native storage.
+ *
+ * @param env JNI environment.
+ * @param source Required Java byte array.
+ * @param copied Receives allocated native bytes, or null for an empty array.
+ * @param copied_size Receives the exact byte count.
+ * @param field_name Stable field description for exceptions.
+ * @return True only when the complete input was copied without a pending exception.
+ */
+static bool copy_control_bytes(
+        JNIEnv *env,
+        jbyteArray source,
+        uint8_t **copied,
+        size_t *copied_size,
+        const char *field_name) {
+    jsize source_size;
+    uint8_t *allocation;
+
+    *copied = NULL;
+    *copied_size = 0;
+    if (source == NULL) {
+        throw_illegal_argument(env, field_name);
+        return false;
+    }
+    source_size = (*env)->GetArrayLength(env, source);
+    if (source_size < 0 ||
+            (size_t) source_size > MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX) {
+        throw_illegal_argument(env, field_name);
+        return false;
+    }
+    if (source_size == 0) {
+        return true;
+    }
+
+    allocation = (uint8_t *) malloc((size_t) source_size);
+    if (allocation == NULL) {
+        throw_out_of_memory(env, "Unable to allocate native Control payload");
+        return false;
+    }
+    (*env)->GetByteArrayRegion(
+            env,
+            source,
+            0,
+            source_size,
+            (jbyte *) allocation);
+    if ((*env)->ExceptionCheck(env)) {
+        secure_clear(allocation, (size_t) source_size);
+        free(allocation);
+        return false;
+    }
+    *copied = allocation;
+    *copied_size = (size_t) source_size;
+    return true;
+}
+
+/**
+ * @brief Scrubs and releases one optional heap byte string.
+ *
+ * @param value Allocated bytes, or null.
+ * @param value_size Allocation byte count.
+ */
+static void clear_and_free(uint8_t *value, size_t value_size) {
+    if (value != NULL) {
+        secure_clear(value, value_size);
+        free(value);
+    }
+}
+
+/**
+ * @brief Validates one complete canonical top-level TLV payload.
+ *
+ * @param payload Complete copied payload, or null when empty.
+ * @param payload_size Exact payload size.
+ * @param require_ping_schema Whether to require the empty-or-one-token PING schema.
+ * @return The shared codec result.
+ */
+static MoonlightProtocolResult validate_control_tlv_payload(
+        const uint8_t *payload,
+        size_t payload_size,
+        bool require_ping_schema) {
+    MoonlightProtocolV1TlvParser parser;
+    MoonlightProtocolV1TlvEvent event;
+    MoonlightProtocolResult result;
+    size_t offset = 0;
+    size_t field_count = 0;
+
+    memset(&parser, 0, sizeof(parser));
+    memset(&event, 0, sizeof(event));
+    result = MoonlightProtocolV1TlvParserInitialize(
+            &parser,
+            (uint32_t) payload_size,
+            0);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        goto cleanup;
+    }
+
+    while (!MoonlightProtocolV1TlvParserIsComplete(&parser)) {
+        size_t consumed = 0;
+        const uint8_t *next_input = offset < payload_size ? payload + offset : NULL;
+        const size_t next_size = payload_size - offset;
+
+        memset(&event, 0, sizeof(event));
+        result = MoonlightProtocolV1TlvParserFeed(
+                &parser,
+                next_input,
+                next_size,
+                &consumed,
+                &event);
+        if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+            goto cleanup;
+        }
+        offset += consumed;
+        if (event.type == MOONLIGHT_PROTOCOL_V1_TLV_EVENT_FIELD_BEGIN) {
+            ++field_count;
+            if (require_ping_schema &&
+                    (field_count != 1 ||
+                     event.field.field_id != 1 ||
+                     event.field.flags != 0 ||
+                     event.field.field_length == 0 ||
+                     event.field.field_length > PING_TOKEN_MAX)) {
+                result = MOONLIGHT_PROTOCOL_RESULT_MALFORMED;
+                goto cleanup;
+            }
+        } else if (consumed == 0 &&
+                event.type == MOONLIGHT_PROTOCOL_V1_TLV_EVENT_NONE) {
+            result = MOONLIGHT_PROTOCOL_RESULT_INTERNAL_ERROR;
+            goto cleanup;
+        }
+    }
+    result = MoonlightProtocolV1TlvParserFinish(&parser);
+    if (result == MOONLIGHT_PROTOCOL_RESULT_OK &&
+            require_ping_schema &&
+            field_count > 1) {
+        result = MOONLIGHT_PROTOCOL_RESULT_MALFORMED;
+    }
+
+cleanup:
+    secure_clear(&event, sizeof(event));
+    secure_clear(&parser, sizeof(parser));
+    return result;
+}
+
+static jbyteArray create_byte_array(
+        JNIEnv *env,
+        const uint8_t *source,
+        size_t source_size);
+
+/**
+ * @brief Encodes one complete preface-free post-READY Control frame.
+ *
+ * @param env JNI environment.
+ * @param message_type Exact allowlisted message type.
+ * @param flags Request or successful-response envelope flags.
+ * @param correlation_id Exact nonzero correlation identifier bits.
+ * @param payload Complete copied payload, or null when empty.
+ * @param payload_size Exact payload size.
+ * @return Owned Java frame, or null with a pending Java exception.
+ */
+static jbyteArray encode_post_ready_control_frame(
+        JNIEnv *env,
+        MoonlightProtocolV1MessageType message_type,
+        uint16_t flags,
+        uint64_t correlation_id,
+        const uint8_t *payload,
+        size_t payload_size) {
+    MoonlightProtocolV1MessageEnvelope envelope;
+    MoonlightProtocolResult result;
+    const size_t encoded_size =
+            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + payload_size;
+    uint8_t *encoded;
+    jbyteArray output = NULL;
+
+    if (encoded_size > POST_READY_CONTROL_FRAME_MAX) {
+        throw_illegal_argument(env, "Control frame exceeds the protocol maximum");
+        return NULL;
+    }
+    encoded = (uint8_t *) malloc(encoded_size);
+    if (encoded == NULL) {
+        throw_out_of_memory(env, "Unable to allocate native Control frame");
+        return NULL;
+    }
+    memset(encoded, 0, encoded_size);
+    memset(&envelope, 0, sizeof(envelope));
+    envelope.message_type = message_type;
+    envelope.flags = flags;
+    envelope.payload_length = (uint32_t) payload_size;
+    envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
+    envelope.correlation_id = correlation_id;
+    result = MoonlightProtocolV1EncodeMessageEnvelope(
+            &envelope,
+            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
+            encoded,
+            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
+    secure_clear(&envelope, sizeof(envelope));
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "Post-READY Control envelope", result);
+        goto cleanup;
+    }
+    if (payload_size != 0) {
+        memcpy(
+                encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+                payload,
+                payload_size);
+    }
+    output = create_byte_array(env, encoded, encoded_size);
+
+cleanup:
+    clear_and_free(encoded, encoded_size);
+    return output;
 }
 
 /**
@@ -287,6 +557,145 @@ static jbyteArray create_byte_array(
             (jsize) source_size,
             (const jbyte *) source);
     return (*env)->ExceptionCheck(env) ? NULL : result;
+}
+
+/**
+ * @brief Encodes one allowlisted post-READY Client Control request.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param message_type Exact Java message-type value.
+ * @param correlation_id Positive non-reserved correlation identifier.
+ * @param payload_input Complete canonical top-level TLV payload.
+ * @return Owned preface-free frame, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyControlRequest(
+        JNIEnv *env,
+        jclass clazz,
+        jint message_type,
+        jlong correlation_id,
+        jbyteArray payload_input) {
+    uint8_t *payload = NULL;
+    size_t payload_size = 0;
+    MoonlightProtocolResult result;
+    jbyteArray output = NULL;
+    (void) clazz;
+
+    if (!post_ready_control_request_type_is_allowed(message_type)) {
+        throw_illegal_argument(
+                env,
+                "Message type is not a post-READY Client Control request");
+        return NULL;
+    }
+    if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+        throw_illegal_argument(
+                env,
+                "correlationId must be positive and greater than reserved IDs 1 and 2");
+        return NULL;
+    }
+    if (!copy_control_bytes(
+                env,
+                payload_input,
+                &payload,
+                &payload_size,
+                "payload must contain at most 65536 bytes")) {
+        return NULL;
+    }
+    result = validate_control_tlv_payload(
+            payload,
+            payload_size,
+            message_type == MOONLIGHT_PROTOCOL_V1_MESSAGE_PING);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "Post-READY Control request payload", result);
+        goto cleanup;
+    }
+    output = encode_post_ready_control_frame(
+            env,
+            (MoonlightProtocolV1MessageType) message_type,
+            0,
+            (uint64_t) correlation_id,
+            payload,
+            payload_size);
+
+cleanup:
+    clear_and_free(payload, payload_size);
+    return output;
+}
+
+/**
+ * @brief Encodes one canonical successful post-READY PING response.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param correlation_id Exact nonzero Host request correlation identifier bits.
+ * @param token_input Raw token to echo, or an empty Java array when absent.
+ * @return Owned preface-free PING response, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyPingResponse(
+        JNIEnv *env,
+        jclass clazz,
+        jlong correlation_id,
+        jbyteArray token_input) {
+    uint8_t token[PING_TOKEN_MAX];
+    uint8_t payload[MOONLIGHT_PROTOCOL_V1_TLV_HEADER_SIZE + PING_TOKEN_MAX];
+    size_t token_size = 0;
+    size_t payload_size = 0;
+    MoonlightProtocolV1TlvWriter writer;
+    MoonlightProtocolResult result;
+    jbyteArray output = NULL;
+    (void) clazz;
+    memset(token, 0, sizeof(token));
+    memset(payload, 0, sizeof(payload));
+    memset(&writer, 0, sizeof(writer));
+
+    if (correlation_id == 0) {
+        throw_illegal_argument(
+                env,
+                "PING response correlationId must be nonzero");
+        goto cleanup;
+    }
+    if (!copy_bounded(
+                env,
+                token_input,
+                token,
+                sizeof(token),
+                &token_size,
+                "token must contain between 0 and 32 bytes")) {
+        goto cleanup;
+    }
+    result = MoonlightProtocolV1TlvWriterInitialize(
+            &writer,
+            payload,
+            sizeof(payload),
+            0);
+    if (result == MOONLIGHT_PROTOCOL_RESULT_OK && token_size != 0) {
+        result = MoonlightProtocolV1TlvWriterAppend(
+                &writer,
+                1,
+                0,
+                token,
+                token_size);
+    }
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "PING response token", result);
+        goto cleanup;
+    }
+    payload_size = MoonlightProtocolV1TlvWriterSize(&writer);
+    output = encode_post_ready_control_frame(
+            env,
+            MOONLIGHT_PROTOCOL_V1_MESSAGE_PING,
+            MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE,
+            (uint64_t) correlation_id,
+            payload,
+            payload_size);
+
+cleanup:
+    secure_clear(&writer, sizeof(writer));
+    secure_clear(payload, sizeof(payload));
+    secure_clear(token, sizeof(token));
+    return output;
 }
 
 JNIEXPORT jbyteArray JNICALL
