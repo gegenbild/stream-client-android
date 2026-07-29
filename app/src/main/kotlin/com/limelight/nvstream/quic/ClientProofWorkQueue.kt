@@ -52,15 +52,32 @@ sealed class ClientProofCompletion(
         generation: Long,
         kind: ClientProofKind,
         payload: ByteArray,
-    ) : ClientProofCompletion(requestId, generation, kind) {
+    ) : ClientProofCompletion(requestId, generation, kind), Closeable {
         private val encodedPayload = payload.clone()
+        private val closed = AtomicBoolean(false)
 
         /**
          * Return a defensive copy of the canonical CLIENT_PROOF payload.
          *
          * @return Encoded proof payload.
          */
-        fun getPayload(): ByteArray = encodedPayload.clone()
+        @Synchronized
+        fun getPayload(): ByteArray {
+            check(!closed.get()) {
+                "Client Proof payload has been destroyed"
+            }
+            return encodedPayload.clone()
+        }
+
+        /**
+         * Overwrite the retained encoded proof. This operation is idempotent.
+         */
+        @Synchronized
+        override fun close() {
+            if (closed.compareAndSet(false, true)) {
+                Arrays.fill(encodedPayload, 0.toByte())
+            }
+        }
     }
 
     /**
@@ -121,7 +138,9 @@ sealed class ClientProofCompletion(
  * Receives the sole terminal completion attempt for an admitted or rejected proof request.
  *
  * <p>The callback is submitted exactly once to the caller-owned executor. A caller that shuts down
- * that executor accepts that the completion can no longer be delivered.
+ * that executor accepts that the completion can no longer be delivered. A successfully delivered
+ * [ClientProofCompletion.Success] transfers payload ownership to the callback, which must close it.
+ * The worker closes an undeliverable success or one whose callback throws.
  */
 fun interface ClientProofCallback {
     /**
@@ -641,6 +660,7 @@ internal class BoundedDeadlineWorker(
                     try {
                         callback.onComplete(completion)
                     } catch (failure: Throwable) {
+                        destroySuccess(completion)
                         if (failure is VirtualMachineError || failure is ThreadDeath) {
                             throw failure
                         }
@@ -648,10 +668,17 @@ internal class BoundedDeadlineWorker(
                     }
                 }
             } catch (failure: Throwable) {
+                destroySuccess(completion)
                 if (failure is VirtualMachineError || failure is ThreadDeath) {
                     throw failure
                 }
                 // A closed or failed connection executor is itself a terminal consumer.
+            }
+        }
+
+        fun destroySuccess(completion: ClientProofCompletion) {
+            if (completion is ClientProofCompletion.Success) {
+                completion.close()
             }
         }
     }

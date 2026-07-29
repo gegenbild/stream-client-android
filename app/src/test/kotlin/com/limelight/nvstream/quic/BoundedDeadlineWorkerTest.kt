@@ -52,6 +52,8 @@ class BoundedDeadlineWorkerTest {
             assertArrayEquals(byteArrayOf(9, 8, 7), success.getPayload())
             assertEquals("proof-callback", callbackThread.get())
             assertTrue(waitUntilCleared(sensitive))
+            success.close()
+            assertTrue(runCatching { success.getPayload() }.isFailure)
         } finally {
             worker.close()
             callbacks.shutdownNow()
@@ -271,7 +273,8 @@ class BoundedDeadlineWorkerTest {
             assertEquals(2, cancelledCount.get())
             release.countDown()
             assertTrue(replacementDelivered.await(5, TimeUnit.SECONDS))
-            assertTrue(replacement.get() is ClientProofCompletion.Success)
+            val success = replacement.get() as ClientProofCompletion.Success
+            success.close()
         } finally {
             release.countDown()
             worker.close()
@@ -366,6 +369,7 @@ class BoundedDeadlineWorkerTest {
                     completion.get() is ClientProofCompletion.Success ||
                         completion.get() is ClientProofCompletion.Cancelled,
                 )
+                (completion.get() as? ClientProofCompletion.Success)?.close()
                 assertTrue(waitUntilCleared(sensitive))
             }
         } finally {
@@ -380,6 +384,7 @@ class BoundedDeadlineWorkerTest {
     fun callbackFailureDoesNotAffectWorkerAccounting() {
         val worker = BoundedDeadlineWorker(1, 1_000)
         val firstDelivered = CountDownLatch(1)
+        val failedCompletion = AtomicReference<ClientProofCompletion.Success>()
         val secondDelivered = CountDownLatch(1)
         val secondCompletion = AtomicReference<ClientProofCompletion>()
         try {
@@ -388,6 +393,7 @@ class BoundedDeadlineWorkerTest {
                 ClientProofKind.PAIRING,
                 DIRECT_EXECUTOR,
                 {
+                    failedCompletion.set(it as ClientProofCompletion.Success)
                     firstDelivered.countDown()
                     throw IllegalStateException("connection callback failed")
                 },
@@ -396,6 +402,7 @@ class BoundedDeadlineWorkerTest {
                 byteArrayOf(1)
             }
             assertTrue(firstDelivered.await(5, TimeUnit.SECONDS))
+            assertTrue(waitUntilDestroyed(failedCompletion.get()))
             worker.submit(
                 2,
                 ClientProofKind.PAIRING,
@@ -409,7 +416,8 @@ class BoundedDeadlineWorkerTest {
                 byteArrayOf(2)
             }
             assertTrue(secondDelivered.await(5, TimeUnit.SECONDS))
-            assertTrue(secondCompletion.get() is ClientProofCompletion.Success)
+            val success = secondCompletion.get() as ClientProofCompletion.Success
+            success.close()
         } finally {
             worker.close()
         }
@@ -422,6 +430,17 @@ class BoundedDeadlineWorkerTest {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (System.nanoTime() - deadline < 0) {
             if (value.all { it == 0.toByte() }) {
+                return true
+            }
+            Thread.yield()
+        }
+        return false
+    }
+
+    private fun waitUntilDestroyed(completion: ClientProofCompletion.Success): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() - deadline < 0) {
+            if (runCatching { completion.getPayload() }.isFailure) {
                 return true
             }
             Thread.yield()

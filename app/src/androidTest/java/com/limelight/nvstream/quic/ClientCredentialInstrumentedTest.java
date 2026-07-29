@@ -21,8 +21,12 @@ import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.security.Key;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.util.Arrays;
@@ -119,13 +123,70 @@ public class ClientCredentialInstrumentedTest {
                             tokenId,
                             invitationSecret,
                             hostIdentity))) {
-                ClientProofSigner.PairingProof proof =
-                        new ClientProofSigner(manager).signPairing(
+                byte[] secretCopy = invitation.copyInvitationSecret();
+                byte[] pairingAdmission;
+                try {
+                    pairingAdmission = ProtocolV1Bridge.encodePairingAdmission(
+                            invitation.getHostId(),
+                            invitation.getTokenId(),
+                            secretCopy,
+                            "Artemis".getBytes(StandardCharsets.UTF_8));
+                } finally {
+                    Arrays.fill(secretCopy, (byte) 0);
+                }
+                byte[] pairingAdmissionHash =
+                        MessageDigest.getInstance("SHA-256").digest(pairingAdmission);
+                byte[] pairingPayload = new ClientProofSigner(manager)
+                        .signPairing(
                                 invitation,
                                 credential,
                                 exporter,
-                                admissionHash);
-                assertTrue(proof.encodePayload().length > 0);
+                                pairingAdmissionHash)
+                        .encodePayload();
+                byte[] pairingBatch = ProtocolV1Bridge.assembleProofFirstAdmission(
+                        ProtocolV1Bridge.PROFILE_PAIRING,
+                        credential.getScheme(),
+                        pairingPayload,
+                        pairingAdmission);
+                assertEquals(
+                        16 + 24 + pairingPayload.length + pairingAdmission.length,
+                        pairingBatch.length);
+                assertArrayEquals(
+                        pairingAdmission,
+                        Arrays.copyOfRange(
+                                pairingBatch,
+                                pairingBatch.length - pairingAdmission.length,
+                                pairingBatch.length));
+                PairingAdmissionResponse pairingResponse =
+                        ProtocolV1Bridge.decodePairingAdmissionResponse(
+                                successfulPairingResponse(principalId, hostId));
+                assertArrayEquals(principalId, pairingResponse.getPrincipalId());
+                assertArrayEquals(hostId, pairingResponse.getHostId());
+                assertEquals(0x7b, pairingResponse.getGrantedAcl());
+                assertEquals(1, pairingResponse.getAuthorizationGeneration());
+                assertEquals(1, pairingResponse.getCredentialEpoch());
+                assertEquals(
+                        HostSecurityBinding.VISIBILITY_OWNER_ONLY,
+                        pairingResponse.getInstanceVisibility());
+
+                byte[] mismatchedAdmission = pairingAdmission.clone();
+                mismatchedAdmission[mismatchedAdmission.length - 1] ^= 1;
+                try {
+                    ProtocolV1Bridge.assembleProofFirstAdmission(
+                            ProtocolV1Bridge.PROFILE_PAIRING,
+                            credential.getScheme(),
+                            pairingPayload,
+                            mismatchedAdmission);
+                    throw new AssertionError("Mismatched Pairing admission hash was accepted");
+                } catch (IllegalArgumentException expected) {
+                    assertNotNull(expected.getMessage());
+                } finally {
+                    Arrays.fill(mismatchedAdmission, (byte) 0);
+                }
+                Arrays.fill(pairingBatch, (byte) 0);
+                Arrays.fill(pairingPayload, (byte) 0);
+                Arrays.fill(pairingAdmissionHash, (byte) 0);
+                Arrays.fill(pairingAdmission, (byte) 0);
             }
 
             binding = new HostSecurityBinding(
@@ -174,6 +235,49 @@ public class ClientCredentialInstrumentedTest {
             ProtocolV1Bridge.validateProofSignature(
                     credential.getScheme(), streamingProof.getSignature());
 
+            byte[] streamingAdmission = ProtocolV1Bridge.encodeStreamingAdmission(
+                    0,
+                    "Artemis/20.2.6".getBytes(StandardCharsets.UTF_8));
+            byte[] streamingAdmissionHash =
+                    MessageDigest.getInstance("SHA-256").digest(streamingAdmission);
+            byte[] streamingPayload = new ClientProofSigner(manager)
+                    .signStreaming(binding, exporter, streamingAdmissionHash)
+                    .encodePayload();
+            byte[] streamingBatch = ProtocolV1Bridge.assembleProofFirstAdmission(
+                    ProtocolV1Bridge.PROFILE_STREAMING,
+                    credential.getScheme(),
+                    streamingPayload,
+                    streamingAdmission);
+            assertEquals(
+                    16 + 24 + streamingPayload.length + streamingAdmission.length,
+                    streamingBatch.length);
+            assertArrayEquals(
+                    streamingAdmission,
+                    Arrays.copyOfRange(
+                            streamingBatch,
+                            streamingBatch.length - streamingAdmission.length,
+                            streamingBatch.length));
+            byte[] encodedStreamingResponse = successfulStreamingResponse(hostId);
+            StreamingAdmissionResponse streamingResponse =
+                    ProtocolV1Bridge.decodeStreamingAdmissionResponse(
+                            encodedStreamingResponse);
+            assertArrayEquals(hostId, streamingResponse.getHostId());
+            assertEquals(0x3f, streamingResponse.getCapabilityBits());
+            assertEquals(65536, streamingResponse.getMaximumControlPayload());
+            assertEquals(16777216, streamingResponse.getMaximumBulkPayload());
+            encodedStreamingResponse[23] ^= 1;
+            try {
+                ProtocolV1Bridge.decodeStreamingAdmissionResponse(encodedStreamingResponse);
+                throw new AssertionError("Wrong proof correlation ID was accepted");
+            } catch (IllegalArgumentException expected) {
+                assertNotNull(expected.getMessage());
+            }
+            Arrays.fill(encodedStreamingResponse, (byte) 0);
+            Arrays.fill(streamingBatch, (byte) 0);
+            Arrays.fill(streamingPayload, (byte) 0);
+            Arrays.fill(streamingAdmissionHash, (byte) 0);
+            Arrays.fill(streamingAdmission, (byte) 0);
+
             ExecutorService callbackExecutor =
                     Executors.newSingleThreadExecutor(
                             runnable -> new Thread(runnable, "credential-gate-callback"));
@@ -193,9 +297,13 @@ public class ClientCredentialInstrumentedTest {
                         });
                 assertTrue(delivered.await(5, TimeUnit.SECONDS));
                 assertTrue(completion.get() instanceof ClientProofCompletion.Success);
-                assertTrue(
-                        ((ClientProofCompletion.Success) completion.get())
-                                .getPayload().length > 0);
+                ClientProofCompletion.Success success =
+                        (ClientProofCompletion.Success) completion.get();
+                try {
+                    assertTrue(success.getPayload().length > 0);
+                } finally {
+                    success.close();
+                }
             } finally {
                 callbackExecutor.shutdownNow();
             }
@@ -231,6 +339,60 @@ public class ClientCredentialInstrumentedTest {
         verifier.initVerify(credential.getPublicKey());
         verifier.update(transcript);
         assertTrue(verifier.verify(signature));
+    }
+
+    private static byte[] successfulPairingResponse(
+            byte[] principalId,
+            byte[] hostId) {
+        ByteBuffer payload = ByteBuffer.allocate(105).order(ByteOrder.BIG_ENDIAN);
+        putTlv(payload, 1, principalId);
+        putTlv(payload, 2, hostId);
+        putTlv(payload, 3, ByteBuffer.allocate(8).putLong(0x7b).array());
+        putTlv(payload, 4, ByteBuffer.allocate(8).putLong(1).array());
+        putTlv(payload, 5, ByteBuffer.allocate(8).putLong(1).array());
+        putTlv(
+                payload,
+                6,
+                new byte[]{(byte) HostSecurityBinding.VISIBILITY_OWNER_ONLY});
+        return successfulResponse(0x0100, payload.array());
+    }
+
+    private static byte[] successfulStreamingResponse(byte[] hostId) {
+        ByteBuffer payload = ByteBuffer.allocate(74).order(ByteOrder.BIG_ENDIAN);
+        putTlv(payload, 1, ByteBuffer.allocate(2).putShort((short) 0).array());
+        putTlv(payload, 2, ByteBuffer.allocate(8).putLong(0x3f).array());
+        putTlv(payload, 3, hostId);
+        putTlv(payload, 4, ByteBuffer.allocate(4).putInt(65536).array());
+        putTlv(payload, 5, ByteBuffer.allocate(4).putInt(16777216).array());
+        return successfulResponse(0x0001, payload.array());
+    }
+
+    private static byte[] successfulResponse(int admissionType, byte[] payload) {
+        ByteBuffer encoded = ByteBuffer.allocate(48 + payload.length).order(ByteOrder.BIG_ENDIAN);
+        putResponseEnvelope(encoded, 0x0004, 0, 1);
+        putResponseEnvelope(encoded, admissionType, payload.length, 2);
+        encoded.put(payload);
+        return encoded.array();
+    }
+
+    private static void putResponseEnvelope(
+            ByteBuffer output,
+            int messageType,
+            int payloadLength,
+            long correlationId) {
+        output.putInt(0x53514d31);
+        output.putShort((short) messageType);
+        output.putShort((short) 1);
+        output.putInt(payloadLength);
+        output.putInt(0);
+        output.putLong(correlationId);
+    }
+
+    private static void putTlv(ByteBuffer output, int fieldId, byte[] value) {
+        output.putShort((short) fieldId);
+        output.putShort((short) 0);
+        output.putInt(value.length);
+        output.put(value);
     }
 
     private static String invitationUri(

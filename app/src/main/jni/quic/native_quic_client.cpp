@@ -1,0 +1,2275 @@
+/**
+ * @file native_quic_client.cpp
+ * @brief Instance-owned MsQuic client and JNI boundary for Artemis protocol v1.
+ *
+ * This file deliberately does not use MoonBridge or the legacy process-global callback state.
+ * Every handle owns one callback proxy, one MsQuic connection, and one monotonically increasing
+ * event sequence. Java ownership may be released immediately after requesting close: a native
+ * callback cookie and cleanup worker retain the instance until MsQuic callback rundown completes.
+ */
+
+/**
+ * @brief Enable the pinned MsQuic v2.6 regular TLS exporter declaration.
+ */
+#define QUIC_API_ENABLE_PREVIEW_FEATURES 1
+
+#include <jni.h>
+#include <msquic.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <span>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <openssl/crypto.h>
+
+#include "native_quic_security.h"
+#include "native_quic_send_budget.h"
+
+namespace artemis::quic {
+
+  namespace {
+
+    constexpr std::int32_t PROFILE_PAIRING = 0;  ///< Pairing ALPN profile.
+    constexpr std::int32_t PROFILE_STREAMING = 1;  ///< Authenticated streaming ALPN profile.
+    constexpr std::int32_t STATUS_SUCCESS = 0;  ///< Successful native operation.
+    constexpr std::int32_t STATUS_TRANSPORT_FAILURE = -1;  ///< MsQuic or local transport failure.
+    constexpr std::int32_t STATUS_HOST_IDENTITY_MISMATCH = -2;  ///< Pinned Host identity mismatch.
+    constexpr std::int32_t STATUS_TLS_FAILURE = -3;  ///< TLS admission or exporter failure.
+    constexpr std::int32_t STATUS_PROTOCOL_FAILURE = -4;  ///< Protocol invariant violation.
+    constexpr std::int32_t STATUS_CANCELLED = -5;  ///< Send cancelled during shutdown.
+    constexpr std::uint64_t MAX_QUIC_APPLICATION_CODE =
+      (std::uint64_t {1} << 62) - 1;  ///< RFC 9000 variable-length integer ceiling.
+    constexpr std::uint64_t APP_CODE_NONE = 0;  ///< No protocol-v1 application close reason.
+    constexpr std::uint64_t APP_CODE_NORMAL = 0x1000;  ///< Normal local application shutdown.
+    constexpr std::uint64_t APP_CODE_PROTOCOL_FAILURE = 0x1001;  ///< Protocol invariant rejection.
+    constexpr std::uint64_t APP_CODE_RESOURCE_LIMIT = 0x1004;  ///< Java callback resource rejection.
+    constexpr std::size_t EXPORTER_SIZE = 32;  ///< Protocol-v1 regular exporter size.
+    constexpr std::size_t MAX_HOST_BYTES = 1024;  ///< Defensive JNI Host input limit.
+    constexpr std::size_t MAX_STREAM_CALLBACK_BYTES = 64 * 1024;  ///< Per-event Control receive cap.
+    constexpr std::size_t MAX_NATIVE_HANDLES = 64;  ///< Process-wide Java-owned connection cap.
+    constexpr char PAIRING_ALPN[] = "sunshine-pair/1";  ///< Pairing protocol-v1 ALPN.
+    constexpr char STREAMING_ALPN[] = "sunshine-stream/1";  ///< Streaming protocol-v1 ALPN.
+    constexpr char REGULAR_EXPORTER_LABEL[] =
+      "EXPORTER-Sunshine-Client-Auth-v1";  ///< Exact regular TLS exporter label.
+    constexpr char PINNED_MSQUIC_GIT_HASH[] =
+      "1739655ec833da2f338b61b8c904e147699246ab";  ///< Validated exporter ABI build.
+    constexpr QUIC_REGISTRATION_CONFIG REGISTRATION_CONFIG {
+      "Artemis",
+      QUIC_EXECUTION_PROFILE_LOW_LATENCY,
+    };  ///< MsQuic registration configuration.
+
+    static_assert(sizeof(REGULAR_EXPORTER_LABEL) == 33);
+    static_assert(sizeof(PINNED_MSQUIC_GIT_HASH) == 41);
+
+    /**
+     * @brief Native connection lifecycle states.
+     */
+    enum class phase_e {
+      created,  ///< Java handle exists but native transport has not started.
+      starting,  ///< MsQuic resources or the initial connection attempt are being created.
+      handshaking,  ///< ConnectionStart succeeded and TLS admission is pending.
+      awaiting_promotion,  ///< Handshake event was accepted; only client stream 0 is usable.
+      promoted,  ///< Post-proof coordinator promoted the connection.
+      closing,  ///< Shutdown was requested or reported.
+      closed,  ///< Native handles completed callback rundown and were destroyed.
+    };
+
+    /**
+     * @brief Result of validating and dispatching one stream receive indication.
+     */
+    enum class receive_result_e {
+      accepted,  ///< The contiguous bytes were accepted by the Java callback boundary.
+      protocol_failure,  ///< MsQuic supplied data that violated stream-0 invariants.
+      resource_rejected,  ///< The bounded Java callback boundary rejected valid data.
+    };
+
+    /**
+     * @brief Cached callback method identifiers for one CallbackProxy class.
+     */
+    struct callback_methods_t {
+      jmethodID handshake {};  ///< `onHandshakeComplete(int, byte[], byte[], long)`.
+      jmethodID stream_data {};  ///< `onStream0Data(long, byte[], boolean, boolean, long)`.
+      jmethodID send_complete {};  ///< `onStream0SendComplete(long, int, long)`.
+      jmethodID closed {};  ///< `onClosed(int, long, long)`.
+    };
+
+    /**
+     * @brief Send storage retained until MsQuic reports `SEND_COMPLETE`.
+     */
+    struct send_context_t {
+      std::vector<std::uint8_t> storage;  ///< Caller bytes owned for the complete async send.
+      QUIC_BUFFER buffer {};  ///< Stable descriptor referencing `storage`.
+      std::int64_t tag {};  ///< Opaque Java correlation tag.
+      std::size_t reserved_bytes {};  ///< Connection budget returned with send ownership.
+
+      /**
+       * @brief Erase the owned payload before releasing its allocation.
+       */
+      ~send_context_t() {
+        if (!storage.empty()) {
+          OPENSSL_cleanse(storage.data(), storage.size());
+        }
+      }
+    };
+
+    class native_connection_t;
+
+    /**
+     * @brief Remove a terminal connection's registry lease if it still names that instance.
+     *
+     * @param handle Opaque registry handle captured by the connection.
+     * @param expected Connection that must still own the handle.
+     */
+    void unregister_terminal_handle(
+      std::int64_t handle,
+      const native_connection_t *expected
+    ) noexcept;
+
+    /**
+     * @brief MsQuic callback cookie retaining the connection through native handle close.
+     */
+    struct callback_cookie_t {
+      std::shared_ptr<native_connection_t> owner;  ///< Connection retained through callback rundown.
+    };
+
+    /**
+     * @brief Attach the current native callback thread to the JVM for one dispatch.
+     */
+    class scoped_jni_env_t {
+    public:
+      /**
+       * @brief Acquire a `JNIEnv` for the current thread.
+       *
+       * @param vm Process Java VM captured by `nativeCreate`.
+       */
+      explicit scoped_jni_env_t(JavaVM *vm) noexcept:
+          vm_ {vm} {
+        if (!vm_) {
+          return;
+        }
+        void *raw = nullptr;
+        const jint status = vm_->GetEnv(&raw, JNI_VERSION_1_6);
+        if (status == JNI_OK) {
+          env_ = static_cast<JNIEnv *>(raw);
+        } else if (status == JNI_EDETACHED) {
+#if defined(__ANDROID__)
+          if (vm_->AttachCurrentThread(&env_, nullptr) == JNI_OK) {
+            attached_ = true;
+          }
+#else
+          void *attached_env = nullptr;
+          if (vm_->AttachCurrentThread(&attached_env, nullptr) == JNI_OK) {
+            env_ = static_cast<JNIEnv *>(attached_env);
+            attached_ = true;
+          }
+#endif
+        }
+      }
+
+      /**
+       * @brief Detach a thread attached by this guard.
+       */
+      ~scoped_jni_env_t() {
+        if (attached_) {
+          vm_->DetachCurrentThread();
+        }
+      }
+
+      scoped_jni_env_t(const scoped_jni_env_t &) = delete;
+      scoped_jni_env_t &operator=(const scoped_jni_env_t &) = delete;
+
+      /**
+       * @brief Return the current thread environment.
+       *
+       * @return Environment, or null when attachment failed.
+       */
+      JNIEnv *get() const noexcept {
+        return env_;
+      }
+
+    private:
+      JavaVM *vm_ {};  ///< Process Java VM.
+      JNIEnv *env_ {};  ///< Thread-local JNI environment.
+      bool attached_ {};  ///< Whether this guard attached the thread.
+    };
+
+    /**
+     * @brief Erase a byte container when leaving its scope.
+     *
+     * @tparam Container Contiguous container exposing `data()` and `size()`.
+     */
+    template<class Container>
+    class cleanse_guard_t {
+    public:
+      /**
+       * @brief Bind a container to erase.
+       *
+       * @param bytes Container erased by the destructor.
+       */
+      explicit cleanse_guard_t(Container &bytes) noexcept:
+          bytes_ {bytes} {
+      }
+
+      /**
+       * @brief Erase all bytes in the bound container.
+       */
+      ~cleanse_guard_t() {
+        if (!bytes_.empty()) {
+          OPENSSL_cleanse(bytes_.data(), bytes_.size());
+        }
+      }
+
+      cleanse_guard_t(const cleanse_guard_t &) = delete;
+      cleanse_guard_t &operator=(const cleanse_guard_t &) = delete;
+
+    private:
+      Container &bytes_;  ///< Borrowed container.
+    };
+
+    /**
+     * @brief Verify that the loaded preview API is the exact exporter-tested MsQuic build.
+     *
+     * @param api Open MsQuic API table.
+     * @return Whether the exact v2.6 build and exporter function are present.
+     */
+    bool supports_pinned_exporter(const QUIC_API_TABLE &api) noexcept {
+      std::array<std::uint32_t, 4> version {};
+      std::uint32_t version_size = sizeof(version);
+      if (
+        api.GetParam(
+          nullptr,
+          QUIC_PARAM_GLOBAL_LIBRARY_VERSION,
+          &version_size,
+          version.data()
+        ) != QUIC_STATUS_SUCCESS ||
+        version_size != sizeof(version) ||
+        version[0] != 2 ||
+        version[1] != 6
+      ) {
+        return false;
+      }
+
+      std::array<char, 64> git_hash {};
+      std::uint32_t hash_size = sizeof(git_hash);
+      if (
+        api.GetParam(
+          nullptr,
+          QUIC_PARAM_GLOBAL_LIBRARY_GIT_HASH,
+          &hash_size,
+          git_hash.data()
+        ) != QUIC_STATUS_SUCCESS ||
+        hash_size != sizeof(PINNED_MSQUIC_GIT_HASH) ||
+        !std::equal(
+          std::begin(PINNED_MSQUIC_GIT_HASH),
+          std::end(PINNED_MSQUIC_GIT_HASH),
+          git_hash.begin()
+        )
+      ) {
+        return false;
+      }
+      return api.ConnectionExportKeyingMaterial != nullptr;
+    }
+
+    /**
+     * @brief Build conservative client settings with peer-created streams disabled.
+     *
+     * @return Settings suitable for the protocol-v1 control connection.
+     */
+    QUIC_SETTINGS make_client_settings() noexcept {
+      QUIC_SETTINGS settings {};
+      settings.HandshakeIdleTimeoutMs = 10'000;
+      settings.IsSet.HandshakeIdleTimeoutMs = TRUE;
+      settings.IdleTimeoutMs = 30'000;
+      settings.IsSet.IdleTimeoutMs = TRUE;
+      settings.KeepAliveIntervalMs = 5'000;
+      settings.IsSet.KeepAliveIntervalMs = TRUE;
+      settings.PeerBidiStreamCount = 0;
+      settings.IsSet.PeerBidiStreamCount = TRUE;
+      settings.PeerUnidiStreamCount = 0;
+      settings.IsSet.PeerUnidiStreamCount = TRUE;
+      settings.DatagramReceiveEnabled = FALSE;
+      settings.IsSet.DatagramReceiveEnabled = TRUE;
+      return settings;
+    }
+
+    /**
+     * @brief Convert a protocol profile to its only permitted ALPN token.
+     *
+     * @param profile Kotlin profile value.
+     * @return ALPN token, or an empty view for an unsupported profile.
+     */
+    std::string_view alpn_for_profile(std::int32_t profile) noexcept {
+      if (profile == PROFILE_PAIRING) {
+        return PAIRING_ALPN;
+      }
+      if (profile == PROFILE_STREAMING) {
+        return STREAMING_ALPN;
+      }
+      return {};
+    }
+
+    /**
+     * @brief Validate the JNI Host text before passing it to MsQuic.
+     *
+     * @param host Modified UTF-8 bytes copied from the Java string.
+     * @return Whether the value is a bounded printable ASCII DNS name or IP literal.
+     */
+    bool valid_host_text(std::string_view host) noexcept {
+      if (host.empty() || host.size() > MAX_HOST_BYTES) {
+        return false;
+      }
+      return std::all_of(host.begin(), host.end(), [](unsigned char byte) {
+        return byte >= 0x21 && byte <= 0x7e;
+      });
+    }
+
+    /**
+     * @brief One instance-owned native MsQuic client.
+     */
+    class native_connection_t:
+        public std::enable_shared_from_this<native_connection_t> {
+    public:
+      /**
+       * @brief Adopt one global Java callback reference.
+       *
+       * @param vm Process Java VM.
+       * @param callback Global callback proxy reference.
+       * @param methods Cached callback methods.
+       * @param generation Opaque owner generation retained for lifetime diagnostics.
+       */
+      native_connection_t(
+        JavaVM *vm,
+        jobject callback,
+        callback_methods_t methods,
+        std::int64_t generation
+      ) noexcept:
+          vm_ {vm},
+          callback_ {callback},
+          methods_ {methods},
+          generation_ {generation} {
+      }
+
+      native_connection_t(const native_connection_t &) = delete;
+      native_connection_t &operator=(const native_connection_t &) = delete;
+
+      /**
+       * @brief Bind the process registry handle before this instance can start.
+       *
+       * @param handle Positive opaque handle assigned by `register_handle`.
+       */
+      void bind_registry_handle(std::int64_t handle) noexcept {
+        std::lock_guard lg {state_lock_};
+        if (handle <= 0 || registry_handle_ != 0) {
+          std::terminate();
+        }
+        registry_handle_ = handle;
+      }
+
+      /**
+       * @brief Release the callback reference after every native owner is gone.
+       */
+      ~native_connection_t() {
+        if (callback_) {
+          scoped_jni_env_t scope {vm_};
+          if (JNIEnv *env = scope.get()) {
+            env->DeleteGlobalRef(callback_);
+          }
+          callback_ = nullptr;
+        }
+        OPENSSL_cleanse(expected_spki_.data(), expected_spki_.size());
+        OPENSSL_cleanse(peer_spki_.data(), peer_spki_.size());
+      }
+
+      /**
+       * @brief Start one fresh QUIC connection with a Host SPKI pin and no Client TLS certificate.
+       *
+       * @param host Printable ASCII DNS name or IP literal.
+       * @param port UDP destination port.
+       * @param profile Pairing or streaming profile.
+       * @param expected_spki Exact Host SPKI SHA-256 pin.
+       * @return Whether MsQuic accepted the asynchronous connection attempt.
+       */
+      bool start(
+        std::string host,
+        std::uint16_t port,
+        std::int32_t profile,
+        const spki_sha256_t &expected_spki
+      ) noexcept {
+        {
+          std::lock_guard lg {state_lock_};
+          if (phase_ != phase_e::created || released_) {
+            return false;
+          }
+          phase_ = phase_e::starting;
+          profile_ = profile;
+          expected_spki_ = expected_spki;
+        }
+
+        const std::string_view alpn = alpn_for_profile(profile);
+        if (!valid_host_text(host) || port == 0 || alpn.empty()) {
+          fail_unstarted();
+          return false;
+        }
+
+        const QUIC_API_TABLE *api = nullptr;
+        if (QUIC_FAILED(MsQuicOpen2(&api)) || !api) {
+          fail_unstarted();
+          return false;
+        }
+        {
+          std::lock_guard lg {state_lock_};
+          api_ = api;
+        }
+        if (!supports_pinned_exporter(*api)) {
+          fail_unstarted();
+          return false;
+        }
+
+        HQUIC registration = nullptr;
+        if (QUIC_FAILED(api->RegistrationOpen(&REGISTRATION_CONFIG, &registration))) {
+          fail_unstarted();
+          return false;
+        }
+        {
+          std::lock_guard lg {state_lock_};
+          registration_ = registration;
+        }
+
+        const QUIC_SETTINGS settings = make_client_settings();
+        QUIC_BUFFER alpn_buffer {
+          static_cast<std::uint32_t>(alpn.size()),
+          reinterpret_cast<std::uint8_t *>(const_cast<char *>(alpn.data())),
+        };
+        HQUIC configuration = nullptr;
+        if (
+          QUIC_FAILED(
+            api->ConfigurationOpen(
+              registration,
+              &alpn_buffer,
+              1,
+              &settings,
+              sizeof(settings),
+              nullptr,
+              &configuration
+            )
+          )
+        ) {
+          fail_unstarted();
+          return false;
+        }
+        {
+          std::lock_guard lg {state_lock_};
+          configuration_ = configuration;
+        }
+
+        QUIC_CREDENTIAL_CONFIG credentials {};
+        credentials.Type = QUIC_CREDENTIAL_TYPE_NONE;
+        credentials.Flags = QUIC_CREDENTIAL_FLAG_CLIENT |
+                            QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED |
+                            QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION |
+                            QUIC_CREDENTIAL_FLAG_USE_PORTABLE_CERTIFICATES;
+        if (QUIC_FAILED(api->ConfigurationLoadCredential(configuration, &credentials))) {
+          fail_unstarted();
+          return false;
+        }
+
+        const auto callback_owner = weak_from_this().lock();
+        auto *cookie =
+          callback_owner ?
+            new (std::nothrow) callback_cookie_t {callback_owner} :
+            nullptr;
+        if (!cookie) {
+          fail_unstarted();
+          return false;
+        }
+        HQUIC connection = nullptr;
+        if (
+          QUIC_FAILED(
+            api->ConnectionOpen(
+              registration,
+              connection_callback,
+              cookie,
+              &connection
+            )
+          )
+        ) {
+          delete cookie;
+          fail_unstarted();
+          return false;
+        }
+        {
+          std::lock_guard lg {state_lock_};
+          callback_cookie_ = cookie;
+          connection_ = connection;
+          ++active_native_calls_;
+        }
+
+        try {
+          std::thread([self = shared_from_this()] {
+            self->cleanup_worker();
+          }).detach();
+        } catch (...) {
+          fail_open_without_worker();
+          return false;
+        }
+
+        bool cancelled_before_start = false;
+        {
+          std::lock_guard lg {state_lock_};
+          cancelled_before_start = close_requested_ || released_;
+          if (!cancelled_before_start) {
+            phase_ = phase_e::handshaking;
+          }
+        }
+
+        QUIC_STATUS start_status = QUIC_STATUS_ABORTED;
+        if (!cancelled_before_start) {
+          start_status =
+            api->ConnectionStart(
+              connection,
+              configuration,
+              QUIC_ADDRESS_FAMILY_UNSPEC,
+              host.c_str(),
+              port
+            );
+        }
+
+        bool request_shutdown_after_start = false;
+        bool released_during_start = false;
+        std::int32_t shutdown_status = STATUS_SUCCESS;
+        std::uint64_t shutdown_code = 0;
+        {
+          std::lock_guard lg {state_lock_};
+          --active_native_calls_;
+          start_call_returned_ = true;
+          start_accepted_ = !QUIC_FAILED(start_status);
+          released_during_start = released_;
+          if (QUIC_FAILED(start_status)) {
+            phase_ = phase_e::closing;
+            close_status_ =
+              cancelled_before_start ? STATUS_SUCCESS : STATUS_TRANSPORT_FAILURE;
+            cleanup_requested_ = true;
+          } else if (close_requested_) {
+            request_shutdown_after_start = true;
+            shutdown_status = close_status_;
+            shutdown_code = close_app_code_;
+          }
+        }
+        state_changed_.notify_all();
+
+        if (request_shutdown_after_start) {
+          begin_shutdown(shutdown_status, shutdown_code);
+        }
+        return !QUIC_FAILED(start_status) && !released_during_start;
+      }
+
+      /**
+       * @brief Send one owned buffer on the sole client-initiated bidirectional stream 0.
+       *
+       * @param payload Bytes copied from Java.
+       * @param fin Whether this send closes the local stream direction.
+       * @param tag Opaque completion tag.
+       * @return Whether MsQuic accepted ownership of the send context.
+       */
+      bool send_stream0(
+        std::vector<std::uint8_t> payload,
+        bool fin,
+        std::int64_t tag
+      ) noexcept {
+        cleanse_guard_t payload_guard {payload};
+        if (payload.size() > MAX_STREAM_SEND_CHUNK_BYTES) {
+          return false;
+        }
+
+        std::lock_guard send_lg {send_lock_};
+        const QUIC_API_TABLE *api = nullptr;
+        HQUIC stream = nullptr;
+        if (!acquire_stream_call(api, stream, fin)) {
+          return false;
+        }
+        native_call_release_t release {*this};
+
+        if (!stream) {
+          HQUIC opened = nullptr;
+          if (
+            QUIC_FAILED(
+              api->StreamOpen(
+                connection_snapshot(),
+                QUIC_STREAM_OPEN_FLAG_NONE,
+                stream_callback,
+                callback_cookie_,
+                &opened
+              )
+            )
+          ) {
+            return false;
+          }
+          bool reject_opened = false;
+          {
+            std::lock_guard lg {state_lock_};
+            if (cleanup_started_ || phase_ == phase_e::closing || phase_ == phase_e::closed) {
+              reject_opened = true;
+            } else {
+              stream0_ = opened;
+              stream0_opened_ = true;
+              stream = opened;
+            }
+          }
+          if (reject_opened) {
+            api->StreamClose(opened);
+            return false;
+          }
+          const QUIC_STATUS start_status =
+            api->StreamStart(
+              stream,
+              QUIC_STREAM_START_FLAG_IMMEDIATE |
+                QUIC_STREAM_START_FLAG_SHUTDOWN_ON_FAIL
+            );
+          if (QUIC_FAILED(start_status)) {
+            {
+              std::lock_guard lg {state_lock_};
+              if (stream0_ == stream) {
+                stream0_ = nullptr;
+              }
+              if (!retired_stream0_) {
+                retired_stream0_ = stream;
+              }
+            }
+            begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+            return false;
+          }
+        }
+
+        std::unique_ptr<send_context_t> context {
+          new (std::nothrow) send_context_t
+        };
+        if (!context) {
+          return false;
+        }
+        context->storage = std::move(payload);
+        context->buffer.Length = static_cast<std::uint32_t>(context->storage.size());
+        context->buffer.Buffer =
+          context->storage.empty() ? nullptr : context->storage.data();
+        context->tag = tag;
+        context->reserved_bytes = context->storage.size();
+        if (!reserve_outbound_send(context->reserved_bytes)) {
+          return false;
+        }
+        const QUIC_SEND_FLAGS flags = fin ? QUIC_SEND_FLAG_FIN : QUIC_SEND_FLAG_NONE;
+        send_context_t *const send_context = context.release();
+        const QUIC_STATUS send_status =
+          api->StreamSend(
+            stream,
+            &send_context->buffer,
+            1,
+            flags,
+            send_context
+          );
+        if (QUIC_FAILED(send_status)) {
+          release_outbound_send(send_context->reserved_bytes);
+          std::unique_ptr<send_context_t> rejected_context {send_context};
+          return false;
+        }
+        if (fin) {
+          std::lock_guard lg {state_lock_};
+          local_fin_submitted_ = true;
+        }
+        return true;
+      }
+
+      /**
+       * @brief Promote a proof-admitted connection beyond the stream-0-only barrier.
+       *
+       * The current minimum JNI surface intentionally exposes no media stream methods. Promotion
+       * is still recorded here so future stream APIs have a native fail-closed admission gate.
+       *
+       * @return Whether this call performed the sole valid promotion.
+       */
+      bool promote() noexcept {
+        std::lock_guard lg {state_lock_};
+        if (phase_ != phase_e::awaiting_promotion || cleanup_started_) {
+          return false;
+        }
+        phase_ = phase_e::promoted;
+        return true;
+      }
+
+      /**
+       * @brief Request idempotent application shutdown.
+       *
+       * @param application_code Protocol-v1 application close code.
+       */
+      void close(std::uint64_t application_code) noexcept {
+        begin_shutdown(STATUS_SUCCESS, application_code);
+      }
+
+      /**
+       * @brief Drop the Java-owner lease without invalidating callback-owned native memory.
+       */
+      void release_java_owner() noexcept {
+        bool needs_shutdown = false;
+        {
+          std::lock_guard lg {state_lock_};
+          released_ = true;
+          needs_shutdown = !close_requested_;
+        }
+        if (needs_shutdown) {
+          begin_shutdown(STATUS_SUCCESS, APP_CODE_NORMAL);
+        }
+      }
+
+    private:
+      /**
+       * @brief RAII release for a public MsQuic API call counted against cleanup.
+       */
+      class native_call_release_t {
+      public:
+        /**
+         * @brief Bind a counted call.
+         *
+         * @param owner Connection whose call counter is released.
+         */
+        explicit native_call_release_t(native_connection_t &owner) noexcept:
+            owner_ {owner} {
+        }
+
+        /**
+         * @brief Publish completion of the public call.
+         */
+        ~native_call_release_t() {
+          owner_.release_native_call();
+        }
+
+        native_call_release_t(const native_call_release_t &) = delete;
+        native_call_release_t &operator=(const native_call_release_t &) = delete;
+
+      private:
+        native_connection_t &owner_;  ///< Counted connection.
+      };
+
+      /**
+       * @brief Return the current connection handle while a counted call is held.
+       *
+       * @return Current connection handle.
+       */
+      HQUIC connection_snapshot() noexcept {
+        std::lock_guard lg {state_lock_};
+        return connection_;
+      }
+
+      /**
+       * @brief Admit one stream send and count it against cleanup.
+       *
+       * @param api Receives the stable API table.
+       * @param stream Receives the current stream handle, possibly null before first send.
+       * @param fin Whether this call will submit FIN.
+       * @return Whether the connection can accept this operation.
+       */
+      bool acquire_stream_call(
+        const QUIC_API_TABLE *&api,
+        HQUIC &stream,
+        bool fin
+      ) noexcept {
+        (void) fin;
+        std::lock_guard lg {state_lock_};
+        if (
+          cleanup_started_ ||
+          !connection_ ||
+          !handshake_delivered_ ||
+          (phase_ != phase_e::awaiting_promotion && phase_ != phase_e::promoted) ||
+          local_fin_submitted_ ||
+          (stream0_opened_ && !stream0_)
+        ) {
+          return false;
+        }
+        api = api_;
+        stream = stream0_;
+        if (!api) {
+          return false;
+        }
+        ++active_native_calls_;
+        return true;
+      }
+
+      /**
+       * @brief Release one public call and wake native cleanup.
+       */
+      void release_native_call() noexcept {
+        {
+          std::lock_guard lg {state_lock_};
+          if (active_native_calls_ == 0) {
+            std::terminate();
+          }
+          --active_native_calls_;
+        }
+        state_changed_.notify_all();
+      }
+
+      /**
+       * @brief Reserve bounded ownership immediately before submitting an asynchronous send.
+       *
+       * @param bytes Payload bytes retained by the send context.
+       * @return Whether the connection is live and both outstanding-send limits have capacity.
+       */
+      bool reserve_outbound_send(std::size_t bytes) noexcept {
+        std::lock_guard lg {state_lock_};
+        if (
+          cleanup_started_ ||
+          close_requested_ ||
+          phase_ == phase_e::closing ||
+          phase_ == phase_e::closed
+        ) {
+          return false;
+        }
+        return outbound_send_budget_.reserve(bytes);
+      }
+
+      /**
+       * @brief Return one accepted send's count and byte reservation exactly once.
+       *
+       * @param bytes Exact payload bytes stored in the completed send context.
+       */
+      void release_outbound_send(std::size_t bytes) noexcept {
+        std::lock_guard lg {state_lock_};
+        if (!outbound_send_budget_.release(bytes)) {
+          std::terminate();
+        }
+      }
+
+      /**
+       * @brief Shut down an admitted connection exactly once.
+       *
+       * @param status Closed-event status retained unless an earlier failure won.
+       * @param application_code Bounded local application close code. Zero is normalized to a
+       * protocol failure because protocol v1 does not define application close code zero.
+       */
+      void begin_shutdown(
+        std::int32_t status,
+        std::uint64_t application_code
+      ) noexcept {
+        const std::uint64_t shutdown_code =
+          application_code == APP_CODE_NONE ||
+              application_code > MAX_QUIC_APPLICATION_CODE ?
+            APP_CODE_PROTOCOL_FAILURE :
+            application_code;
+        const QUIC_API_TABLE *api = nullptr;
+        HQUIC connection = nullptr;
+        {
+          std::lock_guard lg {state_lock_};
+          close_requested_ = true;
+          if (close_status_ == STATUS_SUCCESS && status != STATUS_SUCCESS) {
+            close_status_ = status;
+            close_app_code_ = shutdown_code;
+          } else if (
+            close_status_ == STATUS_SUCCESS &&
+            close_app_code_ == 0 &&
+            shutdown_code <= MAX_QUIC_APPLICATION_CODE
+          ) {
+            close_app_code_ = shutdown_code;
+          }
+          if (phase_ == phase_e::created) {
+            phase_ = phase_e::closed;
+            cleanup_requested_ = true;
+            start_call_returned_ = true;
+            state_changed_.notify_all();
+            return;
+          }
+          if (phase_ != phase_e::closed) {
+            phase_ = phase_e::closing;
+          }
+          if (
+            connection_ &&
+            start_accepted_ &&
+            !shutdown_sent_ &&
+            !cleanup_started_
+          ) {
+            shutdown_sent_ = true;
+            ++active_native_calls_;
+            api = api_;
+            connection = connection_;
+          }
+        }
+        if (api && connection) {
+          api->ConnectionShutdown(
+            connection,
+            QUIC_CONNECTION_SHUTDOWN_FLAG_NONE,
+            shutdown_code
+          );
+          release_native_call();
+        }
+      }
+
+      /**
+       * @brief Close partially initialized resources before ConnectionStart owns callbacks.
+       */
+      void fail_unstarted() noexcept {
+        const QUIC_API_TABLE *api = nullptr;
+        HQUIC configuration = nullptr;
+        HQUIC registration = nullptr;
+        std::int64_t registry_handle = 0;
+        {
+          std::lock_guard lg {state_lock_};
+          phase_ = phase_e::closed;
+          close_status_ = STATUS_TRANSPORT_FAILURE;
+          start_call_returned_ = true;
+          api = api_;
+          configuration = std::exchange(configuration_, nullptr);
+          registration = std::exchange(registration_, nullptr);
+          registry_handle = registry_handle_;
+          api_ = nullptr;
+        }
+        if (api) {
+          if (configuration) {
+            api->ConfigurationClose(configuration);
+          }
+          if (registration) {
+            api->RegistrationClose(registration);
+          }
+          MsQuicClose(api);
+        }
+        unregister_terminal_handle(registry_handle, this);
+      }
+
+      /**
+       * @brief Close a never-started connection when cleanup-thread creation fails.
+       *
+       * No MsQuic callback can have run before `ConnectionStart`, so this exceptional path may
+       * synchronously close the handle and break the callback-cookie ownership cycle.
+       */
+      void fail_open_without_worker() noexcept {
+        const QUIC_API_TABLE *api = nullptr;
+        HQUIC connection = nullptr;
+        HQUIC configuration = nullptr;
+        HQUIC registration = nullptr;
+        callback_cookie_t *cookie = nullptr;
+        std::int64_t registry_handle = 0;
+        {
+          std::lock_guard lg {state_lock_};
+          if (active_native_calls_ == 0) {
+            std::terminate();
+          }
+          --active_native_calls_;
+          cleanup_started_ = true;
+          start_call_returned_ = true;
+          phase_ = phase_e::closed;
+          close_status_ = STATUS_TRANSPORT_FAILURE;
+          api = api_;
+          connection = std::exchange(connection_, nullptr);
+          configuration = std::exchange(configuration_, nullptr);
+          registration = std::exchange(registration_, nullptr);
+          cookie = std::exchange(callback_cookie_, nullptr);
+          registry_handle = registry_handle_;
+          api_ = nullptr;
+        }
+        if (api) {
+          if (connection) {
+            api->ConnectionClose(connection);
+          }
+          delete cookie;
+          if (configuration) {
+            api->ConfigurationClose(configuration);
+          }
+          if (registration) {
+            api->RegistrationClose(registration);
+          }
+          MsQuicClose(api);
+        } else {
+          delete cookie;
+        }
+        unregister_terminal_handle(registry_handle, this);
+      }
+
+      /**
+       * @brief Wait for terminal callback rundown and destroy native handles in dependency order.
+       */
+      void cleanup_worker() noexcept {
+        const QUIC_API_TABLE *api = nullptr;
+        HQUIC connection = nullptr;
+        HQUIC stream = nullptr;
+        HQUIC configuration = nullptr;
+        HQUIC registration = nullptr;
+        callback_cookie_t *cookie = nullptr;
+        std::int64_t registry_handle = 0;
+        {
+          std::unique_lock lk {state_lock_};
+          state_changed_.wait(lk, [this] {
+            return cleanup_requested_ && start_call_returned_;
+          });
+          cleanup_started_ = true;
+          state_changed_.wait(lk, [this] {
+            return active_native_calls_ == 0;
+          });
+          api = api_;
+          connection = std::exchange(connection_, nullptr);
+          if (
+            stream0_ &&
+            retired_stream0_ &&
+            stream0_ != retired_stream0_
+          ) {
+            std::terminate();
+          }
+          stream = retired_stream0_ ? retired_stream0_ : stream0_;
+          stream0_ = nullptr;
+          retired_stream0_ = nullptr;
+          configuration = std::exchange(configuration_, nullptr);
+          registration = std::exchange(registration_, nullptr);
+          cookie = callback_cookie_;
+          registry_handle = registry_handle_;
+        }
+
+        if (api) {
+          if (stream) {
+            api->StreamClose(stream);
+          }
+          if (connection) {
+            api->ConnectionClose(connection);
+          }
+          {
+            std::lock_guard lg {state_lock_};
+            callback_cookie_ = nullptr;
+            api_ = nullptr;
+          }
+          delete cookie;
+          if (configuration) {
+            api->ConfigurationClose(configuration);
+          }
+          if (registration) {
+            api->RegistrationClose(registration);
+          }
+          MsQuicClose(api);
+        } else {
+          {
+            std::lock_guard lg {state_lock_};
+            callback_cookie_ = nullptr;
+            api_ = nullptr;
+          }
+          delete cookie;
+        }
+
+        {
+          std::lock_guard lg {state_lock_};
+          if (!outbound_send_budget_.empty()) {
+            std::terminate();
+          }
+          phase_ = phase_e::closed;
+        }
+        unregister_terminal_handle(registry_handle, this);
+        OPENSSL_cleanse(expected_spki_.data(), expected_spki_.size());
+        OPENSSL_cleanse(peer_spki_.data(), peer_spki_.size());
+      }
+
+      /**
+       * @brief Record a failure without overwriting an earlier, more specific failure.
+       *
+       * @param status Failure status.
+       * @param application_code Local application code.
+       */
+      void record_failure(
+        std::int32_t status,
+        std::uint64_t application_code
+      ) noexcept {
+        std::lock_guard lg {state_lock_};
+        if (close_status_ == STATUS_SUCCESS) {
+          close_status_ = status;
+          close_app_code_ = application_code;
+        }
+      }
+
+      /**
+       * @brief Dispatch one handshake event through the serialized Java callback boundary.
+       *
+       * @param exporter Exact regular exporter bytes.
+       * @param peer_spki Verified peer identity.
+       * @return Whether the CallbackProxy accepted the event.
+       */
+      bool dispatch_handshake(
+        const std::array<std::uint8_t, EXPORTER_SIZE> &exporter,
+        const spki_sha256_t &peer_spki
+      ) noexcept {
+        scoped_jni_env_t scope {vm_};
+        JNIEnv *const env = scope.get();
+        if (!env) {
+          return false;
+        }
+        jbyteArray exporter_array = env->NewByteArray(static_cast<jsize>(exporter.size()));
+        jbyteArray spki_array = env->NewByteArray(static_cast<jsize>(peer_spki.size()));
+        if (!exporter_array || !spki_array || env->ExceptionCheck()) {
+          env->ExceptionClear();
+          env->DeleteLocalRef(exporter_array);
+          env->DeleteLocalRef(spki_array);
+          return false;
+        }
+        env->SetByteArrayRegion(
+          exporter_array,
+          0,
+          static_cast<jsize>(exporter.size()),
+          reinterpret_cast<const jbyte *>(exporter.data())
+        );
+        env->SetByteArrayRegion(
+          spki_array,
+          0,
+          static_cast<jsize>(peer_spki.size()),
+          reinterpret_cast<const jbyte *>(peer_spki.data())
+        );
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          env->DeleteLocalRef(exporter_array);
+          env->DeleteLocalRef(spki_array);
+          return false;
+        }
+
+        bool accepted = false;
+        {
+          std::lock_guard<std::recursive_mutex> callback_lg {callback_lock_};
+          if (!closed_dispatched_) {
+            const jlong sequence = next_event_sequence_++;
+            accepted =
+              env->CallBooleanMethod(
+                callback_,
+                methods_.handshake,
+                static_cast<jint>(STATUS_SUCCESS),
+                exporter_array,
+                spki_array,
+                sequence
+              ) == JNI_TRUE;
+            if (env->ExceptionCheck()) {
+              env->ExceptionClear();
+              accepted = false;
+            }
+          }
+        }
+        env->DeleteLocalRef(exporter_array);
+        env->DeleteLocalRef(spki_array);
+        return accepted;
+      }
+
+      /**
+       * @brief Dispatch one stream-0 receive event.
+       *
+       * @param offset Absolute stream offset.
+       * @param bytes Contiguous copied receive bytes.
+       * @param fin Whether the peer ended its send direction.
+       * @param early_data Whether MsQuic marked the bytes as 0-RTT.
+       * @return Whether the CallbackProxy accepted the event.
+       */
+      bool dispatch_stream_data(
+        std::uint64_t offset,
+        std::span<const std::uint8_t> bytes,
+        bool fin,
+        bool early_data
+      ) noexcept {
+        scoped_jni_env_t scope {vm_};
+        JNIEnv *const env = scope.get();
+        if (!env || bytes.size() > static_cast<std::size_t>(std::numeric_limits<jsize>::max())) {
+          return false;
+        }
+        jbyteArray array = env->NewByteArray(static_cast<jsize>(bytes.size()));
+        if (!array || env->ExceptionCheck()) {
+          env->ExceptionClear();
+          env->DeleteLocalRef(array);
+          return false;
+        }
+        if (!bytes.empty()) {
+          env->SetByteArrayRegion(
+            array,
+            0,
+            static_cast<jsize>(bytes.size()),
+            reinterpret_cast<const jbyte *>(bytes.data())
+          );
+        }
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          env->DeleteLocalRef(array);
+          return false;
+        }
+
+        bool accepted = false;
+        {
+          std::lock_guard<std::recursive_mutex> callback_lg {callback_lock_};
+          if (!closed_dispatched_) {
+            const jlong sequence = next_event_sequence_++;
+            accepted =
+              env->CallBooleanMethod(
+                callback_,
+                methods_.stream_data,
+                static_cast<jlong>(offset),
+                array,
+                fin ? JNI_TRUE : JNI_FALSE,
+                early_data ? JNI_TRUE : JNI_FALSE,
+                sequence
+              ) == JNI_TRUE;
+            if (env->ExceptionCheck()) {
+              env->ExceptionClear();
+              accepted = false;
+            }
+          }
+        }
+        env->DeleteLocalRef(array);
+        return accepted;
+      }
+
+      /**
+       * @brief Dispatch one terminal send ownership event.
+       *
+       * @param tag Opaque caller tag.
+       * @param status Success, failure, or cancellation.
+       * @return Whether the CallbackProxy accepted the event.
+       */
+      bool dispatch_send_complete(
+        std::int64_t tag,
+        std::int32_t status
+      ) noexcept {
+        scoped_jni_env_t scope {vm_};
+        JNIEnv *const env = scope.get();
+        if (!env) {
+          return false;
+        }
+        std::lock_guard<std::recursive_mutex> callback_lg {callback_lock_};
+        if (closed_dispatched_) {
+          return false;
+        }
+        const jlong sequence = next_event_sequence_++;
+        const bool accepted =
+          env->CallBooleanMethod(
+            callback_,
+            methods_.send_complete,
+            static_cast<jlong>(tag),
+            static_cast<jint>(status),
+            sequence
+          ) == JNI_TRUE;
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          return false;
+        }
+        return accepted;
+      }
+
+      /**
+       * @brief Dispatch the sole terminal connection event.
+       *
+       * @param status Connection result category.
+       * @param application_code Peer or local application code.
+       */
+      void dispatch_closed(
+        std::int32_t status,
+        std::uint64_t application_code
+      ) noexcept {
+        scoped_jni_env_t scope {vm_};
+        JNIEnv *const env = scope.get();
+        if (!env) {
+          return;
+        }
+        std::lock_guard<std::recursive_mutex> callback_lg {callback_lock_};
+        if (closed_dispatched_) {
+          return;
+        }
+        closed_dispatched_ = true;
+        const jlong sequence = next_event_sequence_++;
+        (void) env->CallBooleanMethod(
+          callback_,
+          methods_.closed,
+          static_cast<jint>(status),
+          static_cast<jlong>(application_code),
+          sequence
+        );
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+        }
+      }
+
+      /**
+       * @brief Verify and retain the portable peer leaf certificate identity.
+       *
+       * @param portable_certificate MsQuic portable DER certificate buffer.
+       * @return Success to continue TLS or a certificate error to abort it.
+       */
+      QUIC_STATUS handle_peer_certificate(const QUIC_BUFFER *portable_certificate) noexcept {
+        if (
+          !portable_certificate ||
+          !portable_certificate->Buffer ||
+          portable_certificate->Length == 0
+        ) {
+          record_failure(STATUS_TLS_FAILURE, APP_CODE_NONE);
+          return QUIC_STATUS_CERT_NO_CERT;
+        }
+        const auto digest =
+          certificate_spki_sha256(
+            std::span<const std::uint8_t> {
+              portable_certificate->Buffer,
+              portable_certificate->Length,
+            }
+          );
+        if (!digest) {
+          record_failure(STATUS_TLS_FAILURE, APP_CODE_NONE);
+          return QUIC_STATUS_BAD_CERTIFICATE;
+        }
+        if (!constant_time_identity_equal(*digest, expected_spki_)) {
+          record_failure(
+            STATUS_HOST_IDENTITY_MISMATCH,
+            APP_CODE_NONE
+          );
+          return QUIC_STATUS_BAD_CERTIFICATE;
+        }
+        {
+          std::lock_guard lg {state_lock_};
+          if (peer_certificate_verified_) {
+            if (!constant_time_identity_equal(peer_spki_, *digest)) {
+              if (close_status_ == STATUS_SUCCESS) {
+                close_status_ = STATUS_PROTOCOL_FAILURE;
+                close_app_code_ = APP_CODE_PROTOCOL_FAILURE;
+              }
+              return QUIC_STATUS_BAD_CERTIFICATE;
+            }
+            return QUIC_STATUS_SUCCESS;
+          }
+          peer_spki_ = *digest;
+          peer_certificate_verified_ = true;
+        }
+        return QUIC_STATUS_SUCCESS;
+      }
+
+      /**
+       * @brief Capture the exact regular TLS exporter synchronously in CONNECTED.
+       *
+       * @param connection Connected MsQuic handle.
+       * @param output Receives 32 exporter bytes.
+       * @return Whether the pinned exporter API succeeded.
+       */
+      bool capture_exporter(
+        HQUIC connection,
+        std::array<std::uint8_t, EXPORTER_SIZE> &output
+      ) noexcept {
+        const QUIC_KEYING_MATERIAL_CONFIG config {
+          .Label = REGULAR_EXPORTER_LABEL,
+          .ContextLength = 0,
+          .Context = nullptr,
+          .OutputLength = static_cast<std::uint32_t>(output.size()),
+        };
+        return
+          api_ &&
+          api_->ConnectionExportKeyingMaterial(connection, &config, output.data()) ==
+            QUIC_STATUS_SUCCESS;
+      }
+
+      /**
+       * @brief Process a successful TLS connection notification.
+       *
+       * @param connection Connected native handle.
+       * @param connected MsQuic connected event fields.
+       */
+      void handle_connected(
+        HQUIC connection,
+        const decltype(QUIC_CONNECTION_EVENT {}.CONNECTED) &connected
+      ) noexcept {
+        const std::string_view expected_alpn = alpn_for_profile(profile_);
+        if (
+          connected.SessionResumed ||
+          connected.NegotiatedAlpnLength != expected_alpn.size() ||
+          !connected.NegotiatedAlpn ||
+          !std::equal(
+            expected_alpn.begin(),
+            expected_alpn.end(),
+            connected.NegotiatedAlpn
+          )
+        ) {
+          begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+          return;
+        }
+
+        spki_sha256_t peer_spki {};
+        bool invalid_state = false;
+        {
+          std::lock_guard lg {state_lock_};
+          invalid_state =
+            phase_ == phase_e::closing ||
+            phase_ == phase_e::closed ||
+            connection_ != connection ||
+            !peer_certificate_verified_ ||
+            handshake_exporter_attempted_;
+          if (!invalid_state) {
+            handshake_exporter_attempted_ = true;
+            peer_spki = peer_spki_;
+          }
+        }
+        if (invalid_state) {
+          begin_shutdown(STATUS_TLS_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+          return;
+        }
+
+        std::array<std::uint8_t, EXPORTER_SIZE> exporter {};
+        cleanse_guard_t exporter_guard {exporter};
+        if (!capture_exporter(connection, exporter)) {
+          begin_shutdown(STATUS_TLS_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+          return;
+        }
+        {
+          std::lock_guard lg {state_lock_};
+          if (
+            phase_ == phase_e::closing ||
+            phase_ == phase_e::closed ||
+            connection_ != connection
+          ) {
+            return;
+          }
+          phase_ = phase_e::awaiting_promotion;
+          handshake_delivered_ = true;
+        }
+        if (!dispatch_handshake(exporter, peer_spki)) {
+          begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
+        }
+      }
+
+      /**
+       * @brief Process one MsQuic connection event.
+       *
+       * @param connection Native connection handle.
+       * @param event Event supplied by MsQuic.
+       * @return Event-specific MsQuic result.
+       */
+      QUIC_STATUS on_connection_event(
+        HQUIC connection,
+        QUIC_CONNECTION_EVENT &event
+      ) {
+        switch (event.Type) {
+          case QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED:
+            return handle_peer_certificate(
+              reinterpret_cast<const QUIC_BUFFER *>(
+                event.PEER_CERTIFICATE_RECEIVED.Certificate
+              )
+            );
+
+          case QUIC_CONNECTION_EVENT_CONNECTED:
+            handle_connected(connection, event.CONNECTED);
+            break;
+
+          case QUIC_CONNECTION_EVENT_PEER_STREAM_STARTED:
+            api_->SetCallbackHandler(
+              event.PEER_STREAM_STARTED.Stream,
+              reinterpret_cast<void *>(rejected_stream_callback),
+              callback_cookie_
+            );
+            api_->StreamShutdown(
+              event.PEER_STREAM_STARTED.Stream,
+              QUIC_STREAM_SHUTDOWN_FLAG_ABORT,
+              APP_CODE_PROTOCOL_FAILURE
+            );
+            begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+            break;
+
+          case QUIC_CONNECTION_EVENT_RESUMPTION_TICKET_RECEIVED:
+            // Tickets are intentionally neither copied nor supplied to a later connection.
+            break;
+
+          case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT:
+            {
+              std::lock_guard lg {state_lock_};
+              phase_ = phase_e::closing;
+              close_requested_ = true;
+              if (close_status_ == STATUS_SUCCESS) {
+                close_status_ =
+                  handshake_delivered_ ? STATUS_TRANSPORT_FAILURE : STATUS_TLS_FAILURE;
+                close_app_code_ = 0;
+              }
+            }
+            break;
+
+          case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER:
+            {
+              std::lock_guard lg {state_lock_};
+              phase_ = phase_e::closing;
+              close_requested_ = true;
+              if (close_status_ == STATUS_SUCCESS) {
+                close_app_code_ = event.SHUTDOWN_INITIATED_BY_PEER.ErrorCode;
+              }
+            }
+            break;
+
+          case QUIC_CONNECTION_EVENT_SHUTDOWN_COMPLETE:
+            {
+              std::int32_t status = STATUS_TRANSPORT_FAILURE;
+              std::uint64_t application_code = 0;
+              {
+                std::lock_guard lg {state_lock_};
+                phase_ = phase_e::closing;
+                close_requested_ = true;
+                status = close_status_;
+                application_code = close_app_code_;
+              }
+              dispatch_closed(status, application_code);
+              {
+                std::lock_guard lg {state_lock_};
+                cleanup_requested_ = true;
+              }
+              state_changed_.notify_all();
+            }
+            break;
+
+          default:
+            break;
+        }
+        return QUIC_STATUS_SUCCESS;
+      }
+
+      /**
+       * @brief Process a contiguous receive callback after validating MsQuic buffer accounting.
+       *
+       * @param event Receive event.
+       * @return Whether the event was accepted, malformed, or resource-rejected.
+       */
+      receive_result_e handle_receive(decltype(QUIC_STREAM_EVENT {}.RECEIVE) &event) {
+        if (
+          (event.BufferCount != 0 && !event.Buffers) ||
+          event.TotalBufferLength > MAX_STREAM_CALLBACK_BYTES ||
+          event.TotalBufferLength >
+            static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
+          event.AbsoluteOffset >
+            std::numeric_limits<std::uint64_t>::max() - event.TotalBufferLength
+        ) {
+          return receive_result_e::protocol_failure;
+        }
+
+        std::size_t summed = 0;
+        for (std::uint32_t i = 0; i < event.BufferCount; ++i) {
+          const QUIC_BUFFER &buffer = event.Buffers[i];
+          const std::size_t total =
+            static_cast<std::size_t>(event.TotalBufferLength);
+          if (
+            (buffer.Length != 0 && !buffer.Buffer) ||
+            summed > total ||
+            buffer.Length > total - summed
+          ) {
+            return receive_result_e::protocol_failure;
+          }
+          summed += buffer.Length;
+        }
+        if (summed != event.TotalBufferLength) {
+          return receive_result_e::protocol_failure;
+        }
+
+        const bool fin = (event.Flags & QUIC_RECEIVE_FLAG_FIN) != 0;
+        const bool early_data = (event.Flags & QUIC_RECEIVE_FLAG_0_RTT) != 0;
+        {
+          std::lock_guard lg {state_lock_};
+          if (
+            !handshake_delivered_ ||
+            stream0_receive_fin_delivered_ ||
+            event.AbsoluteOffset != stream0_next_receive_offset_
+          ) {
+            return receive_result_e::protocol_failure;
+          }
+          stream0_next_receive_offset_ = event.AbsoluteOffset + event.TotalBufferLength;
+          if (fin) {
+            stream0_receive_fin_delivered_ = true;
+          }
+        }
+
+        std::vector<std::uint8_t> bytes(summed);
+        cleanse_guard_t bytes_guard {bytes};
+        std::size_t cursor = 0;
+        for (std::uint32_t i = 0; i < event.BufferCount; ++i) {
+          const QUIC_BUFFER &buffer = event.Buffers[i];
+          if (buffer.Length != 0) {
+            std::copy_n(buffer.Buffer, buffer.Length, bytes.data() + cursor);
+          }
+          cursor += buffer.Length;
+        }
+        return
+          dispatch_stream_data(
+            event.AbsoluteOffset,
+            bytes,
+            fin,
+            early_data
+          ) ?
+            receive_result_e::accepted :
+            receive_result_e::resource_rejected;
+      }
+
+      /**
+       * @brief Process one MsQuic stream-0 event.
+       *
+       * @param stream Native stream handle.
+       * @param event Event supplied by MsQuic.
+       * @return Success after consuming the event.
+       */
+      QUIC_STATUS on_stream_event(
+        HQUIC stream,
+        QUIC_STREAM_EVENT &event
+      ) {
+        switch (event.Type) {
+          case QUIC_STREAM_EVENT_START_COMPLETE:
+            if (
+              QUIC_FAILED(event.START_COMPLETE.Status) ||
+              event.START_COMPLETE.ID != 0
+            ) {
+              begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+            }
+            break;
+
+          case QUIC_STREAM_EVENT_RECEIVE:
+            switch (handle_receive(event.RECEIVE)) {
+              case receive_result_e::accepted:
+                break;
+              case receive_result_e::protocol_failure:
+                begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+                break;
+              case receive_result_e::resource_rejected:
+                begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
+                break;
+            }
+            break;
+
+          case QUIC_STREAM_EVENT_SEND_COMPLETE:
+            {
+              std::unique_ptr<send_context_t> context {
+                static_cast<send_context_t *>(event.SEND_COMPLETE.ClientContext)
+              };
+              if (!context) {
+                begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+                break;
+              }
+              release_outbound_send(context->reserved_bytes);
+              const std::int32_t status =
+                event.SEND_COMPLETE.Canceled ? STATUS_CANCELLED : STATUS_SUCCESS;
+              if (!dispatch_send_complete(context->tag, status)) {
+                begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
+              }
+            }
+            break;
+
+          case QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN:
+            {
+              std::uint64_t offset = 0;
+              bool need_fin = false;
+              {
+                std::lock_guard lg {state_lock_};
+                if (!stream0_receive_fin_delivered_) {
+                  stream0_receive_fin_delivered_ = true;
+                  offset = stream0_next_receive_offset_;
+                  need_fin = true;
+                }
+              }
+              if (
+                need_fin &&
+                !dispatch_stream_data(offset, std::span<const std::uint8_t> {}, true, false)
+              ) {
+                begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
+              }
+            }
+            break;
+
+          case QUIC_STREAM_EVENT_PEER_SEND_ABORTED:
+          case QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED:
+            begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+            break;
+
+          case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE:
+            {
+              bool shutdown_connection = false;
+              std::int32_t shutdown_status = STATUS_SUCCESS;
+              std::uint64_t shutdown_code = APP_CODE_NORMAL;
+              {
+                std::lock_guard lg {state_lock_};
+                if (!cleanup_started_) {
+                  if (stream0_ == stream) {
+                    stream0_ = nullptr;
+                  }
+                  if (!retired_stream0_) {
+                    retired_stream0_ = stream;
+                  } else if (
+                    retired_stream0_ != stream &&
+                    close_status_ == STATUS_SUCCESS
+                  ) {
+                    close_status_ = STATUS_PROTOCOL_FAILURE;
+                    close_app_code_ = APP_CODE_PROTOCOL_FAILURE;
+                  }
+                  shutdown_connection =
+                    !close_requested_ &&
+                    !event.SHUTDOWN_COMPLETE.ConnectionShutdown;
+                  if (shutdown_connection) {
+                    if (QUIC_FAILED(event.SHUTDOWN_COMPLETE.ConnectionCloseStatus)) {
+                      shutdown_status = STATUS_TRANSPORT_FAILURE;
+                      shutdown_code = APP_CODE_PROTOCOL_FAILURE;
+                    } else if (
+                      !local_fin_submitted_ ||
+                      !stream0_receive_fin_delivered_
+                    ) {
+                      shutdown_status = STATUS_PROTOCOL_FAILURE;
+                      shutdown_code = APP_CODE_PROTOCOL_FAILURE;
+                    }
+                  }
+                }
+              }
+              if (shutdown_connection) {
+                begin_shutdown(shutdown_status, shutdown_code);
+              }
+            }
+            break;
+
+          default:
+            break;
+        }
+        return QUIC_STATUS_SUCCESS;
+      }
+
+      /**
+       * @brief Contain all exceptions at the MsQuic connection callback boundary.
+       *
+       * @param connection Native connection handle.
+       * @param context Callback cookie.
+       * @param event Native event.
+       * @return Event-specific status or an internal failure.
+       */
+      static QUIC_STATUS QUIC_API connection_callback(
+        HQUIC connection,
+        void *context,
+        QUIC_CONNECTION_EVENT *event
+      ) noexcept {
+        auto *cookie = static_cast<callback_cookie_t *>(context);
+        if (!cookie || !cookie->owner || !event) {
+          return QUIC_STATUS_INVALID_PARAMETER;
+        }
+        try {
+          return cookie->owner->on_connection_event(connection, *event);
+        } catch (...) {
+          cookie->owner->record_failure(
+            STATUS_TRANSPORT_FAILURE,
+            APP_CODE_PROTOCOL_FAILURE
+          );
+          if (event->Type == QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED) {
+            return QUIC_STATUS_BAD_CERTIFICATE;
+          }
+          cookie->owner->begin_shutdown(
+            STATUS_TRANSPORT_FAILURE,
+            APP_CODE_PROTOCOL_FAILURE
+          );
+          return QUIC_STATUS_SUCCESS;
+        }
+      }
+
+      /**
+       * @brief Contain all exceptions at the MsQuic stream callback boundary.
+       *
+       * @param stream Native stream handle.
+       * @param context Shared connection callback cookie.
+       * @param event Native event.
+       * @return Event-specific status.
+       */
+      static QUIC_STATUS QUIC_API stream_callback(
+        HQUIC stream,
+        void *context,
+        QUIC_STREAM_EVENT *event
+      ) noexcept {
+        auto *cookie = static_cast<callback_cookie_t *>(context);
+        if (!cookie || !cookie->owner || !event) {
+          return QUIC_STATUS_INVALID_PARAMETER;
+        }
+        try {
+          return cookie->owner->on_stream_event(stream, *event);
+        } catch (...) {
+          cookie->owner->begin_shutdown(
+            STATUS_TRANSPORT_FAILURE,
+            APP_CODE_PROTOCOL_FAILURE
+          );
+          return QUIC_STATUS_SUCCESS;
+        }
+      }
+
+      /**
+       * @brief Drain and close a forbidden peer-created stream safely.
+       *
+       * @param stream Rejected native stream.
+       * @param context Shared connection callback cookie.
+       * @param event Native stream event.
+       * @return Success after refusing receive ownership.
+       */
+      static QUIC_STATUS QUIC_API rejected_stream_callback(
+        HQUIC stream,
+        void *context,
+        QUIC_STREAM_EVENT *event
+      ) noexcept {
+        auto *cookie = static_cast<callback_cookie_t *>(context);
+        if (
+          cookie &&
+          cookie->owner &&
+          event &&
+          event->Type == QUIC_STREAM_EVENT_RECEIVE
+        ) {
+          event->RECEIVE.TotalBufferLength = 0;
+        }
+        if (
+          cookie &&
+          cookie->owner &&
+          event &&
+          event->Type == QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE &&
+          !event->SHUTDOWN_COMPLETE.AppCloseInProgress
+        ) {
+          const QUIC_API_TABLE *api = cookie->owner->api_;
+          if (api) {
+            api->StreamClose(stream);
+          }
+        }
+        return QUIC_STATUS_SUCCESS;
+      }
+
+      JavaVM *vm_ {};  ///< Process Java VM.
+      jobject callback_ {};  ///< Instance-owned global CallbackProxy reference.
+      callback_methods_t methods_ {};  ///< Cached CallbackProxy methods.
+      [[maybe_unused]] std::int64_t generation_ {};  ///< Opaque owner generation.
+
+      std::mutex state_lock_;  ///< Native state and handle lock.
+      std::condition_variable state_changed_;  ///< Cleanup and public-call drain notification.
+      std::mutex send_lock_;  ///< Serializes stream creation, FIN, and send submission.
+      std::recursive_mutex callback_lock_;  ///< Serializes all Java event types, including reentry.
+      phase_e phase_ {phase_e::created};  ///< Current lifecycle phase.
+      const QUIC_API_TABLE *api_ {};  ///< Open pinned MsQuic API table.
+      HQUIC registration_ {};  ///< MsQuic client registration.
+      HQUIC configuration_ {};  ///< One-ALPN client configuration.
+      HQUIC connection_ {};  ///< Active native connection.
+      HQUIC stream0_ {};  ///< Sole client-initiated bidirectional control stream.
+      HQUIC retired_stream0_ {};  ///< Terminal stream awaiting public-call rundown.
+      callback_cookie_t *callback_cookie_ {};  ///< Cookie deleted after `ConnectionClose`.
+      spki_sha256_t expected_spki_ {};  ///< Exact Host identity pin.
+      spki_sha256_t peer_spki_ {};  ///< Verified Host identity delivered to Java.
+      std::int32_t profile_ {-1};  ///< Pairing or streaming profile.
+      std::int32_t close_status_ {STATUS_SUCCESS};  ///< First terminal status.
+      std::uint64_t close_app_code_ {};  ///< Peer or local application close code.
+      std::uint64_t stream0_next_receive_offset_ {};  ///< Next expected ordered receive offset.
+      std::uint64_t next_event_sequence_ {1};  ///< Shared strictly increasing Java event sequence.
+      std::size_t active_native_calls_ {};  ///< Public calls that cleanup must drain.
+      std::int64_t registry_handle_ {};  ///< Opaque lease removed automatically at terminal cleanup.
+      send_budget_t outbound_send_budget_ {
+        MAX_OUTSTANDING_STREAM_SENDS,
+        MAX_OUTSTANDING_STREAM_SEND_BYTES,
+      };  ///< Outstanding MsQuic send ownership protected by `state_lock_`.
+      bool released_ {};  ///< Java-owner lease was dropped.
+      bool close_requested_ {};  ///< Any local or peer close was observed.
+      bool shutdown_sent_ {};  ///< `ConnectionShutdown` was invoked.
+      bool start_call_returned_ {};  ///< `ConnectionStart` can no longer race close.
+      bool start_accepted_ {};  ///< `ConnectionStart` accepted the asynchronous attempt.
+      bool cleanup_requested_ {};  ///< Worker may close the native handle.
+      bool cleanup_started_ {};  ///< New public native calls are forbidden.
+      bool peer_certificate_verified_ {};  ///< Portable leaf exactly matched the Host pin.
+      bool handshake_exporter_attempted_ {};  ///< Regular exporter has its single allowed attempt.
+      bool handshake_delivered_ {};  ///< Handshake callback admission barrier opened.
+      bool stream0_opened_ {};  ///< Stream 0 was allocated and cannot be recreated.
+      bool local_fin_submitted_ {};  ///< No additional local sends are allowed.
+      bool stream0_receive_fin_delivered_ {};  ///< Peer FIN was delivered exactly once.
+      bool closed_dispatched_ {};  ///< Closed callback was attempted exactly once.
+    };
+
+    std::mutex registry_lock;  ///< Protects process-wide opaque handle resolution.
+    std::unordered_map<std::int64_t, std::shared_ptr<native_connection_t>>
+      registry;  ///< Java owner leases by opaque handle.
+    std::int64_t next_handle = 1;  ///< Next positive opaque handle candidate.
+
+    void unregister_terminal_handle(
+      std::int64_t handle,
+      const native_connection_t *expected
+    ) noexcept {
+      if (handle <= 0 || !expected) {
+        return;
+      }
+      try {
+        std::lock_guard lg {registry_lock};
+        const auto pos = registry.find(handle);
+        if (pos != registry.end() && pos->second.get() == expected) {
+          registry.erase(pos);
+        }
+      } catch (...) {
+        // A terminal cleanup path cannot surface allocation or runtime failures to Java.
+      }
+    }
+
+    /**
+     * @brief Resolve an opaque Java handle to a temporary native lease.
+     *
+     * @param handle Opaque positive handle.
+     * @return Strong native lease, or null when released or forged.
+     */
+    std::shared_ptr<native_connection_t> resolve_handle(
+      std::int64_t handle
+    ) noexcept {
+      try {
+        std::lock_guard lg {registry_lock};
+        const auto pos = registry.find(handle);
+        return pos == registry.end() ? nullptr : pos->second;
+      } catch (...) {
+        return nullptr;
+      }
+    }
+
+    /**
+     * @brief Insert a new Java-owner lease into the bounded handle registry.
+     *
+     * @param connection Native connection to own.
+     * @return Positive opaque handle, or zero when the registry is full.
+     */
+    std::int64_t register_handle(
+      std::shared_ptr<native_connection_t> connection
+    ) noexcept {
+      try {
+        std::lock_guard lg {registry_lock};
+        if (registry.size() >= MAX_NATIVE_HANDLES) {
+          return 0;
+        }
+        for (std::size_t attempt = 0; attempt <= MAX_NATIVE_HANDLES; ++attempt) {
+          const std::int64_t candidate = next_handle;
+          next_handle =
+            next_handle == std::numeric_limits<std::int64_t>::max() ?
+              1 :
+              next_handle + 1;
+          if (!registry.contains(candidate)) {
+            native_connection_t *const registered = connection.get();
+            registry.emplace(candidate, std::move(connection));
+            registered->bind_registry_handle(candidate);
+            return candidate;
+          }
+        }
+      } catch (...) {
+        return 0;
+      }
+      return 0;
+    }
+
+    /**
+     * @brief Remove and return the sole Java-owner lease for a handle.
+     *
+     * @param handle Opaque handle.
+     * @return Removed strong lease, or null when release already occurred.
+     */
+    std::shared_ptr<native_connection_t> unregister_handle(
+      std::int64_t handle
+    ) noexcept {
+      try {
+        std::lock_guard lg {registry_lock};
+        const auto pos = registry.find(handle);
+        if (pos == registry.end()) {
+          return nullptr;
+        }
+        auto result = std::move(pos->second);
+        registry.erase(pos);
+        return result;
+      } catch (...) {
+        return nullptr;
+      }
+    }
+
+    /**
+     * @brief Throw `IllegalArgumentException` if no Java exception is pending.
+     *
+     * @param env Current JNI environment.
+     * @param message Stable diagnostic message.
+     */
+    void throw_illegal_argument(JNIEnv *env, const char *message) noexcept {
+      if (env->ExceptionCheck()) {
+        return;
+      }
+      jclass type = env->FindClass("java/lang/IllegalArgumentException");
+      if (type) {
+        env->ThrowNew(type, message);
+        env->DeleteLocalRef(type);
+      }
+    }
+
+  }  // namespace
+
+}  // namespace artemis::quic
+
+using artemis::quic::spki_sha256_t;
+
+/**
+ * @brief Create an instance-owned Artemis native QUIC context.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param callback NativeQuicTransport CallbackProxy instance.
+ * @param generation Opaque Java connection generation retained by this context.
+ * @return Positive opaque handle, or zero after throwing on invalid input or allocation failure.
+ */
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
+  JNIEnv *env,
+  jclass clazz,
+  jobject callback,
+  jlong generation
+) {
+  (void) clazz;
+  using namespace artemis::quic;
+  if (!callback) {
+    throw_illegal_argument(env, "callback must not be null");
+    return 0;
+  }
+
+  JavaVM *vm = nullptr;
+  if (env->GetJavaVM(&vm) != JNI_OK || !vm) {
+    return 0;
+  }
+  jclass callback_class = env->GetObjectClass(callback);
+  if (!callback_class) {
+    return 0;
+  }
+  callback_methods_t methods {
+    env->GetMethodID(callback_class, "onHandshakeComplete", "(I[B[BJ)Z"),
+    env->GetMethodID(callback_class, "onStream0Data", "(J[BZZJ)Z"),
+    env->GetMethodID(callback_class, "onStream0SendComplete", "(JIJ)Z"),
+    env->GetMethodID(callback_class, "onClosed", "(IJJ)Z"),
+  };
+  env->DeleteLocalRef(callback_class);
+  if (
+    env->ExceptionCheck() ||
+    !methods.handshake ||
+    !methods.stream_data ||
+    !methods.send_complete ||
+    !methods.closed
+  ) {
+    return 0;
+  }
+
+  jobject global_callback = env->NewGlobalRef(callback);
+  if (!global_callback) {
+    return 0;
+  }
+  std::shared_ptr<native_connection_t> connection;
+  try {
+    connection =
+      std::make_shared<native_connection_t>(
+        vm,
+        global_callback,
+        methods,
+        static_cast<std::int64_t>(generation)
+      );
+  } catch (...) {
+    env->DeleteGlobalRef(global_callback);
+    return 0;
+  }
+
+  const std::int64_t handle = register_handle(std::move(connection));
+  if (handle == 0) {
+    return 0;
+  }
+  return static_cast<jlong>(handle);
+}
+
+/**
+ * @brief Start a native connection with one exact Host SPKI pin.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param host DNS name or IP literal.
+ * @param port UDP destination port in the range 1 through 65535.
+ * @param profile Pairing zero or streaming one.
+ * @param expected_spki_sha256 Exact 32-byte Host SPKI identity.
+ * @return Whether the asynchronous MsQuic attempt was accepted.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeStart(
+  JNIEnv *env,
+  jclass clazz,
+  jlong handle,
+  jstring host,
+  jint port,
+  jint profile,
+  jbyteArray expected_spki_sha256
+) {
+  (void) clazz;
+  using namespace artemis::quic;
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  if (
+    !connection ||
+    !host ||
+    !expected_spki_sha256 ||
+    port <= 0 ||
+    port > 65'535 ||
+    env->GetArrayLength(expected_spki_sha256) !=
+      static_cast<jsize>(SPKI_SHA256_SIZE)
+  ) {
+    return JNI_FALSE;
+  }
+
+  spki_sha256_t pin {};
+  cleanse_guard_t pin_guard {pin};
+  env->GetByteArrayRegion(
+    expected_spki_sha256,
+    0,
+    static_cast<jsize>(pin.size()),
+    reinterpret_cast<jbyte *>(pin.data())
+  );
+  if (env->ExceptionCheck()) {
+    return JNI_FALSE;
+  }
+
+  const jsize host_length = env->GetStringUTFLength(host);
+  if (host_length <= 0 || host_length > static_cast<jsize>(MAX_HOST_BYTES)) {
+    return JNI_FALSE;
+  }
+  const char *host_chars = env->GetStringUTFChars(host, nullptr);
+  if (!host_chars) {
+    return JNI_FALSE;
+  }
+  std::string host_copy;
+  try {
+    host_copy.assign(host_chars, static_cast<std::size_t>(host_length));
+  } catch (...) {
+    env->ReleaseStringUTFChars(host, host_chars);
+    return JNI_FALSE;
+  }
+  env->ReleaseStringUTFChars(host, host_chars);
+  return
+    connection->start(
+      std::move(host_copy),
+      static_cast<std::uint16_t>(port),
+      static_cast<std::int32_t>(profile),
+      pin
+    ) ?
+      JNI_TRUE :
+      JNI_FALSE;
+}
+
+/**
+ * @brief Copy and asynchronously send bytes on client bidirectional stream 0.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param payload Bytes copied before returning.
+ * @param fin Whether to finish the local stream direction.
+ * @param tag Opaque completion correlation tag.
+ * @return Whether MsQuic accepted the owned send context.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendStream0(
+  JNIEnv *env,
+  jclass clazz,
+  jlong handle,
+  jbyteArray payload,
+  jboolean fin,
+  jlong tag
+) {
+  (void) clazz;
+  using namespace artemis::quic;
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  if (!connection || !payload) {
+    return JNI_FALSE;
+  }
+  const jsize length = env->GetArrayLength(payload);
+  if (
+    length < 0 ||
+    static_cast<std::size_t>(length) > MAX_STREAM_SEND_CHUNK_BYTES
+  ) {
+    return JNI_FALSE;
+  }
+
+  std::vector<std::uint8_t> bytes;
+  try {
+    bytes.resize(static_cast<std::size_t>(length));
+  } catch (...) {
+    return JNI_FALSE;
+  }
+  cleanse_guard_t bytes_guard {bytes};
+  if (length != 0) {
+    env->GetByteArrayRegion(
+      payload,
+      0,
+      length,
+      reinterpret_cast<jbyte *>(bytes.data())
+    );
+    if (env->ExceptionCheck()) {
+      return JNI_FALSE;
+    }
+  }
+  return
+    connection->send_stream0(
+      std::move(bytes),
+      fin == JNI_TRUE,
+      static_cast<std::int64_t>(tag)
+    ) ?
+      JNI_TRUE :
+      JNI_FALSE;
+}
+
+/**
+ * @brief Promote a connection after proof admission.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @return Whether the native admission barrier changed to promoted.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativePromote(
+  JNIEnv *env,
+  jclass clazz,
+  jlong handle
+) {
+  (void) env;
+  (void) clazz;
+  using namespace artemis::quic;
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  return connection && connection->promote() ? JNI_TRUE : JNI_FALSE;
+}
+
+/**
+ * @brief Request idempotent native application shutdown.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param application_code QUIC variable-length application code.
+ */
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeClose(
+  JNIEnv *env,
+  jclass clazz,
+  jlong handle,
+  jlong application_code
+) {
+  (void) env;
+  (void) clazz;
+  using namespace artemis::quic;
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  if (connection) {
+    const std::uint64_t code =
+      application_code < 0 ||
+          static_cast<std::uint64_t>(application_code) > MAX_QUIC_APPLICATION_CODE ?
+        APP_CODE_PROTOCOL_FAILURE :
+        static_cast<std::uint64_t>(application_code);
+    connection->close(code);
+  }
+}
+
+/**
+ * @brief Release the Java-owner lease while native callbacks drain asynchronously.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ */
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeRelease(
+  JNIEnv *env,
+  jclass clazz,
+  jlong handle
+) {
+  (void) env;
+  (void) clazz;
+  using namespace artemis::quic;
+  auto connection = unregister_handle(static_cast<std::int64_t>(handle));
+  if (connection) {
+    connection->release_java_owner();
+  }
+}

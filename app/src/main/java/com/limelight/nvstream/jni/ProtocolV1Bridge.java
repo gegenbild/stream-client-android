@@ -1,6 +1,8 @@
 package com.limelight.nvstream.jni;
 
 import com.limelight.nvstream.quic.CredentialScheme;
+import com.limelight.nvstream.quic.PairingAdmissionResponse;
+import com.limelight.nvstream.quic.StreamingAdmissionResponse;
 
 /**
  * JNI bridge to the shared protocol-v1 canonical wire codec.
@@ -9,6 +11,16 @@ import com.limelight.nvstream.quic.CredentialScheme;
  * builders remain an independently tested oracle for parity checks.
  */
 public final class ProtocolV1Bridge {
+    /**
+     * Native profile selector for the short-lived Pairing transport.
+     */
+    public static final int PROFILE_PAIRING = 1;
+
+    /**
+     * Native profile selector for an authenticated Streaming transport.
+     */
+    public static final int PROFILE_STREAMING = 2;
+
     static {
         System.loadLibrary("moonlight-core");
     }
@@ -129,6 +141,97 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode the canonical PAIR_REQUEST envelope and payload bound by a Pairing
+     * Proof.
+     *
+     * <p>The request uses correlation ID 2. Correlation ID 1 is reserved for the
+     * preceding CLIENT_PROOF on the same Pair Control Lane. The lane preface is
+     * deliberately excluded so the returned bytes are also the exact input to the
+     * protocol {@code admission_hash}.
+     *
+     * @param hostId Exact invitation Host ID.
+     * @param tokenId Exact invitation token identifier.
+     * @param invitationSecret Exact invitation secret.
+     * @param clientNameUtf8 Canonical UTF-8 Client display name.
+     * @return Canonical 24-byte request envelope followed by its payload.
+     */
+    public static byte[] encodePairingAdmission(
+            byte[] hostId,
+            byte[] tokenId,
+            byte[] invitationSecret,
+            byte[] clientNameUtf8) {
+        return nativeEncodePairingAdmission(hostId, tokenId, invitationSecret, clientNameUtf8);
+    }
+
+    /**
+     * Encode the canonical CLIENT_HELLO envelope and payload bound by a Streaming
+     * Proof.
+     *
+     * <p>The request uses correlation ID 2. Correlation ID 1 is reserved for the
+     * preceding CLIENT_PROOF on the same Control Lane. The lane preface is
+     * deliberately excluded so the returned bytes are also the exact input to the
+     * protocol {@code admission_hash}.
+     *
+     * @param capabilityBits Defined protocol-v1 Client capability bits.
+     * @param softwareVersionUtf8 Canonical UTF-8 Client software version.
+     * @return Canonical 24-byte request envelope followed by its payload.
+     */
+    public static byte[] encodeStreamingAdmission(long capabilityBits, byte[] softwareVersionUtf8) {
+        return nativeEncodeStreamingAdmission(capabilityBits, softwareVersionUtf8);
+    }
+
+    /**
+     * Assemble the exact proof-first stream-zero admission batch for a full
+     * handshake.
+     *
+     * <p>The native shared codec validates both payloads, verifies that the
+     * proof's admission digest matches the exact admission envelope and payload,
+     * and emits the ALPN-specific lane preface followed by CLIENT_PROOF
+     * correlation ID 1 and admission correlation ID 2.
+     *
+     * @param profile {@link #PROFILE_PAIRING} or {@link #PROFILE_STREAMING}.
+     * @param scheme Fixed candidate or paired Client Credential scheme.
+     * @param proofPayload Canonical CLIENT_PROOF payload.
+     * @param admissionRequest Canonical admission envelope and payload returned
+     *     by this class.
+     * @return Complete bytes to send as the first stream-zero write.
+     */
+    public static byte[] assembleProofFirstAdmission(
+            int profile,
+            CredentialScheme scheme,
+            byte[] proofPayload,
+            byte[] admissionRequest) {
+        requireScheme(scheme);
+        if (profile != PROFILE_PAIRING && profile != PROFILE_STREAMING) {
+            throw new IllegalArgumentException("Unknown protocol-v1 profile");
+        }
+        return nativeAssembleProofFirstAdmission(
+                profile, scheme.getWireValue(), proofPayload, admissionRequest);
+    }
+
+    /**
+     * Decode the exact successful proof and Pairing response sequence from stream zero.
+     *
+     * @param responseBytes Complete preface-free reverse stream bytes.
+     * @return Validated durable Pairing result.
+     */
+    public static PairingAdmissionResponse decodePairingAdmissionResponse(
+            byte[] responseBytes) {
+        return nativeDecodePairingAdmissionResponse(responseBytes);
+    }
+
+    /**
+     * Decode the exact successful proof and Streaming response sequence from stream zero.
+     *
+     * @param responseBytes Complete preface-free reverse stream bytes.
+     * @return Validated Streaming admission result.
+     */
+    public static StreamingAdmissionResponse decodeStreamingAdmissionResponse(
+            byte[] responseBytes) {
+        return nativeDecodeStreamingAdmissionResponse(responseBytes);
+    }
+
+    /**
      * Require native acceptance of one exact canonical credential SPKI.
      *
      * @param scheme Fixed credential scheme.
@@ -192,6 +295,28 @@ public final class ProtocolV1Bridge {
             byte[] admissionHash,
             byte[] signature,
             int scheme);
+
+    private static native byte[] nativeEncodePairingAdmission(
+            byte[] hostId,
+            byte[] tokenId,
+            byte[] invitationSecret,
+            byte[] clientNameUtf8);
+
+    private static native byte[] nativeEncodeStreamingAdmission(
+            long capabilityBits,
+            byte[] softwareVersionUtf8);
+
+    private static native byte[] nativeAssembleProofFirstAdmission(
+            int profile,
+            int scheme,
+            byte[] proofPayload,
+            byte[] admissionRequest);
+
+    private static native PairingAdmissionResponse nativeDecodePairingAdmissionResponse(
+            byte[] responseBytes);
+
+    private static native StreamingAdmissionResponse nativeDecodeStreamingAdmissionResponse(
+            byte[] responseBytes);
 
     private static native void nativeValidateCredentialSpki(
             int scheme,

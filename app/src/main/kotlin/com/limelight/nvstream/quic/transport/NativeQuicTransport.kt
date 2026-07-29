@@ -1,0 +1,921 @@
+package com.limelight.nvstream.quic.transport
+
+import java.util.ArrayList
+import java.util.Arrays
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Narrow native operations used by [NativeQuicTransport].
+ *
+ * <p>The interface keeps transport policy and callback ownership testable without loading JNI.
+ */
+internal interface NativeQuicBindings {
+    /**
+     * Allocate an instance-owned native connection context.
+     *
+     * @param callback Callback proxy retained until [release].
+     * @param generation Process-local generation for native diagnostics.
+     * @return Nonzero opaque native handle.
+     */
+    fun create(
+        callback: NativeQuicTransport.CallbackProxy,
+        generation: Long,
+    ): Long
+
+    /**
+     * Begin an asynchronous native connection.
+     */
+    fun start(
+        handle: Long,
+        host: String,
+        port: Int,
+        profile: Int,
+        expectedHostSpkiSha256: ByteArray,
+    ): Boolean
+
+    /**
+     * Submit one reliable-stream send.
+     */
+    fun sendStream0(
+        handle: Long,
+        data: ByteArray,
+        fin: Boolean,
+        tag: Long,
+    ): Boolean
+
+    /**
+     * Publish the admitted connection's streams.
+     */
+    fun promote(handle: Long): Boolean
+
+    /**
+     * Request native connection shutdown.
+     */
+    fun close(
+        handle: Long,
+        appCode: Long,
+    )
+
+    /**
+     * Release the Java owner's reference to the native context.
+     */
+    fun release(handle: Long)
+}
+
+/**
+ * Kotlin-first, instance-owned JNI adapter for one QUIC connection.
+ *
+ * <p>Every JNI callback is reduced to validation, defensive copying, immediate clearing of JNI
+ * array arguments, and submission to one bounded single-thread executor. The native connection
+ * assigns a single event sequence across every callback type before entering the JVM. A non-fatal
+ * listener failure invalidates the generation and closes and releases the native transport exactly
+ * once from the event thread without waiting for executor termination.
+ *
+ * @param listener Serialized event consumer.
+ * @param eventQueueCapacity Maximum queued events in addition to the currently running callback.
+ * @param eventByteBudget Maximum byte-array payload retained by running and queued callbacks.
+ */
+class NativeQuicTransport internal constructor(
+    listener: QuicTransportListener,
+    private val bindings: NativeQuicBindings,
+    eventQueueCapacity: Int = DEFAULT_EVENT_QUEUE_CAPACITY,
+    eventByteBudget: Int = DEFAULT_EVENT_BYTE_BUDGET,
+    threadFactory: ThreadFactory = NativeEventThreadFactory(),
+) : QuicTransport {
+    /**
+     * Construct the production JNI-backed transport.
+     */
+    @JvmOverloads
+    constructor(
+        listener: QuicTransportListener,
+        eventQueueCapacity: Int = DEFAULT_EVENT_QUEUE_CAPACITY,
+        eventByteBudget: Int = DEFAULT_EVENT_BYTE_BUDGET,
+    ) : this(
+        listener,
+        defaultBindings(),
+        eventQueueCapacity,
+        eventByteBudget,
+        NativeEventThreadFactory(),
+    )
+
+    private val listener = listener
+    private val executor: ThreadPoolExecutor
+    private val activeGeneration = AtomicLong(INVALID_GENERATION)
+    private val closeStarted = AtomicBoolean(false)
+    private val startAttempted = AtomicBoolean(false)
+    private val nativeCallLock = Any()
+    private val callbackByteBudget: OutstandingByteBudget
+    private val outboundSendBudget =
+        InFlightSendBudget(
+            MAX_IN_FLIGHT_SEND_COUNT,
+            MAX_IN_FLIGHT_SEND_BYTES,
+        )
+    private val callbackProxy: CallbackProxy
+    private val handle: Long
+
+    override val generation: Long
+
+    init {
+        require(eventQueueCapacity in 1..MAX_EVENT_QUEUE_CAPACITY) {
+            "eventQueueCapacity must be between 1 and $MAX_EVENT_QUEUE_CAPACITY"
+        }
+        require(eventByteBudget in MIN_EVENT_BYTE_BUDGET..MAX_EVENT_BYTE_BUDGET) {
+            "eventByteBudget must be between $MIN_EVENT_BYTE_BUDGET and $MAX_EVENT_BYTE_BUDGET"
+        }
+        callbackByteBudget = OutstandingByteBudget(eventByteBudget.toLong())
+        executor =
+            ThreadPoolExecutor(
+                1,
+                1,
+                0,
+                TimeUnit.MILLISECONDS,
+                ArrayBlockingQueue(eventQueueCapacity),
+                threadFactory,
+                ThreadPoolExecutor.AbortPolicy(),
+        )
+        generation = allocateGeneration()
+        activeGeneration.set(generation)
+        callbackProxy =
+            CallbackProxy(
+                generation,
+                executor,
+                listener,
+                ::isGenerationActive,
+                ::failClosedAfterProtocolCallbackFailure,
+                ::failClosedAfterResourceCallbackFailure,
+                ::failClosedAfterListenerFailure,
+                { closeStarted.get() },
+                callbackByteBudget,
+                outboundSendBudget::complete,
+            )
+
+        var createdHandle = 0L
+        try {
+            createdHandle = bindings.create(callbackProxy, generation)
+            check(createdHandle != 0L) {
+                "nativeCreate returned a null handle"
+            }
+        } catch (failure: Throwable) {
+            activeGeneration.set(INVALID_GENERATION)
+            callbackProxy.invalidate()
+            discardQueuedEvents()
+            executor.shutdown()
+            if (createdHandle != 0L) {
+                bindings.release(createdHandle)
+            }
+            throw failure
+        }
+        handle = createdHandle
+    }
+
+    override fun start(config: QuicTransportConfig): Boolean {
+        if (!startAttempted.compareAndSet(false, true)) {
+            return false
+        }
+        val pin = config.copyHostSpkiSha256()
+        try {
+            synchronized(nativeCallLock) {
+                if (!isGenerationActive(generation)) {
+                    return false
+                }
+                val accepted =
+                    bindings.start(
+                        handle,
+                        config.host,
+                        config.port,
+                        config.profile.nativeValue,
+                        pin,
+                    )
+                return accepted && isGenerationActive(generation)
+            }
+        } finally {
+            Arrays.fill(pin, 0.toByte())
+        }
+    }
+
+    override fun sendStream0(
+        data: ByteArray,
+        fin: Boolean,
+        tag: Long,
+    ): Boolean {
+        require(data.size <= MAX_STREAM_CHUNK_BYTES) {
+            "data exceeds the $MAX_STREAM_CHUNK_BYTES-byte native callback bound"
+        }
+        require(data.isNotEmpty() || fin) {
+            "an empty stream send must carry FIN"
+        }
+        if (!startAttempted.get()) {
+            return false
+        }
+
+        if (!isGenerationActive(generation) ||
+            !outboundSendBudget.tryReserve(tag, data.size)
+        ) {
+            return false
+        }
+        var dataCopy: ByteArray? = null
+        var nativeAccepted = false
+        try {
+            val ownedCopy = data.clone()
+            dataCopy = ownedCopy
+            synchronized(nativeCallLock) {
+                if (!isGenerationActive(generation)) {
+                    return false
+                }
+                val accepted = bindings.sendStream0(handle, ownedCopy, fin, tag)
+                nativeAccepted = accepted
+                return accepted && isGenerationActive(generation)
+            }
+        } finally {
+            dataCopy?.let { Arrays.fill(it, 0.toByte()) }
+            if (!nativeAccepted) {
+                outboundSendBudget.complete(tag)
+            }
+        }
+    }
+
+    override fun promote(): Boolean =
+        synchronized(nativeCallLock) {
+            if (!startAttempted.get() || !isGenerationActive(generation)) {
+                false
+            } else {
+                bindings.promote(handle) && isGenerationActive(generation)
+            }
+        }
+
+    override fun close() {
+        close(DEFAULT_APP_CODE)
+    }
+
+    override fun close(appCode: Long) {
+        require(appCode in 0..MAX_QUIC_VARINT) {
+            "appCode must fit an unsigned 62-bit QUIC varint"
+        }
+        if (!closeStarted.compareAndSet(false, true)) {
+            return
+        }
+
+        activeGeneration.compareAndSet(generation, INVALID_GENERATION)
+        callbackProxy.invalidate()
+        outboundSendBudget.clear()
+        executor.shutdown()
+        discardQueuedEvents()
+
+        var firstFailure: Throwable? = null
+        try {
+            bindings.close(handle, appCode)
+        } catch (failure: Throwable) {
+            firstFailure = failure
+        }
+        try {
+            bindings.release(handle)
+        } catch (failure: Throwable) {
+            firstFailure?.addSuppressed(failure) ?: run {
+                firstFailure = failure
+            }
+        }
+        firstFailure?.let { throw it }
+    }
+
+    /**
+     * Release this transport using the default application error code.
+     *
+     * <p>This alias exists for native-owner call sites. It has exactly the same idempotent
+     * semantics as [close].
+     */
+    fun release() {
+        close(DEFAULT_APP_CODE)
+    }
+
+    /**
+     * Determine whether a callback still belongs to this live connection generation.
+     */
+    private fun isGenerationActive(callbackGeneration: Long): Boolean =
+        callbackGeneration == generation &&
+            activeGeneration.get() == callbackGeneration &&
+            !closeStarted.get()
+
+    /**
+     * Fail-close after native supplies a malformed or out-of-sequence callback.
+     */
+    private fun failClosedAfterProtocolCallbackFailure() {
+        failClosedAfterCallbackFailure(PROTOCOL_FAILURE_APP_CODE, null)
+    }
+
+    /**
+     * Fail-close after the bounded Java callback pipeline cannot retain an event.
+     */
+    private fun failClosedAfterResourceCallbackFailure() {
+        failClosedAfterCallbackFailure(RESOURCE_LIMIT_APP_CODE, null)
+    }
+
+    /**
+     * Fail-close after application event handling throws a non-fatal exception.
+     *
+     * <p>This method can run on the sole event thread. [close] never waits for executor
+     * termination, so shutdown and queue draining cannot deadlock that thread.
+     *
+     * @param listenerFailure Original non-fatal listener exception.
+     */
+    private fun failClosedAfterListenerFailure(listenerFailure: Throwable) {
+        failClosedAfterCallbackFailure(RESOURCE_LIMIT_APP_CODE, listenerFailure)
+    }
+
+    /**
+     * Invalidate the owner and release its native registry lease after a callback failure.
+     *
+     * <p>This method can run while native is synchronously dispatching a callback. Native lifetime
+     * rundown retains the context until that callback returns. The close path deliberately does not
+     * acquire [nativeCallLock]: a callback on another native thread may need to fail-close while
+     * `nativeStart` is still returning. The native registry lease and public-call rundown make that
+     * close/start overlap safe.
+     *
+     * @param appCode Exact protocol-v1 close code.
+     * @param primaryFailure Optional original application failure.
+     */
+    private fun failClosedAfterCallbackFailure(
+        appCode: Long,
+        primaryFailure: Throwable?,
+    ) {
+        try {
+            close(appCode)
+        } catch (closeFailure: Throwable) {
+            if (closeFailure is VirtualMachineError || closeFailure is ThreadDeath) {
+                throw closeFailure
+            }
+            primaryFailure?.addSuppressed(closeFailure)
+        }
+    }
+
+    /**
+     * Remove queued deliveries and overwrite their event buffers without interrupting a listener
+     * callback that is already running.
+     */
+    private fun discardQueuedEvents() {
+        val discarded = ArrayList<Runnable>()
+        executor.queue.drainTo(discarded)
+        for (runnable in discarded) {
+            (runnable as? EventDelivery)?.discard()
+        }
+    }
+
+    /**
+     * JNI callback surface retained by one native connection context.
+     *
+     * <p>Methods return false when the generation is stale, the native event sequence is not
+     * exactly continuous, validation fails, or the bounded executor rejects the event. Native code
+     * must treat false as a fail-closed connection condition. Once the Java owner has selected a
+     * close code, well-formed late callbacks are cleared and acknowledged without delivery so a
+     * native callback race cannot replace that close code with a resource or protocol failure.
+     */
+    class CallbackProxy internal constructor(
+        private val generation: Long,
+        private val executor: ThreadPoolExecutor,
+        private val listener: QuicTransportListener,
+        private val isGenerationActive: (Long) -> Boolean,
+        private val onProtocolFailure: () -> Unit,
+        private val onResourceFailure: () -> Unit,
+        private val onListenerFailure: (Throwable) -> Unit,
+        private val isOwnerCloseStarted: () -> Boolean,
+        private val byteBudget: OutstandingByteBudget,
+        private val onSendComplete: (Long) -> Boolean,
+    ) {
+        private val admissionLock = Any()
+        private var nextEventSeq = FIRST_EVENT_SEQUENCE
+        private var accepting = true
+
+        /**
+         * Submit successful handshake material.
+         *
+         * @param status Must be [QuicNativeStatus.SUCCESS].
+         * @param exporter Exact regular TLS exporter; ownership transfers to this method.
+         * @param peerSpkiSha256 Exact peer SPKI digest; ownership transfers to this method.
+         * @param eventSeq Native-assigned connection event sequence.
+         * @return Whether the bounded Kotlin dispatcher accepted the event.
+         */
+        @Suppress("unused")
+        fun onHandshakeComplete(
+            status: Int,
+            exporter: ByteArray,
+            peerSpkiSha256: ByteArray,
+            eventSeq: Long,
+        ): Boolean {
+            var malformed = false
+            try {
+                if (
+                    status != QuicNativeStatus.SUCCESS ||
+                    exporter.size != SHA256_BYTES ||
+                    peerSpkiSha256.size != SHA256_BYTES
+                ) {
+                    malformed = true
+                    return false
+                }
+                if (isOwnerCloseStarted()) {
+                    return true
+                }
+                return submit(
+                    QuicTransportEvent.HandshakeComplete(
+                        generation,
+                        eventSeq,
+                        exporter.clone(),
+                        peerSpkiSha256.clone(),
+                    ),
+                )
+            } finally {
+                Arrays.fill(exporter, 0.toByte())
+                Arrays.fill(peerSpkiSha256, 0.toByte())
+                if (malformed) {
+                    onProtocolFailure()
+                }
+            }
+        }
+
+        /**
+         * Submit one contiguous reliable-stream receive.
+         *
+         * @param offset Absolute nonnegative stream offset.
+         * @param data Received bytes; ownership transfers to this method.
+         * @param fin Whether the peer closed its stream side after these bytes.
+         * @param earlyData Whether these bytes arrived as TLS early data.
+         * @param eventSeq Native-assigned connection event sequence.
+         * @return Whether the bounded Kotlin dispatcher accepted the event.
+         */
+        @Suppress("unused")
+        fun onStream0Data(
+            offset: Long,
+            data: ByteArray,
+            fin: Boolean,
+            earlyData: Boolean,
+            eventSeq: Long,
+        ): Boolean {
+            var malformed = false
+            try {
+                if (
+                    offset < 0 ||
+                    data.size > MAX_STREAM_CHUNK_BYTES ||
+                    (data.isEmpty() && !fin)
+                ) {
+                    malformed = true
+                    return false
+                }
+                if (isOwnerCloseStarted()) {
+                    return true
+                }
+                return submit(
+                    QuicTransportEvent.Stream0Data(
+                        generation,
+                        eventSeq,
+                        offset,
+                        data.clone(),
+                        fin,
+                        earlyData,
+                    ),
+                )
+            } finally {
+                Arrays.fill(data, 0.toByte())
+                if (malformed) {
+                    onProtocolFailure()
+                }
+            }
+        }
+
+        /**
+         * Submit completion of one reliable-stream send.
+         *
+         * @param tag Opaque caller tag.
+         * @param status Stable [QuicNativeStatus] value.
+         * @param eventSeq Native-assigned connection event sequence.
+         * @return Whether the bounded Kotlin dispatcher accepted the event.
+         */
+        @Suppress("unused")
+        fun onStream0SendComplete(
+            tag: Long,
+            status: Int,
+            eventSeq: Long,
+        ): Boolean {
+            if (!isKnownNativeStatus(status)) {
+                onProtocolFailure()
+                return false
+            }
+            if (isOwnerCloseStarted()) {
+                return true
+            }
+            if (!isGenerationActive(generation)) {
+                return isOwnerCloseStarted()
+            }
+            if (!onSendComplete(tag)) {
+                if (isOwnerCloseStarted()) {
+                    return true
+                }
+                onProtocolFailure()
+                return false
+            }
+            return submit(
+                QuicTransportEvent.Stream0SendComplete(
+                    generation,
+                    eventSeq,
+                    tag,
+                    status,
+                ),
+            )
+        }
+
+        /**
+         * Submit the terminal native connection event.
+         *
+         * @param status Stable [QuicNativeStatus] value.
+         * @param appCode Peer or local QUIC application error code.
+         * @param eventSeq Native-assigned connection event sequence.
+         * @return Whether the bounded Kotlin dispatcher accepted the event.
+         */
+        @Suppress("unused")
+        fun onClosed(
+            status: Int,
+            appCode: Long,
+            eventSeq: Long,
+        ): Boolean {
+            if (!isKnownNativeStatus(status) || appCode !in 0..MAX_QUIC_VARINT) {
+                onProtocolFailure()
+                return false
+            }
+            if (isOwnerCloseStarted()) {
+                return true
+            }
+            return submit(
+                QuicTransportEvent.Closed(
+                    generation,
+                    eventSeq,
+                    status,
+                    appCode,
+                ),
+            )
+        }
+
+        /**
+         * Reject all future native callbacks for this connection generation.
+         */
+        internal fun invalidate() {
+            synchronized(admissionLock) {
+                accepting = false
+            }
+        }
+
+        /**
+         * Validate native ordering and enqueue one event without running application code.
+         */
+        private fun submit(event: QuicTransportEvent): Boolean {
+            synchronized(admissionLock) {
+                if (!accepting || !isGenerationActive(generation)) {
+                    event.clear()
+                    return isOwnerCloseStarted()
+                }
+                if (event.eventSeq != nextEventSeq) {
+                    accepting = false
+                    event.clear()
+                    onProtocolFailure()
+                    return false
+                }
+                if (!byteBudget.tryReserve(event.ownedByteCount)) {
+                    accepting = false
+                    event.clear()
+                    onResourceFailure()
+                    return false
+                }
+
+                val delivery =
+                    EventDelivery(
+                        event,
+                        generation,
+                        listener,
+                        isGenerationActive,
+                        onListenerFailure,
+                        byteBudget,
+                    )
+                try {
+                    executor.execute(delivery)
+                } catch (_: RejectedExecutionException) {
+                    delivery.discard()
+                    accepting = false
+                    if (isOwnerCloseStarted()) {
+                        return true
+                    }
+                    onResourceFailure()
+                    return false
+                } catch (failure: Throwable) {
+                    delivery.discard()
+                    accepting = false
+                    if (failure is VirtualMachineError || failure is ThreadDeath) {
+                        throw failure
+                    }
+                    if (isOwnerCloseStarted()) {
+                        return true
+                    }
+                    onResourceFailure()
+                    return false
+                }
+                nextEventSeq++
+                return true
+            }
+        }
+    }
+
+    /**
+     * One queued event owner that clears its payload on delivery, rejection, or stale generation.
+     * A non-fatal listener failure fail-closes the owning transport before this task returns.
+     */
+    private class EventDelivery(
+        private val event: QuicTransportEvent,
+        private val generation: Long,
+        private val listener: QuicTransportListener,
+        private val isGenerationActive: (Long) -> Boolean,
+        private val onListenerFailure: (Throwable) -> Unit,
+        private val byteBudget: OutstandingByteBudget,
+    ) : Runnable {
+        private val consumed = AtomicBoolean(false)
+
+        override fun run() {
+            if (!consumed.compareAndSet(false, true)) {
+                return
+            }
+            try {
+                if (isGenerationActive(generation)) {
+                    listener.onEvent(event)
+                }
+            } catch (failure: Throwable) {
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    throw failure
+                }
+                onListenerFailure(failure)
+            } finally {
+                event.clear()
+                byteBudget.release(event.ownedByteCount)
+            }
+        }
+
+        /**
+         * Clear an event removed from or rejected by the bounded queue.
+         */
+        fun discard() {
+            if (consumed.compareAndSet(false, true)) {
+                event.clear()
+                byteBudget.release(event.ownedByteCount)
+            }
+        }
+    }
+
+    private companion object {
+        const val DEFAULT_EVENT_QUEUE_CAPACITY = 64
+        const val MAX_EVENT_QUEUE_CAPACITY = 1024
+        const val DEFAULT_EVENT_BYTE_BUDGET = 512 * 1024
+        const val MIN_EVENT_BYTE_BUDGET = 64
+        const val MAX_EVENT_BYTE_BUDGET = 4 * 1024 * 1024
+        const val MAX_STREAM_CHUNK_BYTES = 64 * 1024
+        const val MAX_IN_FLIGHT_SEND_COUNT = 32
+        const val MAX_IN_FLIGHT_SEND_BYTES = 512 * 1024
+        const val SHA256_BYTES = 32
+        const val FIRST_EVENT_SEQUENCE = 1L
+        const val INVALID_GENERATION = 0L
+        const val DEFAULT_APP_CODE = 0x1000L
+        const val PROTOCOL_FAILURE_APP_CODE = 0x1001L
+        const val RESOURCE_LIMIT_APP_CODE = 0x1004L
+        const val MAX_QUIC_VARINT = 0x3fff_ffff_ffff_ffffL
+        val NEXT_GENERATION = AtomicLong(1)
+
+        val defaultBindingsDelegate =
+            lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+                JniNativeQuicBindings
+            }
+
+        fun defaultBindings(): NativeQuicBindings = defaultBindingsDelegate.value
+
+        fun allocateGeneration(): Long {
+            while (true) {
+                val generation = NEXT_GENERATION.getAndIncrement()
+                if (generation != INVALID_GENERATION) {
+                    return generation
+                }
+            }
+        }
+
+        /**
+         * Determine whether a native callback carries one defined stable status value.
+         *
+         * @param status Integer supplied by the native bridge.
+         * @return Whether [status] belongs to [QuicNativeStatus].
+         */
+        fun isKnownNativeStatus(status: Int): Boolean =
+            status in QuicNativeStatus.CANCELLED..QuicNativeStatus.SUCCESS
+
+        @JvmStatic
+        private external fun nativeCreate(
+            callback: CallbackProxy,
+            generation: Long,
+        ): Long
+
+        @JvmStatic
+        private external fun nativeStart(
+            handle: Long,
+            host: String,
+            port: Int,
+            profile: Int,
+            expectedHostSpkiSha256: ByteArray,
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativeSendStream0(
+            handle: Long,
+            data: ByteArray,
+            fin: Boolean,
+            tag: Long,
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativePromote(handle: Long): Boolean
+
+        @JvmStatic
+        private external fun nativeClose(
+            handle: Long,
+            appCode: Long,
+        )
+
+        @JvmStatic
+        private external fun nativeRelease(handle: Long)
+
+        /**
+         * JNI-backed [NativeQuicBindings], initialized only by the public production constructor.
+         */
+        object JniNativeQuicBindings : NativeQuicBindings {
+            init {
+                System.loadLibrary("artemis-quic")
+            }
+
+            override fun create(
+                callback: CallbackProxy,
+                generation: Long,
+            ): Long = nativeCreate(callback, generation)
+
+            override fun start(
+                handle: Long,
+                host: String,
+                port: Int,
+                profile: Int,
+                expectedHostSpkiSha256: ByteArray,
+            ): Boolean =
+                nativeStart(
+                    handle,
+                    host,
+                    port,
+                    profile,
+                    expectedHostSpkiSha256,
+                )
+
+            override fun sendStream0(
+                handle: Long,
+                data: ByteArray,
+                fin: Boolean,
+                tag: Long,
+            ): Boolean = nativeSendStream0(handle, data, fin, tag)
+
+            override fun promote(handle: Long): Boolean = nativePromote(handle)
+
+            override fun close(
+                handle: Long,
+                appCode: Long,
+            ) {
+                nativeClose(handle, appCode)
+            }
+
+            override fun release(handle: Long) {
+                nativeRelease(handle)
+            }
+        }
+    }
+}
+
+/**
+ * Bounds byte-array payload retained by the callback executor, including its running event.
+ *
+ * @param maximumBytes Maximum outstanding payload bytes.
+ */
+internal class OutstandingByteBudget(
+    private val maximumBytes: Long,
+) {
+    private val outstandingBytes = AtomicLong(0)
+
+    /**
+     * Reserve bytes before an event becomes visible to the executor.
+     *
+     * @param byteCount Nonnegative event payload size.
+     * @return Whether the complete reservation fit.
+     */
+    fun tryReserve(byteCount: Int): Boolean {
+        require(byteCount >= 0) {
+            "byteCount must not be negative"
+        }
+        val requested = byteCount.toLong()
+        while (true) {
+            val current = outstandingBytes.get()
+            if (requested > maximumBytes - current) {
+                return false
+            }
+            if (outstandingBytes.compareAndSet(current, current + requested)) {
+                return true
+            }
+        }
+    }
+
+    /**
+     * Release one successfully reserved event exactly once.
+     *
+     * @param byteCount Original reservation size.
+     */
+    fun release(byteCount: Int) {
+        val remaining = outstandingBytes.addAndGet(-byteCount.toLong())
+        check(remaining >= 0) {
+            "callback byte budget released more than it reserved"
+        }
+    }
+}
+
+/**
+ * Bounds native-owned reliable sends until their send-complete callbacks.
+ *
+ * @param maximumCount Maximum distinct in-flight send tags.
+ * @param maximumBytes Maximum aggregate native-owned payload bytes.
+ */
+private class InFlightSendBudget(
+    private val maximumCount: Int,
+    private val maximumBytes: Int,
+) {
+    private val lock = Any()
+    private val sizesByTag = HashMap<Long, Int>()
+    private var outstandingBytes = 0
+
+    /**
+     * Reserve one unique tag and its complete payload before entering native code.
+     *
+     * @param tag Opaque send tag that must not already be in flight.
+     * @param byteCount Payload bytes retained by native on acceptance.
+     * @return Whether both count and byte bounds admitted the send.
+     */
+    fun tryReserve(
+        tag: Long,
+        byteCount: Int,
+    ): Boolean =
+        synchronized(lock) {
+            if (
+                sizesByTag.containsKey(tag) ||
+                sizesByTag.size >= maximumCount ||
+                byteCount > maximumBytes - outstandingBytes
+            ) {
+                return@synchronized false
+            }
+            sizesByTag[tag] = byteCount
+            outstandingBytes += byteCount
+            true
+        }
+
+    /**
+     * Release one accepted or locally rejected send tag.
+     *
+     * @param tag Opaque send tag.
+     * @return Whether the tag owned a reservation.
+     */
+    fun complete(tag: Long): Boolean =
+        synchronized(lock) {
+            val byteCount = sizesByTag.remove(tag) ?: return@synchronized false
+            outstandingBytes -= byteCount
+            check(outstandingBytes >= 0) {
+                "in-flight send bytes became negative"
+            }
+            true
+        }
+
+    /**
+     * Drop accounting when connection close transfers all remaining cleanup to native rundown.
+     */
+    fun clear() {
+        synchronized(lock) {
+            sizesByTag.clear()
+            outstandingBytes = 0
+        }
+    }
+}
+
+/**
+ * Creates daemon event threads with stable diagnostic names.
+ */
+private class NativeEventThreadFactory : ThreadFactory {
+    private val nextId = AtomicLong(1)
+
+    override fun newThread(runnable: Runnable): Thread =
+        Thread(runnable, "Artemis-QUIC-Event-${nextId.getAndIncrement()}").apply {
+            isDaemon = true
+        }
+}
