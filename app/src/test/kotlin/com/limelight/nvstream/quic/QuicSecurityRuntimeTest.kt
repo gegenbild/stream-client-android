@@ -1,5 +1,6 @@
 package com.limelight.nvstream.quic
 
+import com.limelight.BuildConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
@@ -355,11 +356,11 @@ class QuicSecurityRuntimeTest {
     }
 
     /**
-     * Verifies current routes win, stored routing is a manually overridable fallback, and the
-     * public directory boundary remains bounded, deterministic, and defensively copied.
-     */
+     * Verifies explicit routes win, invitation hints and stored routes are manually overridable,
+     * and the public directory boundary remains bounded, deterministic, and defensively copied.
+    */
     @Test
-    fun currentRouteWinsWithPairedFallbackAndDirectoryApisAreBounded() {
+    fun explicitRouteWinsWithOverridableHintAndPairedFallback() {
         val laterHostId = HOST_ID.clone().also { it[0] = 2 }
         val pairedEndpoint = PairedHostEndpoint(HOST_ID, "PAIRED.EXAMPLE", 48000)
         val directory =
@@ -387,11 +388,19 @@ class QuicSecurityRuntimeTest {
                 PairingSessionStartResult.STARTED,
                 runtime.confirm(
                     snapshot.sessionId,
-                    "ignored.example",
+                    "MANUAL-HINT-OVERRIDE.EXAMPLE",
                     "Artemis".toByteArray(StandardCharsets.UTF_8),
                 ),
             )
-            assertEquals("attacker-hint.example", factory.actors.single().route)
+            assertEquals(
+                "manual-hint-override.example",
+                requireNotNull(runtime.getSnapshot(snapshot.sessionId)).route,
+            )
+            assertEquals(
+                PairingRouteSource.MANUAL,
+                runtime.getSnapshot(snapshot.sessionId)?.routeSource,
+            )
+            assertEquals("manual-hint-override.example", factory.actors.single().route)
             assertEquals(47989, factory.actors.single().port)
             assertTrue(factory.actors.single().authenticateExistingEndpoint)
 
@@ -403,6 +412,17 @@ class QuicSecurityRuntimeTest {
             assertEquals("explicit.example", explicit.route)
             assertEquals(PairingRouteSource.EXPLICIT, explicit.routeSource)
             assertEquals(47989, explicit.port)
+            assertEquals(
+                PairingSessionStartResult.STARTED,
+                runtime.confirm(
+                    explicit.sessionId,
+                    "ignored-explicit-override.example",
+                    "Artemis".toByteArray(StandardCharsets.UTF_8),
+                ),
+            )
+            assertEquals("explicit.example", factory.actors.last().route)
+            assertEquals(47989, factory.actors.last().port)
+            assertTrue(factory.actors.last().authenticateExistingEndpoint)
 
             val fallback = runtime.openInvitation(invitationUri(null))
             assertEquals("paired.example", fallback.route)
@@ -465,6 +485,85 @@ class QuicSecurityRuntimeTest {
         }
         assertThrows(IllegalStateException::class.java) {
             runtime.listPairedHostEndpoints()
+        }
+    }
+
+    /**
+     * Verifies the paired-Host convenience API resolves route and port inside the runtime while
+     * advertising only the currently implemented empty capability set.
+     */
+    @Test
+    fun pairedHostStreamingConvenienceApiUsesCurrentDurableEndpoint() {
+        val endpoint = PairedHostEndpoint(HOST_ID, "CURRENT-ENDPOINT.EXAMPLE", 48017)
+        var capturedRoute = ""
+        var capturedPort = 0
+        var capturedCapabilities = -1L
+        var capturedSoftwareVersion = ""
+        var actorClosed = false
+        val streamingFactory =
+            StreamingSessionActorFactory {
+                routeHost,
+                port,
+                _,
+                capabilityBits,
+                softwareVersionUtf8,
+                _,
+                ->
+                capturedRoute = routeHost
+                capturedPort = port
+                capturedCapabilities = capabilityBits
+                capturedSoftwareVersion =
+                    String(softwareVersionUtf8, StandardCharsets.UTF_8)
+                object : StreamingSessionActor {
+                    override fun start(): Boolean = true
+
+                    override fun sendControlRequest(
+                        messageType: Int,
+                        payload: ByteArray,
+                    ): Long? = null
+
+                    override fun sendPingResponse(
+                        correlationId: Long,
+                        token: ByteArray,
+                    ): Boolean = false
+
+                    override fun finishControlStream(): Boolean = false
+
+                    override fun closeForResourceLimit() {
+                        actorClosed = true
+                    }
+
+                    override fun close() {
+                        actorClosed = true
+                    }
+                }
+            }
+        val runtime =
+            QuicSecurityRuntime.forTest(
+                FakeActorFactory(),
+                endpointDirectory = FakeEndpointDirectory(listOf(endpoint)),
+                hostSecurityBindingLookup = HostSecurityBindingLookup { testBinding() },
+                streamingActorFactory = streamingFactory,
+            )
+        try {
+            val result = runtime.startStreamingSessionForPairedHost(HOST_ID)
+            assertTrue(result is StreamingSessionStartResult.Started)
+            assertEquals("current-endpoint.example", capturedRoute)
+            assertEquals(48017, capturedPort)
+            assertEquals(0L, capturedCapabilities)
+            assertEquals("Artemis/${BuildConfig.VERSION_NAME}", capturedSoftwareVersion)
+            (result as StreamingSessionStartResult.Started).handle.close()
+            assertTrue(actorClosed)
+
+            assertEquals(
+                StreamingSessionStartResult.UnknownHost,
+                runtime.startStreamingSessionForPairedHost(ByteArray(16)),
+            )
+            assertThrows(IllegalArgumentException::class.java) {
+                runtime.startStreamingSessionForPairedHost(ByteArray(15))
+            }
+        } finally {
+            runtime.close()
         }
     }
 

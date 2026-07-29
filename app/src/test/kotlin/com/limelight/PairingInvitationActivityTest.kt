@@ -97,8 +97,14 @@ class PairingInvitationActivityTest {
                 .contains("sunshine.local"),
         )
         assertEquals(
-            View.GONE,
+            View.VISIBLE,
             activity.findViewById<EditText>(R.id.pairing_invitation_manual_route).visibility,
+        )
+        assertTrue(
+            activity
+                .findViewById<EditText>(R.id.pairing_invitation_manual_route)
+                .hint
+                .contains("Optional"),
         )
 
         val state = Bundle()
@@ -384,6 +390,45 @@ class PairingInvitationActivityTest {
     }
 
     /**
+     * Verifies acknowledging successful pairing opens the paired QUIC Host control-probe page.
+     */
+    @Test
+    fun successfulPairingDoneOpensPairedQuicHosts() {
+        assumeTrue(BuildConfig.QUIC_TRANSPORT)
+        val application =
+            ApplicationProvider.getApplicationContext<ArtemisApplication>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairingInvitationReviewActivity::class.java,
+                    PairingReviewContract.errorIntent(
+                        application,
+                        PairingReviewContract.ERROR_INVALID,
+                    ),
+                ).create()
+                .start()
+                .resume()
+        val activity = controller.get()
+        val showSuccess =
+            PairingInvitationReviewActivity::class.java.getDeclaredMethod(
+                "showSuccess",
+                Boolean::class.javaPrimitiveType,
+            )
+        showSuccess.isAccessible = true
+        showSuccess.invoke(activity, false)
+
+        activity.findViewById<Button>(R.id.pairing_invitation_cancel).performClick()
+
+        val nextIntent = Shadows.shadowOf(activity).nextStartedActivity
+        assertEquals(
+            PairedQuicHostsActivity::class.java.name,
+            nextIntent.component?.className,
+        )
+        assertTrue(activity.isFinishing)
+        controller.pause().stop().destroy()
+    }
+
+    /**
      * Verifies only the QUIC flavor resolves the exact VIEW/BROWSABLE protocol prefix.
      */
     @Test
@@ -416,6 +461,15 @@ class PairingInvitationActivityTest {
                 reviewInfo.launchMode,
             )
             assertTrue(reviewInfo.taskAffinity.isNullOrEmpty())
+            val pairedHostsInfo =
+                packageManager.getActivityInfo(
+                    android.content.ComponentName(
+                        context,
+                        PairedQuicHostsActivity::class.java,
+                    ),
+                    0,
+                )
+            assertFalse(pairedHostsInfo.exported)
         } else {
             assertNull(resolved)
         }

@@ -25,7 +25,8 @@ import java.util.Arrays
  * <p>The exported [PairingInvitationActivity] transfers the complete invitation into the
  * process-level [QuicSecurityRuntime] before starting this Activity with only an opaque
  * process-local session identifier. This Activity performs no network work before the user presses
- * Confirm.
+ * Confirm. Invitation hints and stored paired fallback routes remain manually replaceable, while a
+ * trusted explicit in-app route is immutable.
  */
 class PairingInvitationReviewActivity : Activity() {
     private lateinit var runtime: QuicSecurityRuntime
@@ -40,6 +41,7 @@ class PairingInvitationReviewActivity : Activity() {
     private var sessionId: String? = null
     private var subscription: PairingSessionSubscription? = null
     private var terminalPresented = false
+    private var pairingSucceeded = false
 
     /**
      * Consume a new invitation or restore a process-local session subscription.
@@ -102,6 +104,7 @@ class PairingInvitationReviewActivity : Activity() {
         subscription?.close()
         subscription = null
         terminalPresented = false
+        pairingSucceeded = false
         consumeReviewIntent(intent)
         subscribeToSession()
     }
@@ -301,7 +304,10 @@ class PairingInvitationReviewActivity : Activity() {
                     snapshot.route,
                     routeSourceLabel(snapshot.routeSource),
                 )
-            if (snapshot.routeSource == PairingRouteSource.PAIRED_ENDPOINT) {
+            if (
+                snapshot.routeSource == PairingRouteSource.INVITATION_HINT ||
+                snapshot.routeSource == PairingRouteSource.PAIRED_ENDPOINT
+            ) {
                 manualRouteView.setHint(R.string.pairing_invitation_route_optional_hint)
                 manualRouteView.visibility = View.VISIBLE
             } else {
@@ -404,6 +410,7 @@ class PairingInvitationReviewActivity : Activity() {
      */
     private fun showSuccess(recoveredExisting: Boolean) {
         terminalPresented = true
+        pairingSucceeded = true
         statusView.text =
             getString(
                 if (recoveredExisting) {
@@ -422,6 +429,7 @@ class PairingInvitationReviewActivity : Activity() {
      */
     private fun showFailure() {
         terminalPresented = true
+        pairingSucceeded = false
         statusView.text = getString(R.string.pairing_invitation_failed)
         manualRouteView.visibility = View.GONE
         confirmButton.visibility = View.GONE
@@ -435,6 +443,7 @@ class PairingInvitationReviewActivity : Activity() {
      */
     private fun showFatal(messageId: Int) {
         terminalPresented = true
+        pairingSucceeded = false
         statusView.text = getString(messageId)
         manualRouteView.visibility = View.GONE
         confirmButton.visibility = View.GONE
@@ -468,12 +477,16 @@ class PairingInvitationReviewActivity : Activity() {
      * Acknowledge a terminal result and close the Activity.
      */
     private fun dismissAndFinish() {
+        val openPairedHosts = pairingSucceeded
         subscription?.close()
         subscription = null
         sessionId?.let {
             runtime.dismissResult(it)
         }
         sessionId = null
+        if (openPairedHosts) {
+            startActivity(PairedQuicHostsActivity.createIntent(this))
+        }
         finish()
     }
 

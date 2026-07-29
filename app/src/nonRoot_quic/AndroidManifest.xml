@@ -31,5 +31,11 @@
             android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:taskAffinity="" />
+
+        <activity
+            android:name=".PairedQuicHostsActivity"
+            android:exported="false"
+            android:label="@string/paired_quic_hosts_title"
+            android:resizeableActivity="true" />
     </application>
 </manifest>

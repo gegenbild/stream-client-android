@@ -1,0 +1,304 @@
+package com.limelight
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.Looper
+import android.view.LayoutInflater
+import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+
+/**
+ * Displays durable paired QUIC endpoints and runs an authenticated control-channel probe.
+ *
+ * <p>This Activity does not start media streaming. READY means only that protocol-v1 Streaming
+ * admission succeeded and the authenticated control transport accepted one canonical empty PING
+ * request for local queuing.
+ */
+class PairedQuicHostsActivity : AppCompatActivity() {
+    private lateinit var hostContainer: LinearLayout
+    private lateinit var emptyView: TextView
+    private lateinit var loadErrorView: TextView
+    private lateinit var refreshButton: Button
+    private var controller: PairedQuicHostsController? = null
+
+    /**
+     * Inflate the paired Host directory and attach the application-owned QUIC runtime.
+     *
+     * @param savedInstanceState Framework state bundle.
+     */
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_paired_quic_hosts)
+        bindViews()
+
+        if (!BuildConfig.QUIC_TRANSPORT) {
+            showUnavailable()
+            return
+        }
+
+        val runtime =
+            try {
+                (application as ArtemisApplication).quicSecurityRuntime
+            } catch (_: RuntimeException) {
+                showUnavailable()
+                return
+            }
+        controller =
+            PairedQuicHostsController(
+                RuntimePairedQuicHostsGateway(runtime),
+            ) { model ->
+                publishModel(model)
+            }
+        refreshButton.setOnClickListener {
+            controller?.refresh()
+        }
+    }
+
+    /**
+     * Refresh durable endpoints whenever the Activity becomes visible.
+     */
+    override fun onStart() {
+        super.onStart()
+        controller?.refresh()
+    }
+
+    /**
+     * Close every active Streaming handle before the Activity leaves the foreground.
+     */
+    override fun onStop() {
+        controller?.stop()
+        super.onStop()
+    }
+
+    /**
+     * Permanently release the controller.
+     */
+    override fun onDestroy() {
+        controller?.close()
+        controller = null
+        super.onDestroy()
+    }
+
+    /**
+     * Resolve layout views and install non-network navigation handlers.
+     */
+    private fun bindViews() {
+        hostContainer = findViewById(R.id.paired_quic_hosts_container)
+        emptyView = findViewById(R.id.paired_quic_hosts_empty)
+        loadErrorView = findViewById(R.id.paired_quic_hosts_load_error)
+        refreshButton = findViewById(R.id.paired_quic_hosts_refresh)
+        findViewById<Button>(R.id.paired_quic_hosts_close).setOnClickListener {
+            finish()
+        }
+    }
+
+    /**
+     * Publish a controller model on the Android main thread.
+     *
+     * @param model Immutable screen state.
+     */
+    private fun publishModel(model: PairedQuicHostsModel) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            render(model)
+        } else {
+            runOnUiThread {
+                render(model)
+            }
+        }
+    }
+
+    /**
+     * Rebuild Host rows from one immutable controller snapshot.
+     *
+     * @param model Immutable screen state.
+     */
+    private fun render(model: PairedQuicHostsModel) {
+        if (isFinishing || isDestroyed) {
+            return
+        }
+        loadErrorView.visibility =
+            if (model.loadFailed) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        emptyView.visibility =
+            if (!model.loadFailed && model.hosts.isEmpty()) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+
+        hostContainer.removeAllViews()
+        val inflater = LayoutInflater.from(this)
+        for (host in model.hosts) {
+            val row =
+                inflater.inflate(
+                    R.layout.item_paired_quic_host,
+                    hostContainer,
+                    false,
+                )
+            bindHostRow(row, host)
+            hostContainer.addView(row)
+        }
+    }
+
+    /**
+     * Bind one paired Host row and its connection-test action.
+     *
+     * @param row Inflated row root.
+     * @param host Immutable Host presentation model.
+     */
+    private fun bindHostRow(
+        row: View,
+        host: PairedQuicHostModel,
+    ) {
+        row.findViewById<TextView>(R.id.paired_quic_host_id).text =
+            getString(R.string.paired_quic_hosts_host_id, host.hostId)
+        row.findViewById<TextView>(R.id.paired_quic_host_route).text =
+            getString(R.string.paired_quic_hosts_route, host.routeHost)
+        row.findViewById<TextView>(R.id.paired_quic_host_port).text =
+            getString(R.string.paired_quic_hosts_port, host.quicPort)
+        row.findViewById<TextView>(R.id.paired_quic_host_state).text =
+            connectionStateText(host)
+        row.findViewById<TextView>(R.id.paired_quic_host_ping).text =
+            pingStateText(host)
+
+        val testButton =
+            row.findViewById<Button>(R.id.paired_quic_host_test_connection)
+        testButton.isEnabled =
+            host.connectionState != PairedQuicHostConnectionState.STARTING
+        testButton.setText(
+            if (host.connectionState == PairedQuicHostConnectionState.NOT_TESTED) {
+                R.string.paired_quic_hosts_test_connection
+            } else {
+                R.string.paired_quic_hosts_retest_connection
+            },
+        )
+        testButton.setOnClickListener {
+            controller?.testSecureConnection(host.hostId)
+        }
+    }
+
+    /**
+     * Render one stable authenticated connection-test state.
+     *
+     * @param host Host presentation model.
+     * @return Localized status text.
+     */
+    private fun connectionStateText(host: PairedQuicHostModel): String =
+        when (host.connectionState) {
+            PairedQuicHostConnectionState.NOT_TESTED -> {
+                getString(R.string.paired_quic_hosts_state_not_tested)
+            }
+
+            PairedQuicHostConnectionState.STARTING -> {
+                getString(R.string.paired_quic_hosts_state_starting)
+            }
+
+            PairedQuicHostConnectionState.READY -> {
+                getString(R.string.paired_quic_hosts_state_ready)
+            }
+
+            PairedQuicHostConnectionState.FAILED -> {
+                getString(
+                    R.string.paired_quic_hosts_state_failed,
+                    failureText(host),
+                )
+            }
+        }
+
+    /**
+     * Render the local canonical PING queue disposition.
+     *
+     * @param host Host presentation model.
+     * @return Localized probe text.
+     */
+    private fun pingStateText(host: PairedQuicHostModel): String =
+        when (host.pingState) {
+            PairedQuicHostPingState.NOT_SENT -> {
+                getString(
+                    if (host.connectionState == PairedQuicHostConnectionState.READY) {
+                        R.string.paired_quic_hosts_ping_waiting
+                    } else {
+                        R.string.paired_quic_hosts_ping_not_sent
+                    },
+                )
+            }
+
+            PairedQuicHostPingState.ACCEPTED_LOCALLY -> {
+                getString(
+                    R.string.paired_quic_hosts_ping_accepted,
+                    requireNotNull(host.pingCorrelationId),
+                )
+            }
+
+            PairedQuicHostPingState.REJECTED_LOCALLY -> {
+                getString(R.string.paired_quic_hosts_ping_rejected)
+            }
+        }
+
+    /**
+     * Render a stable sanitized failure detail.
+     *
+     * @param host Failed Host model.
+     * @return Localized or sanitized stable detail.
+     */
+    private fun failureText(host: PairedQuicHostModel): String =
+        when (host.failure) {
+            PairedQuicHostFailure.UNKNOWN_HOST -> {
+                getString(R.string.paired_quic_hosts_failure_unknown_host)
+            }
+
+            PairedQuicHostFailure.ALREADY_ACTIVE -> {
+                getString(R.string.paired_quic_hosts_failure_already_active)
+            }
+
+            PairedQuicHostFailure.AT_CAPACITY -> {
+                getString(R.string.paired_quic_hosts_failure_at_capacity)
+            }
+
+            PairedQuicHostFailure.FAILED_TO_START -> {
+                getString(R.string.paired_quic_hosts_failure_start)
+            }
+
+            PairedQuicHostFailure.SESSION_FAILED -> {
+                host.transportFailure?.name
+                    ?: getString(R.string.paired_quic_hosts_failure_session)
+            }
+
+            PairedQuicHostFailure.SESSION_CLOSED -> {
+                getString(R.string.paired_quic_hosts_failure_closed)
+            }
+
+            null -> {
+                getString(R.string.paired_quic_hosts_failure_session)
+            }
+        }
+
+    /**
+     * Render a local runtime-unavailable state.
+     */
+    private fun showUnavailable() {
+        refreshButton.isEnabled = false
+        loadErrorView.setText(R.string.paired_quic_hosts_unavailable)
+        loadErrorView.visibility = View.VISIBLE
+        emptyView.visibility = View.GONE
+    }
+
+    companion object {
+        /**
+         * Build an explicit in-app Intent for the paired QUIC Host directory.
+         *
+         * @param context Launching context.
+         * @return Explicit Activity Intent.
+         */
+        @JvmStatic
+        fun createIntent(context: Context): Intent =
+            Intent(context, PairedQuicHostsActivity::class.java)
+    }
+}

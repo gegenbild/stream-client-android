@@ -76,6 +76,21 @@
         style="?android:attr/borderlessButtonStyle"/>
 
     <ImageButton
+        android:id="@+id/pairedQuicHostsButton"
+        android:layout_width="70dp"
+        android:layout_height="65dp"
+        android:layout_alignParentTop="true"
+        android:layout_toLeftOf="@id/manuallyAddPc"
+        android:layout_toStartOf="@id/manuallyAddPc"
+        android:contentDescription="@string/paired_quic_hosts_pc_view_button"
+        android:cropToPadding="false"
+        android:preferKeepClear="true"
+        android:scaleType="fitXY"
+        android:src="@drawable/ic_lock"
+        android:visibility="gone"
+        style="?android:attr/borderlessButtonStyle" />
+
+    <ImageButton
         android:id="@+id/manuallyAddPc"
         android:layout_width="70dp"
         android:layout_height="65dp"

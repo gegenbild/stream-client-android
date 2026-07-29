@@ -138,6 +138,9 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
     private final static int PAIR_ID_OTP = 21;
     private final static int EDIT_ADDRESSES_ID = 22;
 
+    /**
+     * Inflate the current orientation's PC browser and attach its navigation actions.
+     */
     private void initializeViews() {
         setContentView(R.layout.activity_pc_view);
 
@@ -158,6 +161,7 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
         ImageButton settingsButton = findViewById(R.id.settingsButton);
         ImageButton addComputerButton = findViewById(R.id.manuallyAddPc);
         ImageButton helpButton = findViewById(R.id.helpButton);
+        ImageButton pairedQuicHostsButton = findViewById(R.id.pairedQuicHostsButton);
         ExtendedFloatingActionButton profilesButton = findViewById(R.id.profilesButton);
 
         settingsButton.setOnClickListener(new OnClickListener() {
@@ -179,6 +183,18 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
                 HelpLauncher.launchSetupGuide(PcView.this);
             }
         });
+        if (BuildConfig.QUIC_TRANSPORT) {
+            pairedQuicHostsButton.setVisibility(View.VISIBLE);
+            pairedQuicHostsButton.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    startActivity(PairedQuicHostsActivity.createIntent(PcView.this));
+                }
+            });
+        }
+        else {
+            pairedQuicHostsButton.setVisibility(View.GONE);
+        }
         profilesButton.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {

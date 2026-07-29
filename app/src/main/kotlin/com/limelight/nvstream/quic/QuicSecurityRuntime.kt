@@ -3,7 +3,9 @@ package com.limelight.nvstream.quic
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.limelight.BuildConfig
 import java.io.Closeable
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Arrays
 import java.util.LinkedHashMap
@@ -288,6 +290,52 @@ class QuicSecurityRuntime private constructor(
     }
 
     /**
+     * Start one authenticated Streaming admission from the current durable endpoint for a Host.
+     *
+     * <p>The caller supplies only the cryptographic Host ID. This method resolves the current
+     * route and port inside the runtime immediately before [startStreamingSession], preventing a
+     * UI endpoint snapshot from becoming the connection request. The default capability set is
+     * deliberately empty because this convenience path establishes only the authenticated
+     * protocol-v1 control transport; it does not claim media-stream support.
+     *
+     * @param hostId Exact 16-byte cryptographic Host ID.
+     * @param listener Ordered state and promoted control-data listener on the callback executor.
+     * @return Typed start disposition containing a caller-closeable handle on success.
+     * @throws IllegalArgumentException If [hostId] is not exactly 16 bytes.
+     * @throws IllegalStateException If the process runtime is closed.
+     */
+    @JvmOverloads
+    fun startStreamingSessionForPairedHost(
+        hostId: ByteArray,
+        listener: StreamingSessionListener = StreamingSessionListener {},
+    ): StreamingSessionStartResult {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        ClientProofTranscript.requireLength(hostId, HOST_ID_BYTES, "hostId")
+        val endpoint = loadEndpointForHost(hostId) ?: return StreamingSessionStartResult.UnknownHost
+        val endpointHostId = endpoint.hostId
+        val softwareVersion =
+            "$STREAMING_SOFTWARE_NAME/${BuildConfig.VERSION_NAME}"
+                .toByteArray(StandardCharsets.UTF_8)
+        return try {
+            startStreamingSession(
+                StreamingSessionRequest(
+                    endpointHostId,
+                    endpoint.routeHost,
+                    endpoint.quicPort,
+                    DEFAULT_STREAMING_CAPABILITY_BITS,
+                    softwareVersion,
+                ),
+                listener,
+            )
+        } finally {
+            Arrays.fill(endpointHostId, 0.toByte())
+            Arrays.fill(softwareVersion, 0.toByte())
+        }
+    }
+
+    /**
      * List a bounded deterministic prefix of paired Host reconnect endpoints.
      *
      * <p>Each endpoint contains only the Host ID and canonical routing data needed to construct a
@@ -491,7 +539,7 @@ class QuicSecurityRuntime private constructor(
      *
      * @param sessionId Opaque process-local identifier.
      * @param manualRoute User-entered route required when no route exists, or optional replacement
-     * for a stored paired fallback.
+     * for an invitation hint or stored paired fallback. A trusted explicit route is immutable.
      * @param clientNameUtf8 Canonical UTF-8 client display name.
      * @return Start disposition.
      * @throws IllegalArgumentException If no valid route is available.
@@ -525,7 +573,10 @@ class QuicSecurityRuntime private constructor(
                                 )
                         }
 
-                        existingRoute.source == PairingRouteSource.PAIRED_ENDPOINT &&
+                        (
+                            existingRoute.source == PairingRouteSource.INVITATION_HINT ||
+                                existingRoute.source == PairingRouteSource.PAIRED_ENDPOINT
+                        ) &&
                             manualOverride != null -> {
                             PairingRouteResolver.resolve(null, null, manualOverride)
                                 ?: throw IllegalStateException(
@@ -1081,6 +1132,8 @@ class QuicSecurityRuntime private constructor(
         }
 
         private val LOCALE_ROOT = Locale.ROOT
+        private const val DEFAULT_STREAMING_CAPABILITY_BITS = 0L
+        private const val STREAMING_SOFTWARE_NAME = "Artemis"
         private const val MAXIMUM_SESSIONS = 32
         private const val MAXIMUM_OBSERVERS_PER_SESSION = 8
         private const val TERMINAL_RESULT_MULTIPLIER = 2
