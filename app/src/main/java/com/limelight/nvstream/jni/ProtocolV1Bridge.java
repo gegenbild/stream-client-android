@@ -1,6 +1,7 @@
 package com.limelight.nvstream.jni;
 
 import com.limelight.nvstream.quic.CredentialScheme;
+import com.limelight.nvstream.quic.HostInfoResponse;
 import com.limelight.nvstream.quic.PairingAdmissionResponse;
 import com.limelight.nvstream.quic.StreamingAdmissionResponse;
 
@@ -297,6 +298,28 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Decode one complete successful post-READY GET_HOST_INFO response.
+     *
+     * <p>The shared native codec requires one preface-free frame with the exact GET_HOST_INFO
+     * message type, successful {@code RESPONSE} flags and status, a positive correlation greater
+     * than reserved admission IDs 1 and 2, all ten canonical response fields, and no trailing
+     * bytes.
+     *
+     * @param responseBytes Complete message envelope and payload without a Control Lane preface.
+     * @return Immutable validated Host information including the echoed request correlation.
+     * @throws IllegalArgumentException If the frame, envelope, payload, or any field is invalid.
+     */
+    public static HostInfoResponse decodePostReadyHostInfoResponse(
+            byte[] responseBytes) {
+        HostInfoResponse decoded = nativeDecodePostReadyHostInfoResponse(responseBytes);
+        if (decoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 GET_HOST_INFO decoder returned no result");
+        }
+        return decoded;
+    }
+
+    /**
      * Encode one canonical post-admission Client request on the Streaming Control Lane.
      *
      * <p>The native shared codec validates the exact post-READY Client request allowlist,
@@ -442,6 +465,9 @@ public final class ProtocolV1Bridge {
             byte[] responseBytes);
 
     private static native StreamingAdmissionResponse nativeDecodeStreamingAdmissionResponse(
+            byte[] responseBytes);
+
+    private static native HostInfoResponse nativeDecodePostReadyHostInfoResponse(
             byte[] responseBytes);
 
     private static native byte[] nativeEncodePostReadyControlRequest(

@@ -7,11 +7,16 @@ import static org.junit.Assert.fail;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 
+import com.limelight.nvstream.quic.HostInfoResponse;
+import com.limelight.nvstream.quic.HostSecurityBinding;
+import com.limelight.nvstream.quic.StreamingAdmissionResponse;
+
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 /**
@@ -262,6 +267,61 @@ public final class ProtocolV1BridgeInstrumentedTest {
                         concatenate(tlv(1, token), tlv(2, token))));
     }
 
+    /**
+     * Verifies complete GET_HOST_INFO response decoding and strict envelope ownership.
+     */
+    @Test
+    public void hostInfoResponseDecoderValidatesCompleteFrame() {
+        byte[] frame = hostInfoFrame(0x0102030405060708L);
+        HostInfoResponse response =
+                ProtocolV1Bridge.decodePostReadyHostInfoResponse(frame);
+
+        assertEquals(0x0102030405060708L, response.getCorrelationId());
+        assertArrayEquals(hostId(), response.getHostId());
+        assertEquals("Sunshine 🌞", response.getDisplayName());
+        assertEquals("2026.7.30", response.getSoftwareVersion());
+        assertEquals(47989, response.getConfiguredQuicPort());
+        assertEquals(StreamingAdmissionResponse.CAPABILITY_MASK, response.getCapabilityBits());
+        assertEquals(8, response.getMaximumActiveStreamSessions());
+        assertEquals(3, response.getAvailableStreamSessionSlots());
+        assertEquals(HostSecurityBinding.ACL_PERMISSION_MASK, response.getAclPermissionBits());
+        assertEquals(0x1112131415161718L, response.getAuthorizationGeneration());
+        assertEquals(HostSecurityBinding.VISIBILITY_SHARED, response.getInstanceVisibility());
+
+        Arrays.fill(frame, (byte) 0);
+        assertArrayEquals(hostId(), response.getHostId());
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(null));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(new byte[156]));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(new byte[348]));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(
+                        mutatedHostInfoFrame(4, new byte[]{0x00, 0x02})));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(
+                        mutatedHostInfoFrame(6, new byte[]{0x00, 0x00})));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(
+                        mutatedHostInfoFrame(12, new byte[]{0x00, 0x00, 0x00, 0x01})));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(hostInfoFrame(2)));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(
+                        hostInfoFrame(Long.MIN_VALUE)));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(
+                        mutatedHostInfoFrame(8, new byte[]{0x00, 0x00, 0x00, (byte) 0x98})));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(
+                        Arrays.copyOf(hostInfoFrame(3), 178)));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(
+                        mutatedHostInfoFrame(32, new byte[16])));
+    }
+
     private static byte[] maximumCanonicalPayload(int payloadSize) {
         ByteBuffer payload = ByteBuffer.allocate(payloadSize).order(ByteOrder.BIG_ENDIAN);
         payload.putShort((short) 1);
@@ -298,6 +358,67 @@ public final class ProtocolV1BridgeInstrumentedTest {
         byte[] combined = Arrays.copyOf(first, first.length + second.length);
         System.arraycopy(second, 0, combined, first.length, second.length);
         return combined;
+    }
+
+    private static byte[] hostInfoFrame(long correlationId) {
+        byte[] payload = ByteBuffer.allocate(153)
+                .order(ByteOrder.BIG_ENDIAN)
+                .put(tlv(1, hostId()))
+                .put(tlv(2, "Sunshine 🌞".getBytes(StandardCharsets.UTF_8)))
+                .put(tlv(3, "2026.7.30".getBytes(StandardCharsets.UTF_8)))
+                .put(tlv(4, scalarShort(47989)))
+                .put(tlv(5, scalarLong(0x3f)))
+                .put(tlv(6, scalarInt(8)))
+                .put(tlv(7, scalarInt(3)))
+                .put(tlv(8, scalarLong(0x7f)))
+                .put(tlv(9, scalarLong(0x1112131415161718L)))
+                .put(tlv(10, new byte[]{HostSecurityBinding.VISIBILITY_SHARED}))
+                .array();
+        return ByteBuffer.allocate(24 + payload.length)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putInt(0x53514d31)
+                .putShort((short) ProtocolV1Bridge.MESSAGE_GET_HOST_INFO)
+                .putShort((short) 1)
+                .putInt(payload.length)
+                .putInt(0)
+                .putLong(correlationId)
+                .put(payload)
+                .array();
+    }
+
+    private static byte[] mutatedHostInfoFrame(int offset, byte[] replacement) {
+        byte[] frame = hostInfoFrame(3);
+        System.arraycopy(replacement, 0, frame, offset, replacement.length);
+        return frame;
+    }
+
+    private static byte[] hostId() {
+        byte[] hostId = new byte[16];
+        for (int index = 0; index < hostId.length; ++index) {
+            hostId[index] = (byte) index;
+        }
+        return hostId;
+    }
+
+    private static byte[] scalarShort(int value) {
+        return ByteBuffer.allocate(2)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putShort((short) value)
+                .array();
+    }
+
+    private static byte[] scalarInt(int value) {
+        return ByteBuffer.allocate(4)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putInt(value)
+                .array();
+    }
+
+    private static byte[] scalarLong(long value) {
+        return ByteBuffer.allocate(8)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putLong(value)
+                .array();
     }
 
     private static int unsignedShort(byte[] value, int offset) {

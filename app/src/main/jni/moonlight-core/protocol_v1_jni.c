@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <moonlight/protocol/client_proof.h>
+#include <moonlight/protocol/control.h>
 #include <moonlight/protocol/pairing.h>
 #include <moonlight/protocol/wire.h>
 #include <openssl/sha.h>
@@ -41,6 +42,20 @@
  */
 #define POST_READY_CONTROL_FRAME_MAX                                                           \
     (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX)
+
+/**
+ * @brief Minimum complete preface-free GET_HOST_INFO success response.
+ */
+#define HOST_INFO_RESPONSE_FRAME_MIN                                                            \
+    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
+     MOONLIGHT_PROTOCOL_V1_HOST_INFO_RESPONSE_PAYLOAD_MIN)
+
+/**
+ * @brief Maximum complete preface-free GET_HOST_INFO success response.
+ */
+#define HOST_INFO_RESPONSE_FRAME_MAX                                                            \
+    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
+     MOONLIGHT_PROTOCOL_V1_HOST_INFO_RESPONSE_PAYLOAD_MAX)
 
 /**
  * @brief Maximum raw token carried by a PING request or response.
@@ -1453,6 +1468,147 @@ cleanup:
         (*env)->DeleteLocalRef(env, response_class);
     }
     secure_clear(response_bytes, sizeof(response_bytes));
+    secure_clear(&response, sizeof(response));
+    return output;
+}
+
+/**
+ * @brief Decodes one complete successful post-READY GET_HOST_INFO response frame.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param response_bytes_input Complete preface-free response frame.
+ * @return Immutable Java Host information, or null with an exception pending.
+ */
+JNIEXPORT jobject JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyHostInfoResponse(
+        JNIEnv *env,
+        jclass clazz,
+        jbyteArray response_bytes_input) {
+    uint8_t response_bytes[HOST_INFO_RESPONSE_FRAME_MAX];
+    MoonlightProtocolV1MessageEnvelope envelope;
+    MoonlightProtocolV1HostInfoResponse response;
+    jclass response_class = NULL;
+    jmethodID constructor = NULL;
+    jbyteArray host_id = NULL;
+    jbyteArray display_name = NULL;
+    jbyteArray software_version = NULL;
+    jobject output = NULL;
+    MoonlightProtocolResult result;
+    jsize response_size;
+    (void) clazz;
+    memset(response_bytes, 0, sizeof(response_bytes));
+    memset(&envelope, 0, sizeof(envelope));
+    memset(&response, 0, sizeof(response));
+
+    if (response_bytes_input == NULL) {
+        throw_illegal_argument(env, "GET_HOST_INFO response frame is required");
+        goto cleanup;
+    }
+    response_size = (*env)->GetArrayLength(env, response_bytes_input);
+    if (response_size < (jsize) HOST_INFO_RESPONSE_FRAME_MIN ||
+            response_size > (jsize) HOST_INFO_RESPONSE_FRAME_MAX) {
+        throw_illegal_argument(env, "GET_HOST_INFO response has an unexpected byte count");
+        goto cleanup;
+    }
+    (*env)->GetByteArrayRegion(
+            env,
+            response_bytes_input,
+            0,
+            response_size,
+            (jbyte *) response_bytes);
+    if ((*env)->ExceptionCheck(env)) {
+        goto cleanup;
+    }
+
+    result = MoonlightProtocolV1DecodeMessageEnvelope(
+            response_bytes,
+            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
+            &envelope);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "GET_HOST_INFO response envelope", result);
+        goto cleanup;
+    }
+    if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_HOST_INFO ||
+            envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+            envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+            envelope.correlation_id < (uint64_t) POST_READY_CORRELATION_ID_MIN ||
+            envelope.correlation_id > (uint64_t) INT64_MAX ||
+            envelope.payload_length !=
+                    (uint32_t) response_size - MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+        throw_illegal_argument(
+                env,
+                "GET_HOST_INFO response does not match a post-READY Client request");
+        goto cleanup;
+    }
+
+    result = MoonlightProtocolV1DecodeHostInfoResponse(
+            response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+            envelope.payload_length,
+            &response);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "GET_HOST_INFO response payload", result);
+        goto cleanup;
+    }
+
+    response_class = (*env)->FindClass(
+            env,
+            "com/limelight/nvstream/quic/HostInfoResponse");
+    if (response_class == NULL) {
+        goto cleanup;
+    }
+    constructor = (*env)->GetMethodID(
+            env,
+            response_class,
+            "<init>",
+            "(J[B[B[BIJIIJJI)V");
+    if (constructor == NULL) {
+        goto cleanup;
+    }
+    host_id = create_byte_array(env, response.host_id, sizeof(response.host_id));
+    display_name = create_byte_array(
+            env,
+            response.display_name,
+            response.display_name_size);
+    software_version = create_byte_array(
+            env,
+            response.software_version,
+            response.software_version_size);
+    if (host_id == NULL || display_name == NULL || software_version == NULL) {
+        goto cleanup;
+    }
+    output = (*env)->NewObject(
+            env,
+            response_class,
+            constructor,
+            (jlong) envelope.correlation_id,
+            host_id,
+            display_name,
+            software_version,
+            (jint) response.configured_quic_port,
+            (jlong) response.capability_bits,
+            (jint) response.maximum_active_stream_sessions,
+            (jint) response.available_stream_session_slots,
+            (jlong) response.acl_permission_bits,
+            (jlong) response.authorization_generation,
+            (jint) response.instance_visibility);
+
+cleanup:
+    if (host_id != NULL) {
+        (*env)->DeleteLocalRef(env, host_id);
+    }
+    if (display_name != NULL) {
+        (*env)->DeleteLocalRef(env, display_name);
+    }
+    if (software_version != NULL) {
+        (*env)->DeleteLocalRef(env, software_version);
+    }
+    if (response_class != NULL) {
+        (*env)->DeleteLocalRef(env, response_class);
+    }
+    secure_clear(response_bytes, sizeof(response_bytes));
+    secure_clear(&envelope, sizeof(envelope));
     secure_clear(&response, sizeof(response));
     return output;
 }
