@@ -391,6 +391,33 @@ class NativeQuicTransport internal constructor(
         private var accepting = true
 
         /**
+         * Verify the portable Host leaf certificate synchronously for the MsQuic TLS callback.
+         *
+         * <p>Both JNI arrays transfer to this method and are overwritten before it returns. This
+         * callback deliberately bypasses the event executor: MsQuic requires the certificate
+         * verdict before TLS may continue, while all post-handshake events remain serialized by
+         * [submit].
+         *
+         * @param certificateDer Complete portable DER leaf certificate.
+         * @param expectedSpkiSha256 Exact paired Host SPKI digest.
+         * @return A stable [QuicNativeStatus] certificate verdict.
+         */
+        @Suppress("unused")
+        fun verifyPeerCertificate(
+            certificateDer: ByteArray,
+            expectedSpkiSha256: ByteArray,
+        ): Int =
+            try {
+                HostCertificatePinVerifier.verify(
+                    certificateDer,
+                    expectedSpkiSha256,
+                )
+            } finally {
+                Arrays.fill(certificateDer, 0.toByte())
+                Arrays.fill(expectedSpkiSha256, 0.toByte())
+            }
+
+        /**
          * Submit successful handshake material.
          *
          * @param status Must be [QuicNativeStatus.SUCCESS].

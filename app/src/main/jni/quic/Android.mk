@@ -13,8 +13,6 @@ LOCAL_CPPFLAGS := -std=c++20 -Wall -Wextra -Werror -Wno-missing-braces \
                   -fvisibility=hidden -fvisibility-inlines-hidden
 LOCAL_C_INCLUDES := $(LOCAL_PATH)
 LOCAL_SHARED_LIBRARIES := msquic
-LOCAL_STATIC_LIBRARIES := libcrypto
-LOCAL_LDFLAGS := -Wl,--exclude-libs,ALL
 else
 LOCAL_SRC_FILES := native_quic_unsupported.cpp
 LOCAL_CPPFLAGS := -Wall -Wextra -Werror

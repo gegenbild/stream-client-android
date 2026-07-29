@@ -1,13 +1,13 @@
 /**
  * @file native_quic_security.h
- * @brief Certificate identity helpers for the Artemis QUIC client.
+ * @brief Fixed-size identity and secure-memory helpers for Artemis QUIC.
  */
 
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <span>
 
 namespace artemis::quic {
@@ -23,18 +23,11 @@ namespace artemis::quic {
   using spki_sha256_t = std::array<std::uint8_t, SPKI_SHA256_SIZE>;
 
   /**
-   * @brief Parse exactly one DER certificate and hash its canonical SubjectPublicKeyInfo.
+   * @brief Overwrite a mutable byte range through volatile stores.
    *
-   * The parser rejects empty, oversized, malformed, truncated, and trailing-byte inputs. The
-   * certificate is used only to extract its public-key identity; PKI chain validation is not an
-   * authorization input for the pinned Sunshine protocol.
-   *
-   * @param certificate_der Complete DER encoding of the portable leaf certificate.
-   * @return The SHA-256 SPKI identity, or no value when the input is not one complete certificate.
+   * @param bytes Bytes to erase.
    */
-  std::optional<spki_sha256_t> certificate_spki_sha256(
-    std::span<const std::uint8_t> certificate_der
-  ) noexcept;
+  void secure_erase(std::span<std::uint8_t> bytes) noexcept;
 
   /**
    * @brief Compare two fixed-size identities without a data-dependent early exit.

@@ -312,6 +312,31 @@ class NativeQuicTransportTest {
     }
 
     /**
+     * Verifies the synchronous TLS certificate callback consumes and clears both JNI arrays.
+     */
+    @Test
+    fun certificateVerificationCallbackClearsNativeArrays() {
+        val bindings = FakeNativeQuicBindings()
+        val transport = NativeQuicTransport({}, bindings)
+        val malformedCertificate = byteArrayOf(1, 2, 3)
+        val expectedPin = patternedBytes(32, 7)
+
+        try {
+            assertEquals(
+                QuicNativeStatus.TLS_FAILURE,
+                bindings.callback.verifyPeerCertificate(
+                    malformedCertificate,
+                    expectedPin,
+                ),
+            )
+            assertArrayEquals(ByteArray(3), malformedCertificate)
+            assertArrayEquals(ByteArray(32), expectedPin)
+        } finally {
+            transport.close()
+        }
+    }
+
+    /**
      * Verifies close and its release alias invoke each native lifecycle operation exactly once.
      */
     @Test

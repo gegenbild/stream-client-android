@@ -34,8 +34,6 @@
 #include <utility>
 #include <vector>
 
-#include <openssl/crypto.h>
-
 #include "native_quic_security.h"
 #include "native_quic_send_budget.h"
 
@@ -59,6 +57,7 @@ namespace artemis::quic {
     constexpr std::uint64_t APP_CODE_RESOURCE_LIMIT = 0x1004;  ///< Java callback resource rejection.
     constexpr std::size_t EXPORTER_SIZE = 32;  ///< Protocol-v1 regular exporter size.
     constexpr std::size_t MAX_HOST_BYTES = 1024;  ///< Defensive JNI Host input limit.
+    constexpr std::size_t MAX_CERTIFICATE_BYTES = 64 * 1024;  ///< Portable leaf DER input cap.
     constexpr std::size_t MAX_STREAM_CALLBACK_BYTES = 64 * 1024;  ///< Per-event Control receive cap.
     constexpr std::size_t MAX_NATIVE_HANDLES = 64;  ///< Process-wide Java-owned connection cap.
     constexpr char PAIRING_ALPN[] = "sunshine-pair/1";  ///< Pairing protocol-v1 ALPN.
@@ -101,6 +100,7 @@ namespace artemis::quic {
      * @brief Cached callback method identifiers for one CallbackProxy class.
      */
     struct callback_methods_t {
+      jmethodID verify_certificate {};  ///< `verifyPeerCertificate(byte[], byte[])`.
       jmethodID handshake {};  ///< `onHandshakeComplete(int, byte[], byte[], long)`.
       jmethodID stream_data {};  ///< `onStream0Data(long, byte[], boolean, boolean, long)`.
       jmethodID send_complete {};  ///< `onStream0SendComplete(long, int, long)`.
@@ -121,7 +121,7 @@ namespace artemis::quic {
        */
       ~send_context_t() {
         if (!storage.empty()) {
-          OPENSSL_cleanse(storage.data(), storage.size());
+          secure_erase(storage);
         }
       }
     };
@@ -208,6 +208,55 @@ namespace artemis::quic {
     };
 
     /**
+     * @brief Erase and release one local JNI byte array on every exit path.
+     */
+    class scoped_jbyte_array_t {
+    public:
+      /**
+       * @brief Adopt one local byte-array reference.
+       *
+       * @param env Current JNI environment.
+       * @param array Local array reference to erase and delete.
+       */
+      scoped_jbyte_array_t(JNIEnv *env, jbyteArray array) noexcept:
+          env_ {env},
+          array_ {array} {
+      }
+
+      /**
+       * @brief Clear the Java storage in fixed-size chunks and release its local reference.
+       */
+      ~scoped_jbyte_array_t() {
+        if (!env_ || !array_) {
+          return;
+        }
+        if (env_->ExceptionCheck()) {
+          env_->ExceptionClear();
+        }
+        const jsize length = env_->GetArrayLength(array_);
+        static constexpr std::array<jbyte, 256> zeros {};
+        for (jsize offset = 0; offset < length;) {
+          const jsize chunk =
+            std::min<jsize>(length - offset, static_cast<jsize>(zeros.size()));
+          env_->SetByteArrayRegion(array_, offset, chunk, zeros.data());
+          if (env_->ExceptionCheck()) {
+            env_->ExceptionClear();
+            break;
+          }
+          offset += chunk;
+        }
+        env_->DeleteLocalRef(array_);
+      }
+
+      scoped_jbyte_array_t(const scoped_jbyte_array_t &) = delete;
+      scoped_jbyte_array_t &operator=(const scoped_jbyte_array_t &) = delete;
+
+    private:
+      JNIEnv *env_ {};  ///< Environment owning the local reference.
+      jbyteArray array_ {};  ///< Adopted local array.
+    };
+
+    /**
      * @brief Erase a byte container when leaving its scope.
      *
      * @tparam Container Contiguous container exposing `data()` and `size()`.
@@ -229,7 +278,12 @@ namespace artemis::quic {
        */
       ~cleanse_guard_t() {
         if (!bytes_.empty()) {
-          OPENSSL_cleanse(bytes_.data(), bytes_.size());
+          secure_erase(
+            std::span<std::uint8_t> {
+              bytes_.data(),
+              bytes_.size(),
+            }
+          );
         }
       }
 
@@ -390,8 +444,8 @@ namespace artemis::quic {
           }
           callback_ = nullptr;
         }
-        OPENSSL_cleanse(expected_spki_.data(), expected_spki_.size());
-        OPENSSL_cleanse(peer_spki_.data(), peer_spki_.size());
+        secure_erase(expected_spki_);
+        secure_erase(peer_spki_);
       }
 
       /**
@@ -1068,8 +1122,8 @@ namespace artemis::quic {
           phase_ = phase_e::closed;
         }
         unregister_terminal_handle(registry_handle, this);
-        OPENSSL_cleanse(expected_spki_.data(), expected_spki_.size());
-        OPENSSL_cleanse(peer_spki_.data(), peer_spki_.size());
+        secure_erase(expected_spki_);
+        secure_erase(peer_spki_);
       }
 
       /**
@@ -1087,6 +1141,99 @@ namespace artemis::quic {
           close_status_ = status;
           close_app_code_ = application_code;
         }
+      }
+
+      /**
+       * @brief Ask the platform X.509 provider to verify one exact Host SPKI pin.
+       *
+       * @param certificate_der Complete portable DER leaf supplied by MsQuic.
+       * @return Success, Host identity mismatch, or TLS failure.
+       */
+      std::int32_t dispatch_peer_certificate_validation(
+        std::span<const std::uint8_t> certificate_der
+      ) noexcept {
+        if (
+          certificate_der.empty() ||
+          certificate_der.size() > MAX_CERTIFICATE_BYTES ||
+          certificate_der.size() >
+            static_cast<std::size_t>(std::numeric_limits<jsize>::max())
+        ) {
+          return STATUS_TLS_FAILURE;
+        }
+
+        scoped_jni_env_t scope {vm_};
+        JNIEnv *const env = scope.get();
+        if (!env) {
+          return STATUS_TLS_FAILURE;
+        }
+        jbyteArray certificate_array =
+          env->NewByteArray(static_cast<jsize>(certificate_der.size()));
+        if (!certificate_array || env->ExceptionCheck()) {
+          env->ExceptionClear();
+          env->DeleteLocalRef(certificate_array);
+          return STATUS_TLS_FAILURE;
+        }
+        scoped_jbyte_array_t certificate_guard {env, certificate_array};
+        jbyteArray expected_spki_array =
+          env->NewByteArray(static_cast<jsize>(expected_spki_.size()));
+        if (!expected_spki_array || env->ExceptionCheck()) {
+          env->ExceptionClear();
+          env->DeleteLocalRef(expected_spki_array);
+          return STATUS_TLS_FAILURE;
+        }
+        scoped_jbyte_array_t expected_spki_guard {env, expected_spki_array};
+        env->SetByteArrayRegion(
+          certificate_array,
+          0,
+          static_cast<jsize>(certificate_der.size()),
+          reinterpret_cast<const jbyte *>(certificate_der.data())
+        );
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          return STATUS_TLS_FAILURE;
+        }
+        env->SetByteArrayRegion(
+          expected_spki_array,
+          0,
+          static_cast<jsize>(expected_spki_.size()),
+          reinterpret_cast<const jbyte *>(expected_spki_.data())
+        );
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          return STATUS_TLS_FAILURE;
+        }
+
+        jint verdict = STATUS_TLS_FAILURE;
+        bool callback_failed = false;
+        {
+          std::lock_guard<std::recursive_mutex> callback_lg {callback_lock_};
+          if (closed_dispatched_) {
+            callback_failed = true;
+          } else {
+            verdict =
+              env->CallIntMethod(
+                callback_,
+                methods_.verify_certificate,
+                certificate_array,
+                expected_spki_array
+              );
+            callback_failed = env->ExceptionCheck();
+            if (callback_failed) {
+              env->ExceptionClear();
+            }
+          }
+        }
+        if (callback_failed) {
+          return STATUS_TLS_FAILURE;
+        }
+        if (
+          verdict == STATUS_SUCCESS ||
+          verdict == STATUS_HOST_IDENTITY_MISMATCH ||
+          verdict == STATUS_TLS_FAILURE
+        ) {
+          return verdict;
+        }
+        return STATUS_TLS_FAILURE;
       }
 
       /**
@@ -1306,28 +1453,32 @@ namespace artemis::quic {
           record_failure(STATUS_TLS_FAILURE, APP_CODE_NONE);
           return QUIC_STATUS_CERT_NO_CERT;
         }
-        const auto digest =
-          certificate_spki_sha256(
+        if (portable_certificate->Length > MAX_CERTIFICATE_BYTES) {
+          record_failure(STATUS_TLS_FAILURE, APP_CODE_NONE);
+          return QUIC_STATUS_BAD_CERTIFICATE;
+        }
+        const std::int32_t verdict =
+          dispatch_peer_certificate_validation(
             std::span<const std::uint8_t> {
               portable_certificate->Buffer,
               portable_certificate->Length,
             }
           );
-        if (!digest) {
-          record_failure(STATUS_TLS_FAILURE, APP_CODE_NONE);
-          return QUIC_STATUS_BAD_CERTIFICATE;
-        }
-        if (!constant_time_identity_equal(*digest, expected_spki_)) {
+        if (verdict == STATUS_HOST_IDENTITY_MISMATCH) {
           record_failure(
             STATUS_HOST_IDENTITY_MISMATCH,
             APP_CODE_NONE
           );
           return QUIC_STATUS_BAD_CERTIFICATE;
         }
+        if (verdict != STATUS_SUCCESS) {
+          record_failure(STATUS_TLS_FAILURE, APP_CODE_NONE);
+          return QUIC_STATUS_BAD_CERTIFICATE;
+        }
         {
           std::lock_guard lg {state_lock_};
           if (peer_certificate_verified_) {
-            if (!constant_time_identity_equal(peer_spki_, *digest)) {
+            if (!constant_time_identity_equal(peer_spki_, expected_spki_)) {
               if (close_status_ == STATUS_SUCCESS) {
                 close_status_ = STATUS_PROTOCOL_FAILURE;
                 close_app_code_ = APP_CODE_PROTOCOL_FAILURE;
@@ -1336,7 +1487,7 @@ namespace artemis::quic {
             }
             return QUIC_STATUS_SUCCESS;
           }
-          peer_spki_ = *digest;
+          peer_spki_ = expected_spki_;
           peer_certificate_verified_ = true;
         }
         return QUIC_STATUS_SUCCESS;
@@ -2023,6 +2174,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
     return 0;
   }
   callback_methods_t methods {
+    env->GetMethodID(callback_class, "verifyPeerCertificate", "([B[B)I"),
     env->GetMethodID(callback_class, "onHandshakeComplete", "(I[B[BJ)Z"),
     env->GetMethodID(callback_class, "onStream0Data", "(J[BZZJ)Z"),
     env->GetMethodID(callback_class, "onStream0SendComplete", "(JIJ)Z"),
@@ -2031,6 +2183,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
   env->DeleteLocalRef(callback_class);
   if (
     env->ExceptionCheck() ||
+    !methods.verify_certificate ||
     !methods.handshake ||
     !methods.stream_data ||
     !methods.send_complete ||
