@@ -161,12 +161,13 @@ internal fun interface PairingSessionActorFactory {
 }
 
 /**
- * Process-level owner of Artemis protocol-v1 security services and pairing sessions.
+ * Process-level owner of Artemis protocol-v1 security services and connection sessions.
  *
  * <p>Production creates exactly one instance from `ArtemisApplication`. It exclusively owns the
  * Host binding database, Android Keystore manager, proof signer, bounded proof worker,
- * persistence coordinator, proof scheduler, every parsed invitation, and every Pairing actor.
- * Activities receive only presentation snapshots and opaque process-local session identifiers.
+ * persistence coordinator, both proof-scheduler adapters, every parsed invitation, every Pairing
+ * actor, and every Streaming actor. Activities receive only presentation snapshots and opaque
+ * process-local session identifiers.
  *
  * @param hostSecurityStore Dedicated fail-closed Host binding store.
  * @param credentialManager Android Keystore credential manager.
@@ -174,7 +175,9 @@ internal fun interface PairingSessionActorFactory {
  * @param clientProofWorkQueue Process-wide bounded proof worker.
  * @param pairingPersistence Cross-resource activation coordinator.
  * @param pairingProofScheduler Pairing proof scheduler adapter.
+ * @param streamingProofScheduler Streaming proof scheduler sharing the same bounded worker.
  * @param actorFactory Unstarted Pairing actor factory.
+ * @param streamingSessions Runtime-owned Streaming actor lifecycle manager.
  * @param callbackExecutor Main-thread callback executor in production.
  * @param maximumSessions Maximum retained review plus connecting sessions.
  */
@@ -185,7 +188,9 @@ class QuicSecurityRuntime private constructor(
     private val clientProofWorkQueue: ClientProofWorkQueue?,
     private val pairingPersistence: AndroidPairingSecurityPersistence?,
     private val pairingProofScheduler: ClientProofQueuePairingScheduler?,
+    private val streamingProofScheduler: ClientProofQueueScheduler?,
     private val actorFactory: PairingSessionActorFactory,
+    private val streamingSessions: StreamingSessionRuntime,
     private val callbackExecutor: Executor,
     private val maximumSessions: Int,
 ) : Closeable {
@@ -226,6 +231,29 @@ class QuicSecurityRuntime private constructor(
         require(maximumSessions in 1..MAXIMUM_SESSIONS) {
             "maximumSessions must be between 1 and $MAXIMUM_SESSIONS"
         }
+    }
+
+    /**
+     * Start one authenticated Streaming session from an exact durable Host binding.
+     *
+     * <p>The runtime reserves the cryptographic Host ID before loading the binding. A route is
+     * never accepted as identity, and at most one starting, ready, or closing session may exist
+     * for one Host ID.
+     *
+     * @param request Validated immutable Streaming request.
+     * @param listener Sanitized state listener on the runtime callback executor.
+     * @return Typed start disposition containing a caller-closeable handle on success.
+     * @throws IllegalStateException If the process runtime is closed.
+     */
+    @JvmOverloads
+    fun startStreamingSession(
+        request: StreamingSessionRequest,
+        listener: StreamingSessionListener = StreamingSessionListener {},
+    ): StreamingSessionStartResult {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        return streamingSessions.start(request, listener)
     }
 
     /**
@@ -508,6 +536,7 @@ class QuicSecurityRuntime private constructor(
             sessions.clear()
             terminalResults.clear()
         }
+        var fatalFailure: Throwable? = null
         for (session in ownedSessions) {
             dispatch(session.observers.values.toList(), PairingSessionUpdate.Cancelled)
             session.invitation?.close()
@@ -515,13 +544,33 @@ class QuicSecurityRuntime private constructor(
                 session.actor?.close()
             } catch (failure: Throwable) {
                 if (isFatal(failure)) {
-                    throw failure
+                    fatalFailure = appendRuntimeFailure(fatalFailure, failure)
                 }
             }
             session.observers.clear()
         }
-        clientProofWorkQueue?.close()
-        hostSecurityStore?.close()
+        try {
+            streamingSessions.close()
+        } catch (failure: Throwable) {
+            if (isFatal(failure)) {
+                fatalFailure = appendRuntimeFailure(fatalFailure, failure)
+            }
+        }
+        try {
+            clientProofWorkQueue?.close()
+        } catch (failure: Throwable) {
+            if (isFatal(failure)) {
+                fatalFailure = appendRuntimeFailure(fatalFailure, failure)
+            }
+        }
+        try {
+            hostSecurityStore?.close()
+        } catch (failure: Throwable) {
+            if (isFatal(failure)) {
+                fatalFailure = appendRuntimeFailure(fatalFailure, failure)
+            }
+        }
+        fatalFailure?.let { throw it }
     }
 
     /**
@@ -666,7 +715,8 @@ class QuicSecurityRuntime private constructor(
             val signer = ClientProofSigner(manager)
             val queue = ClientProofWorkQueue(signer)
             val persistence = AndroidPairingSecurityPersistence(store, manager)
-            val proofScheduler = ClientProofQueuePairingScheduler(queue)
+            val pairingProofScheduler = ClientProofQueuePairingScheduler(queue)
+            val streamingProofScheduler = ClientProofQueueScheduler(queue)
             val actorFactory =
                 PairingSessionActorFactory {
                     routeHost,
@@ -680,7 +730,7 @@ class QuicSecurityRuntime private constructor(
                             invitation,
                             clientNameUtf8,
                             persistence,
-                            proofScheduler,
+                            pairingProofScheduler,
                             listener,
                         )
                     object : PairingSessionActor {
@@ -692,21 +742,61 @@ class QuicSecurityRuntime private constructor(
                     }
                 }
             val mainHandler = Handler(Looper.getMainLooper())
-            return QuicSecurityRuntime(
-                store,
-                manager,
-                signer,
-                queue,
-                persistence,
-                proofScheduler,
-                actorFactory,
+            val callbackExecutor =
                 Executor { command ->
                     if (Looper.myLooper() == Looper.getMainLooper()) {
                         command.run()
                     } else {
                         mainHandler.post(command)
                     }
-                },
+                }
+            val streamingActorFactory =
+                StreamingSessionActorFactory {
+                    routeHost,
+                    port,
+                    binding,
+                    capabilityBits,
+                    softwareVersionUtf8,
+                    listener,
+                    ->
+                    val actor =
+                        StreamingQuicConnectionActor(
+                            routeHost,
+                            port,
+                            binding,
+                            capabilityBits,
+                            softwareVersionUtf8,
+                            streamingProofScheduler,
+                            listener,
+                        )
+                    object : StreamingSessionActor {
+                        override fun start(): Boolean = actor.start()
+
+                        override fun close() {
+                            actor.close()
+                        }
+                    }
+                }
+            val streamingSessions =
+                StreamingSessionRuntime(
+                    HostSecurityBindingLookup { hostId ->
+                        store.loadByHostId(hostId)
+                    },
+                    streamingActorFactory,
+                    callbackExecutor,
+                    DEFAULT_MAXIMUM_SESSIONS,
+                )
+            return QuicSecurityRuntime(
+                store,
+                manager,
+                signer,
+                queue,
+                persistence,
+                pairingProofScheduler,
+                streamingProofScheduler,
+                actorFactory,
+                streamingSessions,
+                callbackExecutor,
                 DEFAULT_MAXIMUM_SESSIONS,
             )
         }
@@ -717,14 +807,39 @@ class QuicSecurityRuntime private constructor(
          * @param actorFactory Test actor boundary.
          * @param callbackExecutor Deterministic callback executor.
          * @param maximumSessions Session bound.
+         * @param hostSecurityBindingLookup Test durable binding lookup.
+         * @param streamingActorFactory Test Streaming actor boundary.
          * @return Test runtime.
          */
         internal fun forTest(
             actorFactory: PairingSessionActorFactory,
             callbackExecutor: Executor = Executor { it.run() },
             maximumSessions: Int = DEFAULT_MAXIMUM_SESSIONS,
-        ): QuicSecurityRuntime =
-            QuicSecurityRuntime(
+            hostSecurityBindingLookup: HostSecurityBindingLookup =
+                HostSecurityBindingLookup {
+                    null
+                },
+            streamingActorFactory: StreamingSessionActorFactory =
+                StreamingSessionActorFactory {
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                    ->
+                    throw IllegalStateException("Streaming actor factory is unavailable")
+                },
+        ): QuicSecurityRuntime {
+            val streamingSessions =
+                StreamingSessionRuntime(
+                    hostSecurityBindingLookup,
+                    streamingActorFactory,
+                    callbackExecutor,
+                    maximumSessions,
+                )
+            return QuicSecurityRuntime(
+                null,
                 null,
                 null,
                 null,
@@ -732,9 +847,11 @@ class QuicSecurityRuntime private constructor(
                 null,
                 null,
                 actorFactory,
+                streamingSessions,
                 callbackExecutor,
                 maximumSessions,
             )
+        }
 
         /**
          * Render a 16-byte Host ID in canonical UUID spelling.
@@ -784,3 +901,27 @@ class QuicSecurityRuntime private constructor(
  * @return Whether the runtime must rethrow it.
  */
 private fun isFatal(failure: Throwable): Boolean = failure is VirtualMachineError || failure is ThreadDeath
+
+/**
+ * Retain one fatal runtime-close failure and attach any later failure.
+ *
+ * @param current Previously retained failure.
+ * @param additional Newly observed failure.
+ * @return Retained primary failure.
+ */
+private fun appendRuntimeFailure(
+    current: Throwable?,
+    additional: Throwable,
+): Throwable {
+    if (current == null) {
+        return additional
+    }
+    if (current !== additional) {
+        try {
+            current.addSuppressed(additional)
+        } catch (_: Throwable) {
+            // Failure aggregation must never interrupt remaining runtime cleanup.
+        }
+    }
+    return current
+}
