@@ -50,8 +50,9 @@ public class StartupTest {
 
     @Test
     public void testApplicationStartup() {
-        // Test ArtemisApplication creation and initialization
-        ArtemisApplication app = new ArtemisApplication();
+        // Android attaches the base context before invoking Application.onCreate().
+        ArtemisApplication app = ApplicationProvider.getApplicationContext();
+        assertNotNull("Application base context should be attached", app.getBaseContext());
         app.onCreate();
 
         // Verify ProfilesManager was initialized

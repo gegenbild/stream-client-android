@@ -53,21 +53,14 @@ public class SimpleStartupTest {
 
     @Test
     public void testApplicationOnCreate() {
-        // Test application onCreate which initializes ProfilesManager
-        // After the fix, this should no longer crash
-        try {
-            ArtemisApplication app = new ArtemisApplication();
-            app.onCreate();
+        // Android attaches the base context before invoking Application.onCreate().
+        ArtemisApplication app = ApplicationProvider.getApplicationContext();
+        assertNotNull("Application base context should be attached", app.getBaseContext());
+        app.onCreate();
 
-            // Should now work without crashing
-            ProfilesManager manager = ProfilesManager.getInstance();
-            assertNotNull("ProfilesManager should be initialized", manager);
-            assertNotNull("Profiles list should be initialized", manager.getProfiles());
-
-            LimeLog.info("SUCCESS: Application startup no longer crashes!");
-        } catch (Exception e) {
-            fail("Application onCreate should not crash after fix: " + e.getMessage());
-        }
+        ProfilesManager manager = ProfilesManager.getInstance();
+        assertNotNull("ProfilesManager should be initialized", manager);
+        assertNotNull("Profiles list should be initialized", manager.getProfiles());
     }
 
     @Test
