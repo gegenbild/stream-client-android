@@ -11,8 +11,6 @@ import android.os.Build;
 import android.view.Display;
 import android.widget.Toast;
 
-import androidx.annotation.RequiresApi;
-
 import com.limelight.AppView;
 import com.limelight.Game;
 import com.limelight.LimeLog;
@@ -201,7 +199,6 @@ public class ServerHelper {
         return gameIntent;
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.O)
     public static void doStart(
             Activity parent,
             NvApp app,
@@ -213,7 +210,6 @@ public class ServerHelper {
                 getRememberedTargetDisplay(parent, computer, app, withVDisplay));
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.O)
     public static void doStart(
             Activity parent,
             NvApp app,
