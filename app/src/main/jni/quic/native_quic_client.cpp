@@ -58,7 +58,6 @@ namespace artemis::quic {
     constexpr std::size_t EXPORTER_SIZE = 32;  ///< Protocol-v1 regular exporter size.
     constexpr std::size_t MAX_HOST_BYTES = 1024;  ///< Defensive JNI Host input limit.
     constexpr std::size_t MAX_CERTIFICATE_BYTES = 64 * 1024;  ///< Portable leaf DER input cap.
-    constexpr std::size_t MAX_STREAM_CALLBACK_BYTES = 64 * 1024;  ///< Per-event Control receive cap.
     constexpr std::size_t MAX_NATIVE_HANDLES = 64;  ///< Process-wide Java-owned connection cap.
     constexpr char PAIRING_ALPN[] = "sunshine-pair/1";  ///< Pairing protocol-v1 ALPN.
     constexpr char STREAMING_ALPN[] = "sunshine-stream/1";  ///< Streaming protocol-v1 ALPN.
@@ -645,7 +644,7 @@ namespace artemis::quic {
         std::int64_t tag
       ) noexcept {
         cleanse_guard_t payload_guard {payload};
-        if (payload.size() > MAX_STREAM_SEND_CHUNK_BYTES) {
+        if (!valid_stream_send_chunk_size(payload.size())) {
           return false;
         }
 
@@ -1684,7 +1683,7 @@ namespace artemis::quic {
       receive_result_e handle_receive(decltype(QUIC_STREAM_EVENT {}.RECEIVE) &event) {
         if (
           (event.BufferCount != 0 && !event.Buffers) ||
-          event.TotalBufferLength > MAX_STREAM_CALLBACK_BYTES ||
+          event.TotalBufferLength > MAX_STREAM_RECEIVE_CALLBACK_BYTES ||
           event.TotalBufferLength >
             static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
           event.AbsoluteOffset >
@@ -2322,7 +2321,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendStream0
   const jsize length = env->GetArrayLength(payload);
   if (
     length < 0 ||
-    static_cast<std::size_t>(length) > MAX_STREAM_SEND_CHUNK_BYTES
+    !valid_stream_send_chunk_size(static_cast<std::size_t>(length))
   ) {
     return JNI_FALSE;
   }

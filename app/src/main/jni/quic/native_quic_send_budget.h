@@ -9,12 +9,31 @@
 
 namespace artemis::quic {
 
+  inline constexpr std::size_t MAX_CONTROL_PAYLOAD_BYTES =
+    64 * 1024;  ///< Maximum protocol-v1 Control payload bytes.
+  inline constexpr std::size_t CONTROL_MESSAGE_ENVELOPE_BYTES =
+    24;  ///< Canonical protocol-v1 reliable-message envelope bytes.
+  inline constexpr std::size_t MAX_STREAM_RECEIVE_CALLBACK_BYTES =
+    MAX_CONTROL_PAYLOAD_BYTES;  ///< Maximum bytes copied by one receive callback.
   inline constexpr std::size_t MAX_STREAM_SEND_CHUNK_BYTES =
-    64 * 1024;  ///< Maximum bytes owned by one native stream send.
+    MAX_CONTROL_PAYLOAD_BYTES +
+    CONTROL_MESSAGE_ENVELOPE_BYTES;  ///< Maximum complete Control message bytes.
   inline constexpr std::size_t MAX_OUTSTANDING_STREAM_SENDS =
     64;  ///< Maximum sends concurrently owned by MsQuic.
   inline constexpr std::size_t MAX_OUTSTANDING_STREAM_SEND_BYTES =
     1024 * 1024;  ///< Maximum aggregate bytes concurrently owned by MsQuic.
+
+  /**
+   * @brief Test whether one native send can contain a complete Control message.
+   *
+   * @param bytes Bytes proposed for one stream send.
+   * @return Whether the size fits one maximum-payload message and its canonical envelope.
+   */
+  [[nodiscard]] constexpr bool valid_stream_send_chunk_size(
+    std::size_t bytes
+  ) noexcept {
+    return bytes <= MAX_STREAM_SEND_CHUNK_BYTES;
+  }
 
   /**
    * @brief Non-thread-safe bounded counter for accepted asynchronous sends.

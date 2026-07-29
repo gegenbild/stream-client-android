@@ -754,19 +754,19 @@ class NativeQuicTransportTest {
     }
 
     /**
-     * Verifies outbound Control sends enforce the same 64-KiB per-send boundary without changing
-     * the caller's byte ownership.
+     * Verifies outbound Control sends admit one maximum payload plus its canonical envelope while
+     * rejecting the next byte without changing the caller's ownership.
      */
     @Test
     fun streamSendChunkHasStrictControlBoundary() {
         val bindings = FakeNativeQuicBindings()
         val transport = NativeQuicTransport({}, bindings)
-        val maximum = patternedBytes(64 * 1024, 1)
-        val oversized = patternedBytes(64 * 1024 + 1, 1)
+        val maximum = patternedBytes(65_560, 1)
+        val oversized = patternedBytes(65_561, 1)
         try {
             assertTrue(transport.start(validConfig()))
             assertTrue(transport.sendStream0(maximum, false, 1))
-            assertArrayEquals(patternedBytes(64 * 1024, 1), maximum)
+            assertArrayEquals(patternedBytes(65_560, 1), maximum)
 
             try {
                 transport.sendStream0(oversized, false, 2)
@@ -774,7 +774,7 @@ class NativeQuicTransportTest {
             } catch (_: IllegalArgumentException) {
                 // Expected validation failure before copying or entering native code.
             }
-            assertArrayEquals(patternedBytes(64 * 1024 + 1, 1), oversized)
+            assertArrayEquals(patternedBytes(65_561, 1), oversized)
         } finally {
             transport.close()
         }

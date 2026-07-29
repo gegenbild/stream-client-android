@@ -8,7 +8,10 @@
 #include <cstddef>
 #include <limits>
 
-static_assert(artemis::quic::MAX_STREAM_SEND_CHUNK_BYTES == 64 * 1024);
+static_assert(artemis::quic::MAX_CONTROL_PAYLOAD_BYTES == 64 * 1024);
+static_assert(artemis::quic::CONTROL_MESSAGE_ENVELOPE_BYTES == 24);
+static_assert(artemis::quic::MAX_STREAM_RECEIVE_CALLBACK_BYTES == 65536);
+static_assert(artemis::quic::MAX_STREAM_SEND_CHUNK_BYTES == 65560);
 static_assert(artemis::quic::MAX_OUTSTANDING_STREAM_SENDS == 64);
 static_assert(artemis::quic::MAX_OUTSTANDING_STREAM_SEND_BYTES == 1024 * 1024);
 
@@ -57,6 +60,24 @@ namespace {
       return failure;
     }
     return require(budget.empty(), __LINE__);
+  }
+
+  /**
+   * @brief Verify the complete-message send bound.
+   *
+   * @return Zero on success or a failing source line.
+   */
+  int test_stream_send_chunk_boundary() noexcept {
+    if (
+      const int failure =
+        require(artemis::quic::valid_stream_send_chunk_size(65560), __LINE__)
+    ) {
+      return failure;
+    }
+    return require(
+      !artemis::quic::valid_stream_send_chunk_size(65561),
+      __LINE__
+    );
   }
 
   /**
@@ -135,6 +156,9 @@ namespace {
  * @return Zero when every test passes or a failing source line.
  */
 int main() {
+  if (const int failure = test_stream_send_chunk_boundary()) {
+    return failure;
+  }
   if (const int failure = test_limits()) {
     return failure;
   }

@@ -91,6 +91,10 @@ interface QuicTransport : Closeable {
     /**
      * Send bytes on the protocol-v1 reliable control stream.
      *
+     * <p>One send may contain at most one maximum 65,536-byte Control payload plus its 24-byte
+     * canonical message envelope. This outbound bound does not relax the transport's per-callback
+     * receive limit.
+     *
      * @param data Bytes copied before entering native code.
      * @param fin Whether this send closes the local side of the stream.
      * @param tag Opaque caller tag returned by [QuicTransportEvent.Stream0SendComplete]. It must

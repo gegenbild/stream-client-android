@@ -204,8 +204,8 @@ class NativeQuicTransport internal constructor(
         fin: Boolean,
         tag: Long,
     ): Boolean {
-        require(data.size <= MAX_STREAM_CHUNK_BYTES) {
-            "data exceeds the $MAX_STREAM_CHUNK_BYTES-byte native callback bound"
+        require(data.size <= MAX_STREAM_SEND_BYTES) {
+            "data exceeds the $MAX_STREAM_SEND_BYTES-byte complete Control message bound"
         }
         require(data.isNotEmpty() || fin) {
             "an empty stream send must carry FIN"
@@ -485,7 +485,7 @@ class NativeQuicTransport internal constructor(
             try {
                 if (
                     offset < 0 ||
-                    data.size > MAX_STREAM_CHUNK_BYTES ||
+                    data.size > MAX_STREAM_CALLBACK_BYTES ||
                     (data.isEmpty() && !fin)
                 ) {
                     malformed = true
@@ -702,7 +702,8 @@ class NativeQuicTransport internal constructor(
         const val DEFAULT_EVENT_BYTE_BUDGET = 512 * 1024
         const val MIN_EVENT_BYTE_BUDGET = 64
         const val MAX_EVENT_BYTE_BUDGET = 4 * 1024 * 1024
-        const val MAX_STREAM_CHUNK_BYTES = 64 * 1024
+        const val MAX_STREAM_CALLBACK_BYTES = 64 * 1024
+        const val MAX_STREAM_SEND_BYTES = MAX_STREAM_CALLBACK_BYTES + 24
         const val MAX_IN_FLIGHT_SEND_COUNT = 32
         const val MAX_IN_FLIGHT_SEND_BYTES = 512 * 1024
         const val SHA256_BYTES = 32
