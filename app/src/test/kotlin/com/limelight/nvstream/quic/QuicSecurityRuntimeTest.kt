@@ -537,6 +537,12 @@ class QuicSecurityRuntimeTest {
                         request: SessionReadyRequest,
                     ): Long? = null
 
+                    override fun requestIdr(): Long? = null
+
+                    override fun requestFreshIdr(): Long? = null
+
+                    override fun confirmVideoRecovery(frameId: Long): Boolean = false
+
                     override fun sendPingResponse(
                         correlationId: Long,
                         token: ByteArray,

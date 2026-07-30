@@ -4,14 +4,14 @@
     android:layout_height="match_parent"
     android:background="@android:color/black">
 
-    <View
+    <SurfaceView
         android:id="@+id/direct_display_stream_video"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="@android:color/black"
-        android:visibility="invisible" />
+        android:background="@android:color/black" />
 
     <LinearLayout
+        android:id="@+id/direct_display_stream_overlay"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="top"

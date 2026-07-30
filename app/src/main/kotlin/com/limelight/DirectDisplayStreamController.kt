@@ -1,10 +1,12 @@
 package com.limelight
 
+import com.limelight.nvstream.quic.AcceptedVideoConfiguration
 import com.limelight.nvstream.quic.ProtocolV1FailureStatus
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.nvstream.quic.QuicVideoChroma
 import com.limelight.nvstream.quic.QuicVideoCodec
 import com.limelight.nvstream.quic.QuicVideoDynamicRange
+import com.limelight.nvstream.quic.QuicVideoRepair
 import com.limelight.nvstream.quic.SessionReadyRequest
 import com.limelight.nvstream.quic.StartSessionRequest
 import com.limelight.nvstream.quic.StartSessionResponse
@@ -14,6 +16,8 @@ import com.limelight.nvstream.quic.StreamingSessionHandle
 import com.limelight.nvstream.quic.StreamingSessionListener
 import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
+import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
+import com.limelight.nvstream.quic.video.DirectDisplayVideoSubmitResult
 import java.io.Closeable
 import java.security.MessageDigest
 import java.util.ArrayDeque
@@ -36,10 +40,16 @@ internal enum class DirectDisplayStreamState {
     /** The exact current screen is being proposed in START_SESSION. */
     NEGOTIATING_SESSION,
 
+    /** The accepted Video proposal is being created and started by the platform decoder. */
+    INITIALIZING_DECODER,
+
     /** The accepted packet limits are being confirmed in SESSION_READY. */
     CONFIRMING_SESSION,
 
-    /** SESSION_READY succeeded and the connection is ready for Media DATAGRAMs. */
+    /** SESSION_READY succeeded and the decoder is waiting to release decoded output to Surface. */
+    WAITING_FOR_VIDEO,
+
+    /** MediaCodec released at least one decoded selected-screen frame to the Surface. */
     STREAMING,
 
     /** The attempt failed closed and no runtime handle remains owned. */
@@ -88,6 +98,76 @@ internal enum class DirectDisplayStreamFailure {
 
     /** A typed event violated attempt, generation, or correlation ownership. */
     PROTOCOL_FAILED,
+
+    /** The negotiated H.264 configuration could not initialize the decoder. */
+    VIDEO_DECODER_FAILED,
+
+    /** The bounded Video pipeline rejected a complete access unit. */
+    VIDEO_PIPELINE_FAILED,
+
+    /** No decoded selected-screen frame reached the Surface queue after one fresh-IDR attempt. */
+    VIDEO_START_TIMEOUT,
+}
+
+/**
+ * Schedules one non-inline direct-stream timeout and returns its cancellation owner.
+ *
+ * <p>Implementations must never invoke [action] before [schedule] returns. Closing the returned
+ * owner must be non-blocking, idempotent, and must not invoke [action].
+ */
+internal fun interface DirectDisplayStreamTimeoutScheduler {
+    /**
+     * Schedule one action.
+     *
+     * @param delayMillis Positive delay in milliseconds.
+     * @param action Action invoked at most once after the delay.
+     * @return Cancellation owner, or `null` when the action could not be scheduled.
+     */
+    fun schedule(
+        delayMillis: Long,
+        action: () -> Unit,
+    ): Closeable?
+}
+
+/**
+ * Android-free ownership boundary from the direct-session controller to one decoder pipeline.
+ *
+ * <p>[submitAccessUnit] takes ownership for every return value. Implementations must overwrite a
+ * rejected array before returning and an accepted array after its final codec use.
+ */
+internal interface DirectDisplayVideoConsumer {
+    /**
+     * Largest complete encoded access unit this exact consumer can retain.
+     *
+     * <p>This is the single source for the SESSION_READY receive ceiling.
+     */
+    val maximumAccessUnitBytes: Int
+
+    /**
+     * Freeze the exact accepted Host Video configuration before SESSION_READY is sent.
+     *
+     * @param configuration Strict successful START_SESSION proposal.
+     * @return Exact decoder configuration result.
+     */
+    fun configure(
+        configuration: AcceptedVideoConfiguration,
+    ): DirectDisplayVideoConfigureResult
+
+    /**
+     * Transfer one complete H.264 Annex-B access unit.
+     *
+     * @param accessUnit Independently owned complete access unit.
+     * @param frameId Nonzero protocol frame identifier.
+     * @param keyFrame Whether the frame is independently decodable.
+     * @param codecConfigurationGeneration Exact active configuration generation.
+     * @return Exact bounded admission result.
+     */
+    fun submitAccessUnit(
+        accessUnit: ByteArray,
+        frameId: Long,
+        keyFrame: Boolean,
+        codecConfigurationGeneration: Long,
+    ): DirectDisplayVideoSubmitResult
 }
 
 /**
@@ -107,7 +187,7 @@ internal data class DirectDisplayStreamModel(
     val failure: DirectDisplayStreamFailure? = null,
     val protocolStatus: ProtocolV1FailureStatus? = null,
     val transportFailure: StreamingConnectionFailure? = null,
-    val acceptedVideo: com.limelight.nvstream.quic.AcceptedVideoConfiguration? = null,
+    val acceptedVideo: AcceptedVideoConfiguration? = null,
     val sessionReady: SessionReadyRequest? = null,
 )
 
@@ -213,12 +293,16 @@ internal data class DirectDisplayVideoPreferences(
  * @param gateway Runtime boundary that resolves only durable Host IDs.
  * @param target Minimal picker handoff.
  * @param videoPreferences Validated user Video preferences.
+ * @param videoConsumer Bounded decoder pipeline owned by the Activity.
+ * @param timeoutScheduler Lifecycle-bound scheduler for first-frame recovery and failure.
  * @param onModelChanged Observer for immutable state transitions.
  */
 internal class DirectDisplayStreamController(
     private val gateway: PairedQuicHostsGateway,
     private val target: DirectDisplayLaunchTarget,
     private val videoPreferences: DirectDisplayVideoPreferences,
+    private val videoConsumer: DirectDisplayVideoConsumer,
+    private val timeoutScheduler: DirectDisplayStreamTimeoutScheduler,
     private val onModelChanged: (DirectDisplayStreamModel) -> Unit,
 ) : Closeable {
     private val lock = Any()
@@ -235,12 +319,28 @@ internal class DirectDisplayStreamController(
     private var startCorrelationId: Long? = null
     private var activeStartRequest: StartSessionRequest? = null
     private var deferredStartEvent: StreamingSessionEvent? = null
+    private var decoderConfigurationPending = false
+    private var deferredDecoderConfiguration: AcceptedVideoConfiguration? = null
     private var sessionReadyPending = false
     private var sessionReadyCorrelationId: Long? = null
     private var activeSessionReadyRequest: SessionReadyRequest? = null
     private var deferredSessionReadyEvent: StreamingSessionEvent? = null
+    private var firstFrameWatchdogToken = 0L
+    private var nextFirstFrameWatchdogToken = 1L
+    private var firstFrameWatchdogStage = FirstFrameWatchdogStage.NONE
+    private var firstFrameWatchdogTask: Closeable? = null
     private val deferredHostPings = ArrayDeque<StreamingSessionEvent.HostPingRequest>()
     private var currentModel = DirectDisplayStreamModel(DirectDisplayStreamState.STOPPED)
+
+    init {
+        require(
+            videoConsumer.maximumAccessUnitBytes in
+                SessionReadyRequest.MINIMUM_VIDEO_ACCESS_UNIT_BYTES..
+                SessionReadyRequest.MAXIMUM_VIDEO_ACCESS_UNIT_BYTES,
+        ) {
+            "videoConsumer maximumAccessUnitBytes is outside the protocol range"
+        }
+    }
 
     /**
      * Return the most recent immutable state.
@@ -438,8 +538,16 @@ internal class DirectDisplayStreamController(
             is StreamingSessionEvent.SessionReadyRequestFailed,
             -> handleSessionReadyEvent(eventAttempt, event)
 
+            is StreamingSessionEvent.RequestIdrSucceeded,
+            is StreamingSessionEvent.RequestIdrRequestFailed,
+            -> handleVideoRecoveryEvent(eventAttempt, event)
+
             is StreamingSessionEvent.HostPingRequest -> {
                 handleHostPing(eventAttempt, event)
+            }
+
+            is StreamingSessionEvent.VideoAccessUnit -> {
+                handleVideoAccessUnit(eventAttempt, event)
             }
 
             is StreamingSessionEvent.HostInfoUpdated,
@@ -731,7 +839,7 @@ internal class DirectDisplayStreamController(
                 null
             }
         var handleToClose: StreamingSessionHandle? = null
-        var readySend: ReadySend? = null
+        var decoderConfigure: DecoderConfigure? = null
         var published: DirectDisplayStreamModel? = null
         synchronized(lock) {
             if (!matchesLocked(send.attempt, send.handle, send.generation) ||
@@ -750,7 +858,8 @@ internal class DirectDisplayStreamController(
                 val deferred = deferredStartEvent
                 deferredStartEvent = null
                 if (deferred != null) {
-                    readySend = processStartSessionEventLocked(send.attempt, deferred)
+                    decoderConfigure =
+                        processStartSessionEventLocked(send.attempt, deferred)
                     published = currentModel
                     if (currentModel.state == DirectDisplayStreamState.FAILED) {
                         handleToClose = detachedFailureHandle
@@ -761,7 +870,7 @@ internal class DirectDisplayStreamController(
         }
         closeHandle(handleToClose)
         published?.let(::publishIfCurrent)
-        readySend?.let(::queueSessionReady)
+        decoderConfigure?.let(::queueDecoderConfiguration)
     }
 
     /**
@@ -775,7 +884,7 @@ internal class DirectDisplayStreamController(
         event: StreamingSessionEvent,
     ) {
         var handleToClose: StreamingSessionHandle? = null
-        var readySend: ReadySend? = null
+        var decoderConfigure: DecoderConfigure? = null
         var published: DirectDisplayStreamModel? = null
         synchronized(lock) {
             if (!isCurrentLocked(eventAttempt)) {
@@ -789,7 +898,7 @@ internal class DirectDisplayStreamController(
                 handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
                 published = currentModel
             } else {
-                readySend = processStartSessionEventLocked(eventAttempt, event)
+                decoderConfigure = processStartSessionEventLocked(eventAttempt, event)
                 published = currentModel
                 if (currentModel.state == DirectDisplayStreamState.FAILED) {
                     handleToClose = detachedFailureHandle
@@ -799,20 +908,20 @@ internal class DirectDisplayStreamController(
         }
         closeHandle(handleToClose)
         published?.let(::publishIfCurrent)
-        readySend?.let(::queueSessionReady)
+        decoderConfigure?.let(::queueDecoderConfiguration)
     }
 
     /**
-     * Validate START_SESSION ownership and reserve SESSION_READY.
+     * Validate START_SESSION ownership and reserve decoder initialization.
      *
      * @param eventAttempt Current attempt.
      * @param event Typed START_SESSION success or failure.
-     * @return SESSION_READY send reservation.
+     * @return Exact decoder-configuration reservation.
      */
     private fun processStartSessionEventLocked(
         eventAttempt: Long,
         event: StreamingSessionEvent,
-    ): ReadySend? {
+    ): DecoderConfigure? {
         val generation = readyGeneration
         val correlationId = startCorrelationId
         val request = activeStartRequest
@@ -860,10 +969,10 @@ internal class DirectDisplayStreamController(
                 activeStartRequest = null
                 currentModel =
                     currentModel.copy(
-                        state = DirectDisplayStreamState.CONFIRMING_SESSION,
+                        state = DirectDisplayStreamState.INITIALIZING_DECODER,
                         acceptedVideo = event.response.video,
                     )
-                sessionReadyPending = true
+                decoderConfigurationPending = true
                 activeSessionReadyRequest = readyRequest
                 val currentHandle = handle
                 if (currentHandle == null) {
@@ -871,11 +980,12 @@ internal class DirectDisplayStreamController(
                         failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
                     return null
                 }
-                return ReadySend(
+                return DecoderConfigure(
                     eventAttempt,
                     currentHandle,
                     generation,
                     readyRequest,
+                    event.response.video,
                 )
             }
 
@@ -901,6 +1011,7 @@ internal class DirectDisplayStreamController(
                 response.mediaEpoch,
                 response.maximumCompleteDatagram,
                 response.maximumVideoShard,
+                videoConsumer.maximumAccessUnitBytes,
             )
         } finally {
             Arrays.fill(sessionId, 0.toByte())
@@ -908,7 +1019,64 @@ internal class DirectDisplayStreamController(
     }
 
     /**
-     * Send SESSION_READY and reconcile a coalesced response.
+     * Validate and queue asynchronous platform decoder initialization.
+     *
+     * @param configure Exact decoder-configuration reservation.
+     */
+    private fun queueDecoderConfiguration(configure: DecoderConfigure) {
+        val result =
+            try {
+                videoConsumer.configure(configure.video)
+            } catch (failure: Throwable) {
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    throw failure
+                }
+                DirectDisplayVideoConfigureResult.CLOSED
+            }
+        var handleToClose: StreamingSessionHandle? = null
+        var readySend: ReadySend? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (!matchesLocked(configure.attempt, configure.handle, configure.generation) ||
+                !decoderConfigurationPending ||
+                activeSessionReadyRequest !== configure.request ||
+                currentModel.acceptedVideo !== configure.video ||
+                currentModel.state != DirectDisplayStreamState.INITIALIZING_DECODER
+            ) {
+                return
+            }
+            decoderConfigurationPending = false
+            if (result != DirectDisplayVideoConfigureResult.ACCEPTED) {
+                deferredDecoderConfiguration = null
+                handleToClose =
+                    failLocked(DirectDisplayStreamFailure.VIDEO_DECODER_FAILED)
+                published = currentModel
+            } else {
+                val deferred = deferredDecoderConfiguration
+                deferredDecoderConfiguration = null
+                if (deferred != null) {
+                    readySend =
+                        reserveSessionReadyLocked(
+                            configure.attempt,
+                            configure.handle,
+                            configure.generation,
+                            deferred,
+                        )
+                    published = currentModel
+                    if (currentModel.state == DirectDisplayStreamState.FAILED) {
+                        handleToClose = detachedFailureHandle
+                        detachedFailureHandle = null
+                    }
+                }
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+        readySend?.let(::queueSessionReady)
+    }
+
+    /**
+     * Send SESSION_READY after the platform decoder reported itself running.
      *
      * @param send Exact readiness reservation.
      */
@@ -921,6 +1089,7 @@ internal class DirectDisplayStreamController(
             }
         var handleToClose: StreamingSessionHandle? = null
         var published: DirectDisplayStreamModel? = null
+        var watchdog: FirstFrameWatchdogReservation? = null
         synchronized(lock) {
             if (!matchesLocked(send.attempt, send.handle, send.generation) ||
                 !sessionReadyPending ||
@@ -938,7 +1107,7 @@ internal class DirectDisplayStreamController(
                 val deferred = deferredSessionReadyEvent
                 deferredSessionReadyEvent = null
                 if (deferred != null) {
-                    processSessionReadyEventLocked(deferred)
+                    watchdog = processSessionReadyEventLocked(deferred)
                     published = currentModel
                     if (currentModel.state == DirectDisplayStreamState.FAILED) {
                         handleToClose = detachedFailureHandle
@@ -949,6 +1118,106 @@ internal class DirectDisplayStreamController(
         }
         closeHandle(handleToClose)
         published?.let(::publishIfCurrent)
+        watchdog?.let(::armFirstFrameRecoveryWatchdog)
+    }
+
+    /**
+     * Continue one exact attempt after MediaCodec configure/start has completed.
+     *
+     * <p>A callback racing the return of [DirectDisplayVideoConsumer.configure] is retained once
+     * and reconciled only after that call reports successful admission.
+     *
+     * @param configuration Exact immutable accepted Host Video proposal.
+     */
+    fun onVideoConfigurationReady(configuration: AcceptedVideoConfiguration) {
+        var handleToClose: StreamingSessionHandle? = null
+        var readySend: ReadySend? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (closed ||
+                currentModel.state in
+                setOf(
+                    DirectDisplayStreamState.STOPPED,
+                    DirectDisplayStreamState.FAILED,
+                )
+            ) {
+                return
+            }
+            val currentHandle = handle
+            val generation = readyGeneration
+            if (currentHandle == null ||
+                generation == null ||
+                currentModel.state != DirectDisplayStreamState.INITIALIZING_DECODER ||
+                currentModel.acceptedVideo !== configuration ||
+                activeSessionReadyRequest == null
+            ) {
+                handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                published = currentModel
+            } else if (decoderConfigurationPending) {
+                if (deferredDecoderConfiguration == null) {
+                    deferredDecoderConfiguration = configuration
+                } else {
+                    handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                    published = currentModel
+                }
+            } else {
+                readySend =
+                    reserveSessionReadyLocked(
+                        attempt,
+                        currentHandle,
+                        generation,
+                        configuration,
+                    )
+                published = currentModel
+                if (currentModel.state == DirectDisplayStreamState.FAILED) {
+                    handleToClose = detachedFailureHandle
+                    detachedFailureHandle = null
+                }
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+        readySend?.let(::queueSessionReady)
+    }
+
+    /**
+     * Reserve the sole SESSION_READY send after exact decoder-readiness validation.
+     *
+     * @param eventAttempt Exact current attempt.
+     * @param currentHandle Exact current Streaming handle.
+     * @param generation Exact authenticated generation.
+     * @param configuration Decoder-ready configuration callback value.
+     * @return Readiness send reservation, or `null` after a protocol failure.
+     */
+    private fun reserveSessionReadyLocked(
+        eventAttempt: Long,
+        currentHandle: StreamingSessionHandle,
+        generation: Long,
+        configuration: AcceptedVideoConfiguration,
+    ): ReadySend? {
+        val request = activeSessionReadyRequest
+        if (!isCurrentLocked(eventAttempt) ||
+            handle !== currentHandle ||
+            readyGeneration != generation ||
+            currentModel.state != DirectDisplayStreamState.INITIALIZING_DECODER ||
+            currentModel.acceptedVideo !== configuration ||
+            request == null ||
+            decoderConfigurationPending ||
+            sessionReadyPending ||
+            sessionReadyCorrelationId != null
+        ) {
+            detachedFailureHandle = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+            return null
+        }
+        sessionReadyPending = true
+        currentModel =
+            currentModel.copy(state = DirectDisplayStreamState.CONFIRMING_SESSION)
+        return ReadySend(
+            eventAttempt,
+            currentHandle,
+            generation,
+            request,
+        )
     }
 
     /**
@@ -963,6 +1232,7 @@ internal class DirectDisplayStreamController(
     ) {
         var handleToClose: StreamingSessionHandle? = null
         var published: DirectDisplayStreamModel? = null
+        var watchdog: FirstFrameWatchdogReservation? = null
         synchronized(lock) {
             if (!isCurrentLocked(eventAttempt)) {
                 return
@@ -975,7 +1245,7 @@ internal class DirectDisplayStreamController(
                 handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
                 published = currentModel
             } else {
-                processSessionReadyEventLocked(event)
+                watchdog = processSessionReadyEventLocked(event)
                 published = currentModel
                 if (currentModel.state == DirectDisplayStreamState.FAILED) {
                     handleToClose = detachedFailureHandle
@@ -985,6 +1255,7 @@ internal class DirectDisplayStreamController(
         }
         closeHandle(handleToClose)
         published?.let(::publishIfCurrent)
+        watchdog?.let(::armFirstFrameRecoveryWatchdog)
     }
 
     /**
@@ -992,7 +1263,9 @@ internal class DirectDisplayStreamController(
      *
      * @param event Typed SESSION_READY success or failure.
      */
-    private fun processSessionReadyEventLocked(event: StreamingSessionEvent) {
+    private fun processSessionReadyEventLocked(
+        event: StreamingSessionEvent,
+    ): FirstFrameWatchdogReservation? {
         val generation = readyGeneration
         val correlationId = sessionReadyCorrelationId
         val request = activeSessionReadyRequest
@@ -1000,12 +1273,13 @@ internal class DirectDisplayStreamController(
             generation != null &&
                 correlationId != null &&
                 request != null &&
+                handle != null &&
                 currentModel.state == DirectDisplayStreamState.CONFIRMING_SESSION
         if (!validCommon) {
             detachedFailureHandle = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
-            return
+            return null
         }
-        when (event) {
+        return when (event) {
             is StreamingSessionEvent.SessionReadyRequestFailed -> {
                 if (event.hostId != target.hostId ||
                     event.generation != generation ||
@@ -1021,6 +1295,7 @@ internal class DirectDisplayStreamController(
                             protocolStatus = event.status,
                         )
                 }
+                null
             }
 
             is StreamingSessionEvent.SessionReadySucceeded -> {
@@ -1031,21 +1306,304 @@ internal class DirectDisplayStreamController(
                 ) {
                     detachedFailureHandle =
                         failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
-                    return
+                    return null
                 }
                 sessionReadyCorrelationId = null
                 activeSessionReadyRequest = null
                 currentModel =
                     currentModel.copy(
-                        state = DirectDisplayStreamState.STREAMING,
+                        state = DirectDisplayStreamState.WAITING_FOR_VIDEO,
                         sessionReady = request,
                     )
+                reserveFirstFrameWatchdogLocked()
             }
 
             else -> {
                 detachedFailureHandle = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                null
             }
         }
+    }
+
+    /**
+     * Reserve one first-frame watchdog for the exact current READY attempt.
+     *
+     * @return Exact watchdog reservation, or `null` after an internal ownership failure.
+     */
+    private fun reserveFirstFrameWatchdogLocked(): FirstFrameWatchdogReservation {
+        val currentHandle = checkNotNull(handle)
+        val generation = checkNotNull(readyGeneration)
+        cancelFirstFrameWatchdogLocked()
+        check(nextFirstFrameWatchdogToken in 1 until Long.MAX_VALUE) {
+            "First-frame watchdog token space exhausted"
+        }
+        val token = nextFirstFrameWatchdogToken++
+        firstFrameWatchdogToken = token
+        firstFrameWatchdogStage = FirstFrameWatchdogStage.RECOVERY
+        return FirstFrameWatchdogReservation(
+            attempt,
+            currentHandle,
+            generation,
+            token,
+        )
+    }
+
+    /**
+     * Arm the fresh-IDR recovery deadline after SESSION_READY succeeds.
+     *
+     * @param reservation Exact current first-frame reservation.
+     */
+    private fun armFirstFrameRecoveryWatchdog(
+        reservation: FirstFrameWatchdogReservation,
+    ) {
+        installFirstFrameWatchdog(
+            reservation,
+            FirstFrameWatchdogStage.RECOVERY,
+            FIRST_FRAME_RECOVERY_DELAY_MILLIS,
+        ) {
+            onFirstFrameRecoveryTimeout(reservation)
+        }
+    }
+
+    /**
+     * Request one explicitly fresh IDR, then arm the terminal presentation deadline.
+     *
+     * @param reservation Exact current first-frame reservation.
+     */
+    private fun onFirstFrameRecoveryTimeout(
+        reservation: FirstFrameWatchdogReservation,
+    ) {
+        val currentHandle =
+            synchronized(lock) {
+                if (!matchesFirstFrameWatchdogLocked(
+                        reservation,
+                        FirstFrameWatchdogStage.RECOVERY,
+                    )
+                ) {
+                    null
+                } else {
+                    firstFrameWatchdogTask = null
+                    firstFrameWatchdogStage = FirstFrameWatchdogStage.NONE
+                    handle
+                }
+            } ?: return
+        val accepted =
+            try {
+                currentHandle.requestFreshIdr() != null
+            } catch (failure: Throwable) {
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    throw failure
+                }
+                false
+            }
+        if (!accepted) {
+            failFirstFrameWatchdog(
+                reservation,
+                DirectDisplayStreamFailure.LOCAL_REQUEST_REJECTED,
+            )
+            return
+        }
+
+        val shouldArm =
+            synchronized(lock) {
+                if (!matchesFirstFrameWatchdogLocked(
+                        reservation,
+                        FirstFrameWatchdogStage.NONE,
+                    )
+                ) {
+                    false
+                } else {
+                    firstFrameWatchdogStage = FirstFrameWatchdogStage.TERMINAL
+                    true
+                }
+            }
+        if (!shouldArm) {
+            return
+        }
+        installFirstFrameWatchdog(
+            reservation,
+            FirstFrameWatchdogStage.TERMINAL,
+            FIRST_FRAME_TERMINAL_DELAY_MILLIS,
+        ) {
+            failFirstFrameWatchdog(
+                reservation,
+                DirectDisplayStreamFailure.VIDEO_START_TIMEOUT,
+            )
+        }
+    }
+
+    /**
+     * Schedule and adopt one exact watchdog stage.
+     *
+     * @param reservation Exact current first-frame reservation.
+     * @param stage Expected watchdog stage.
+     * @param delayMillis Positive timeout delay.
+     * @param action Stage action.
+     */
+    private fun installFirstFrameWatchdog(
+        reservation: FirstFrameWatchdogReservation,
+        stage: FirstFrameWatchdogStage,
+        delayMillis: Long,
+        action: () -> Unit,
+    ) {
+        val scheduled =
+            try {
+                timeoutScheduler.schedule(delayMillis, action)
+            } catch (failure: Throwable) {
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    throw failure
+                }
+                null
+            }
+        if (scheduled == null) {
+            failFirstFrameWatchdog(
+                reservation,
+                DirectDisplayStreamFailure.VIDEO_PIPELINE_FAILED,
+            )
+            return
+        }
+        val adopted =
+            synchronized(lock) {
+                if (matchesFirstFrameWatchdogLocked(reservation, stage)) {
+                    firstFrameWatchdogTask = scheduled
+                    true
+                } else {
+                    false
+                }
+            }
+        if (!adopted) {
+            closeScheduledTask(scheduled)
+        }
+    }
+
+    /**
+     * Fail one still-current waiting attempt from its watchdog.
+     *
+     * @param reservation Exact current first-frame reservation.
+     * @param failure Stable timeout or local scheduling failure.
+     */
+    private fun failFirstFrameWatchdog(
+        reservation: FirstFrameWatchdogReservation,
+        failure: DirectDisplayStreamFailure,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (!matchesFirstFrameWatchdogTokenLocked(reservation)) {
+                return
+            }
+            handleToClose = failLocked(failure)
+            published = currentModel
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+    }
+
+    /**
+     * Match one exact watchdog reservation and stage.
+     *
+     * @param reservation Candidate watchdog reservation.
+     * @param stage Required stage.
+     * @return Whether the reservation still owns the waiting attempt.
+     */
+    private fun matchesFirstFrameWatchdogLocked(
+        reservation: FirstFrameWatchdogReservation,
+        stage: FirstFrameWatchdogStage,
+    ): Boolean =
+        matchesFirstFrameWatchdogTokenLocked(reservation) &&
+            firstFrameWatchdogStage == stage
+
+    /**
+     * Match one exact watchdog reservation without constraining its stage.
+     *
+     * @param reservation Candidate watchdog reservation.
+     * @return Whether the reservation still owns the waiting attempt.
+     */
+    private fun matchesFirstFrameWatchdogTokenLocked(
+        reservation: FirstFrameWatchdogReservation,
+    ): Boolean =
+        !closed &&
+            currentModel.state == DirectDisplayStreamState.WAITING_FOR_VIDEO &&
+            attempt == reservation.attempt &&
+            handle === reservation.handle &&
+            readyGeneration == reservation.generation &&
+            firstFrameWatchdogToken == reservation.token
+
+    /**
+     * Validate one typed REQUEST_IDR result for the exact active Stream Session.
+     *
+     * <p>A successful response leaves decoder confirmation outstanding in the actor. Any defined
+     * Host rejection is terminal because none of the legal REQUEST_IDR errors is transient.
+     *
+     * @param eventAttempt Attempt captured by the runtime listener.
+     * @param event Typed REQUEST_IDR success or failure.
+     */
+    private fun handleVideoRecoveryEvent(
+        eventAttempt: Long,
+        event: StreamingSessionEvent,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            val ready = currentModel.sessionReady
+            val current =
+                isCurrentLocked(eventAttempt) &&
+                    ready != null &&
+                    (
+                        currentModel.state == DirectDisplayStreamState.WAITING_FOR_VIDEO ||
+                            currentModel.state == DirectDisplayStreamState.STREAMING
+                    )
+            if (!current) {
+                if (isCurrentLocked(eventAttempt)) {
+                    handleToClose =
+                        failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                    published = currentModel
+                }
+            } else {
+                when (event) {
+                    is StreamingSessionEvent.RequestIdrSucceeded -> {
+                        if (event.hostId != target.hostId ||
+                            event.generation != readyGeneration ||
+                            !event.request.matches(checkNotNull(ready)) ||
+                            event.request.highestCompleteVideoFrame != 0L ||
+                            event.request.preferredRepair != QuicVideoRepair.IDR ||
+                            event.response.selectedRepair != QuicVideoRepair.IDR
+                        ) {
+                            handleToClose =
+                                failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                            published = currentModel
+                        }
+                    }
+
+                    is StreamingSessionEvent.RequestIdrRequestFailed -> {
+                        if (event.hostId != target.hostId ||
+                            event.generation != readyGeneration ||
+                            !event.request.matches(checkNotNull(ready)) ||
+                            event.request.highestCompleteVideoFrame != 0L ||
+                            event.request.preferredRepair != QuicVideoRepair.IDR
+                        ) {
+                            handleToClose =
+                                failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                        } else {
+                            handleToClose =
+                                failLocked(
+                                    DirectDisplayStreamFailure.VIDEO_PIPELINE_FAILED,
+                                    protocolStatus = event.status,
+                                )
+                        }
+                        published = currentModel
+                    }
+
+                    else -> {
+                        handleToClose =
+                            failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                        published = currentModel
+                    }
+                }
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
     }
 
     /**
@@ -1135,6 +1693,253 @@ internal class DirectDisplayStreamController(
     }
 
     /**
+     * Transfer one exact current-generation access unit to the bounded decoder.
+     *
+     * @param eventAttempt Attempt captured by the runtime listener.
+     * @param event Complete native-reassembled H.264 access unit.
+     */
+    private fun handleVideoAccessUnit(
+        eventAttempt: Long,
+        event: StreamingSessionEvent.VideoAccessUnit,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        val maySubmit =
+            synchronized(lock) {
+                val acceptedVideo = currentModel.acceptedVideo
+                if (!isCurrentLocked(eventAttempt) ||
+                    event.hostId != target.hostId ||
+                    event.generation != readyGeneration ||
+                    acceptedVideo == null ||
+                    event.codecConfigurationGeneration !=
+                    acceptedVideo.codecConfigurationGeneration ||
+                    (
+                        currentModel.state != DirectDisplayStreamState.WAITING_FOR_VIDEO &&
+                            currentModel.state != DirectDisplayStreamState.STREAMING
+                    )
+                ) {
+                    if (isCurrentLocked(eventAttempt)) {
+                        handleToClose =
+                            failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                        published = currentModel
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+        if (!maySubmit) {
+            return
+        }
+
+        val accessUnit = event.takeAccessUnit()
+        val result =
+            try {
+                videoConsumer.submitAccessUnit(
+                    accessUnit,
+                    event.frameId,
+                    event.keyFrame,
+                    event.codecConfigurationGeneration,
+                )
+            } catch (failure: Throwable) {
+                Arrays.fill(accessUnit, 0.toByte())
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    throw failure
+                }
+                DirectDisplayVideoSubmitResult.CLOSED
+            }
+        if (result == DirectDisplayVideoSubmitResult.ACCEPTED) {
+            return
+        }
+        if (
+            result == DirectDisplayVideoSubmitResult.OVERFLOW ||
+            result == DirectDisplayVideoSubmitResult.AWAITING_KEY_FRAME ||
+            result == DirectDisplayVideoSubmitResult.STALE_FRAME
+        ) {
+            val recoveryHandle =
+                synchronized(lock) {
+                    if (isCurrentLocked(eventAttempt) &&
+                        event.generation == readyGeneration &&
+                        (
+                            currentModel.state ==
+                                DirectDisplayStreamState.WAITING_FOR_VIDEO ||
+                                currentModel.state ==
+                                DirectDisplayStreamState.STREAMING
+                        )
+                    ) {
+                        handle
+                    } else {
+                        null
+                    }
+                } ?: return
+            val accepted =
+                try {
+                    if (
+                        result == DirectDisplayVideoSubmitResult.OVERFLOW &&
+                        event.keyFrame
+                    ) {
+                        recoveryHandle.requestFreshIdr() != null
+                    } else {
+                        recoveryHandle.requestIdr() != null
+                    }
+                } catch (failure: Throwable) {
+                    if (failure is VirtualMachineError || failure is ThreadDeath) {
+                        throw failure
+                    }
+                    false
+                }
+            if (accepted) {
+                return
+            }
+            synchronized(lock) {
+                if (isCurrentLocked(eventAttempt) &&
+                    event.generation == readyGeneration &&
+                    handle === recoveryHandle
+                ) {
+                    handleToClose =
+                        failLocked(DirectDisplayStreamFailure.LOCAL_REQUEST_REJECTED)
+                    published = currentModel
+                } else {
+                    handleToClose = null
+                    published = null
+                }
+            }
+            closeHandle(handleToClose)
+            published?.let(::publishIfCurrent)
+            return
+        }
+
+        synchronized(lock) {
+            if (isCurrentLocked(eventAttempt) &&
+                event.generation == readyGeneration
+            ) {
+                handleToClose =
+                    failLocked(DirectDisplayStreamFailure.VIDEO_PIPELINE_FAILED)
+                published = currentModel
+            } else {
+                handleToClose = null
+                published = null
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+    }
+
+    /**
+     * Confirm one key frame only after MediaCodec accepted its input buffer.
+     *
+     * <p>A false actor result is the normal outcome for an initial or periodic key frame when no
+     * recovery is outstanding.
+     *
+     * @param frameId Positive protocol-v1 key-frame identifier submitted to MediaCodec.
+     */
+    fun onKeyFrameSubmitted(frameId: Long) {
+        if (frameId !in 1..Int.MAX_VALUE.toLong()) {
+            return
+        }
+        val currentHandle =
+            synchronized(lock) {
+                if (!closed &&
+                    (
+                        currentModel.state == DirectDisplayStreamState.WAITING_FOR_VIDEO ||
+                            currentModel.state == DirectDisplayStreamState.STREAMING
+                    )
+                ) {
+                    handle
+                } else {
+                    null
+                }
+            } ?: return
+        try {
+            currentHandle.confirmVideoRecovery(frameId)
+        } catch (failure: Throwable) {
+            if (failure is VirtualMachineError || failure is ThreadDeath) {
+                throw failure
+            }
+        }
+    }
+
+    /**
+     * Publish STREAMING after MediaCodec successfully releases decoded output to the Surface.
+     *
+     * <p>This is the portable lifecycle gate because Android may omit actual frame-render
+     * callbacks. The stronger [onFirstFrameRendered] signal remains accepted as a fallback.
+     *
+     * @param frameId Nonzero protocol identifier released for Surface presentation.
+     */
+    fun onFirstFrameReleasedToSurface(frameId: Long) {
+        acceptFirstSurfaceFrame(frameId)
+    }
+
+    /**
+     * Accept Android's stronger actual-render callback when the release callback raced or was lost.
+     *
+     * @param frameId Nonzero rendered protocol frame identifier.
+     */
+    fun onFirstFrameRendered(frameId: Long) {
+        acceptFirstSurfaceFrame(frameId)
+    }
+
+    /**
+     * Complete the first-frame lifecycle gate exactly once.
+     *
+     * @param frameId Nonzero released or rendered protocol frame identifier.
+     */
+    private fun acceptFirstSurfaceFrame(frameId: Long) {
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (closed || currentModel.state == DirectDisplayStreamState.STREAMING) {
+                return
+            }
+            if (currentModel.state != DirectDisplayStreamState.WAITING_FOR_VIDEO ||
+                frameId !in 1..Int.MAX_VALUE.toLong()
+            ) {
+                if (currentModel.state != DirectDisplayStreamState.FAILED &&
+                    currentModel.state != DirectDisplayStreamState.STOPPED
+                ) {
+                    handleToClose =
+                        failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                    published = currentModel
+                }
+            } else {
+                cancelFirstFrameWatchdogLocked()
+                currentModel =
+                    currentModel.copy(state = DirectDisplayStreamState.STREAMING)
+                published = currentModel
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+    }
+
+    /**
+     * Fail the current attempt after a terminal local MediaCodec error.
+     */
+    fun onVideoDecoderFailure() {
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (closed ||
+                currentModel.state in
+                setOf(
+                    DirectDisplayStreamState.STOPPED,
+                    DirectDisplayStreamState.FAILED,
+                )
+            ) {
+                return
+            }
+            handleToClose =
+                failLocked(DirectDisplayStreamFailure.VIDEO_DECODER_FAILED)
+            published = currentModel
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+    }
+
+    /**
      * Compare one catalog record with the exact picker ID and immediately clear both copies.
      *
      * @param display Candidate fresh Display.
@@ -1185,6 +1990,7 @@ internal class DirectDisplayStreamController(
      * Clear all per-attempt request ownership and deferred events.
      */
     private fun clearTransactionStateLocked() {
+        cancelFirstFrameWatchdogLocked()
         readyGeneration = null
         catalogRequestPending = false
         catalogCorrelationId = null
@@ -1193,12 +1999,40 @@ internal class DirectDisplayStreamController(
         startCorrelationId = null
         activeStartRequest = null
         deferredStartEvent = null
+        decoderConfigurationPending = false
+        deferredDecoderConfiguration = null
         sessionReadyPending = false
         sessionReadyCorrelationId = null
         activeSessionReadyRequest = null
         deferredSessionReadyEvent = null
         deferredHostPings.clear()
         detachedFailureHandle = null
+    }
+
+    /**
+     * Cancel and invalidate any first-frame timeout owned by the current attempt.
+     */
+    private fun cancelFirstFrameWatchdogLocked() {
+        val scheduled = firstFrameWatchdogTask
+        firstFrameWatchdogTask = null
+        firstFrameWatchdogStage = FirstFrameWatchdogStage.NONE
+        firstFrameWatchdogToken = 0L
+        closeScheduledTask(scheduled)
+    }
+
+    /**
+     * Cancel one scheduler owner without allowing cleanup failures to escape lifecycle code.
+     *
+     * @param scheduled Optional cancellation owner.
+     */
+    private fun closeScheduledTask(scheduled: Closeable?) {
+        try {
+            scheduled?.close()
+        } catch (failure: Throwable) {
+            if (failure is VirtualMachineError || failure is ThreadDeath) {
+                throw failure
+            }
+        }
     }
 
     /**
@@ -1304,6 +2138,23 @@ internal class DirectDisplayStreamController(
     )
 
     /**
+     * Exact asynchronous decoder-configuration reservation.
+     *
+     * @property attempt Current controller attempt.
+     * @property handle Exact READY handle.
+     * @property generation Exact READY generation.
+     * @property request Immutable exact-session readiness request.
+     * @property video Exact accepted H.264 configuration.
+     */
+    private data class DecoderConfigure(
+        val attempt: Long,
+        val handle: StreamingSessionHandle,
+        val generation: Long,
+        val request: SessionReadyRequest,
+        val video: AcceptedVideoConfiguration,
+    )
+
+    /**
      * Exact SESSION_READY send reservation.
      *
      * @property attempt Current controller attempt.
@@ -1319,6 +2170,35 @@ internal class DirectDisplayStreamController(
     )
 
     /**
+     * Exact ownership captured for one two-stage first-frame watchdog.
+     *
+     * @property attempt Current controller attempt.
+     * @property handle Exact READY handle.
+     * @property generation Exact READY generation.
+     * @property token Never-reused watchdog token.
+     */
+    private data class FirstFrameWatchdogReservation(
+        val attempt: Long,
+        val handle: StreamingSessionHandle,
+        val generation: Long,
+        val token: Long,
+    )
+
+    /**
+     * Current first-frame watchdog stage.
+     */
+    private enum class FirstFrameWatchdogStage {
+        /** No timeout is reserved. */
+        NONE,
+
+        /** Waiting to request one fresh Host IDR. */
+        RECOVERY,
+
+        /** Waiting for decoded output to be released to the Surface after fresh-IDR recovery. */
+        TERMINAL,
+    }
+
+    /**
      * Temporary carrier for a handle detached by a locked typed-event processor.
      *
      * <p>Processors return their next send reservation directly, so this field carries the
@@ -1330,6 +2210,11 @@ internal class DirectDisplayStreamController(
         /** Maximum Host PINGs coalesced before synchronous start returns its handle. */
         const val MAXIMUM_DEFERRED_HOST_PINGS = 8
 
+        /** Delay before requesting one fresh IDR when no selected-screen frame is rendered. */
+        const val FIRST_FRAME_RECOVERY_DELAY_MILLIS = 2_000L
+
+        /** Additional delay before failing a still-unrendered stream attempt. */
+        const val FIRST_FRAME_TERMINAL_DELAY_MILLIS = 6_000L
     }
 }
 

@@ -953,6 +953,18 @@ class PairingQuicConnectionActor
             if (event.generation != transport.generation || closeRequested.get()) {
                 return
             }
+            if (
+                event is QuicTransportEvent.VideoAccessUnit ||
+                event is QuicTransportEvent.VideoRecoveryRequired
+            ) {
+                if (!submitActor {
+                        fail(PairingConnectionFailure.PROTOCOL_FAILED, null)
+                    }
+                ) {
+                    cancelOutsideActor()
+                }
+                return
+            }
             val owned =
                 when (event) {
                     is QuicTransportEvent.HandshakeComplete -> {
@@ -977,6 +989,14 @@ class PairingQuicConnectionActor
 
                     is QuicTransportEvent.Closed -> {
                         OwnedTransportEvent.Closed(event.status, event.appCode)
+                    }
+
+                    is QuicTransportEvent.VideoAccessUnit -> {
+                        error("Video event passed the Pairing profile guard")
+                    }
+
+                    is QuicTransportEvent.VideoRecoveryRequired -> {
+                        error("Video recovery event passed the Pairing profile guard")
                     }
                 }
             if (!submitActor {

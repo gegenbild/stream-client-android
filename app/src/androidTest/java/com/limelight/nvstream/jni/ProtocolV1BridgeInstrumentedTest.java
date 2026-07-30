@@ -17,6 +17,9 @@ import com.limelight.nvstream.quic.QuicApplication;
 import com.limelight.nvstream.quic.QuicVideoChroma;
 import com.limelight.nvstream.quic.QuicVideoCodec;
 import com.limelight.nvstream.quic.QuicVideoDynamicRange;
+import com.limelight.nvstream.quic.QuicVideoRepair;
+import com.limelight.nvstream.quic.RequestIdrRequest;
+import com.limelight.nvstream.quic.RequestIdrResponse;
 import com.limelight.nvstream.quic.SessionReadyRequest;
 import com.limelight.nvstream.quic.StartSessionRequest;
 import com.limelight.nvstream.quic.StartSessionResponse;
@@ -571,9 +574,15 @@ public final class ProtocolV1BridgeInstrumentedTest {
                 0x04, 0x03, 0x02, 0x01,
         };
         SessionReadyRequest readyRequest =
-                new SessionReadyRequest(sessionId, 0x11223344L, 1, 1200, 1152);
+                new SessionReadyRequest(
+                        sessionId,
+                        0x11223344L,
+                        1,
+                        1200,
+                        1152,
+                        8 * 1024 * 1024);
         Arrays.fill(sessionId, (byte) 0);
-        byte[] readyPayload = ByteBuffer.allocate(68)
+        byte[] readyPayload = ByteBuffer.allocate(80)
                 .put(tlv(1, new byte[]{
                         0x10, 0x0f, 0x0e, 0x0d,
                         0x0c, 0x0b, 0x0a, 0x09,
@@ -584,6 +593,7 @@ public final class ProtocolV1BridgeInstrumentedTest {
                 .put(tlv(3, scalarInt(1)))
                 .put(tlv(4, scalarShort(1200)))
                 .put(tlv(5, scalarShort(1152)))
+                .put(tlv(6, scalarInt(8 * 1024 * 1024)))
                 .array();
         assertArrayEquals(
                 controlFrame(
@@ -594,6 +604,27 @@ public final class ProtocolV1BridgeInstrumentedTest {
                         readyPayload),
                 ProtocolV1Bridge.encodePostReadySessionReadyRequest(4, readyRequest));
 
+        byte[] idrSessionId = readyRequest.copySessionId();
+        RequestIdrRequest idrRequest =
+                new RequestIdrRequest(
+                        idrSessionId,
+                        0,
+                        QuicVideoRepair.IDR);
+        Arrays.fill(idrSessionId, (byte) 0);
+        byte[] idrPayload = ByteBuffer.allocate(45)
+                .put(tlv(1, readyRequest.copySessionId()))
+                .put(tlv(2, scalarInt(0)))
+                .put(tlv(3, new byte[]{(byte) QuicVideoRepair.IDR.getWireValue()}))
+                .array();
+        assertArrayEquals(
+                controlFrame(
+                        ProtocolV1Bridge.MESSAGE_REQUEST_IDR,
+                        0,
+                        0,
+                        5,
+                        idrPayload),
+                ProtocolV1Bridge.encodePostReadyRequestIdrRequest(5, idrRequest));
+
         expectIllegalArgument(
                 () -> ProtocolV1Bridge.encodePostReadyStartSessionRequest(2, startRequest));
         expectIllegalArgument(
@@ -602,6 +633,10 @@ public final class ProtocolV1BridgeInstrumentedTest {
                 () -> ProtocolV1Bridge.encodePostReadyStartSessionRequest(3, null));
         expectIllegalArgument(
                 () -> ProtocolV1Bridge.encodePostReadySessionReadyRequest(3, null));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyRequestIdrRequest(2, idrRequest));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyRequestIdrRequest(5, null));
     }
 
     /**
@@ -686,6 +721,49 @@ public final class ProtocolV1BridgeInstrumentedTest {
                                 0,
                                 2,
                                 payload)));
+    }
+
+    /**
+     * Verifies successful REQUEST_IDR responses require the exact envelope and repair registry.
+     */
+    @Test
+    public void requestIdrResponseDecodeIsStrict() {
+        byte[] payload =
+                tlv(1, new byte[]{(byte) QuicVideoRepair.IDR.getWireValue()});
+        byte[] frame =
+                controlFrame(
+                        ProtocolV1Bridge.MESSAGE_REQUEST_IDR,
+                        1,
+                        0,
+                        5,
+                        payload);
+
+        RequestIdrResponse response =
+                ProtocolV1Bridge.decodePostReadyRequestIdrResponse(frame);
+        assertEquals(5, response.getCorrelationId());
+        assertEquals(QuicVideoRepair.IDR, response.getSelectedRepair());
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyRequestIdrResponse(null));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyRequestIdrResponse(
+                        Arrays.copyOf(frame, frame.length - 1)));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyRequestIdrResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_REQUEST_IDR,
+                                1,
+                                0,
+                                2,
+                                payload)));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyRequestIdrResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_REQUEST_IDR,
+                                1,
+                                0,
+                                5,
+                                tlv(1, new byte[]{3}))));
     }
 
     private static byte[] maximumCanonicalPayload(int payloadSize) {

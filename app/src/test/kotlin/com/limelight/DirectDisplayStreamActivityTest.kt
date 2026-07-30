@@ -142,6 +142,32 @@ class DirectDisplayStreamActivityTest {
         )
     }
 
+    /**
+     * Verifies delayed decoder and model work from a stopped attempt cannot reach a later one.
+     */
+    @Test
+    fun detachedAttemptGateRejectsDelayedCallbacks() {
+        val oldAttempt = DirectDisplayStreamAttemptGate()
+        val newAttempt = DirectDisplayStreamAttemptGate()
+        val delivered = ArrayList<String>()
+        val delayedOldCallback = {
+            oldAttempt.dispatch {
+                delivered.add("old")
+            }
+        }
+
+        oldAttempt.dispatch {
+            delivered.add("old-before-stop")
+        }
+        oldAttempt.detach()
+        delayedOldCallback()
+        newAttempt.dispatch {
+            delivered.add("new")
+        }
+
+        assertEquals(listOf("old-before-stop", "new"), delivered)
+    }
+
     private companion object {
         const val HOST_ID_TEXT = "01020304-0506-0708-090a-0b0c0d0e0f10"
         val DISPLAY_ID =

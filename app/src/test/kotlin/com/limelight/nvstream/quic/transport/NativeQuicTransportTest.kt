@@ -132,6 +132,8 @@ class NativeQuicTransportTest {
         val releaseFirst = CountDownLatch(1)
         val firstReturned = CountDownLatch(1)
         val firstEvent = AtomicReference<QuicTransportEvent.HandshakeComplete>()
+        val terminal = AtomicReference<QuicTransportEvent.Closed>()
+        val terminalDelivered = CountDownLatch(1)
         val transport =
             NativeQuicTransport(
                 {
@@ -140,6 +142,9 @@ class NativeQuicTransportTest {
                         firstStarted.countDown()
                         releaseFirst.await(5, TimeUnit.SECONDS)
                         firstReturned.countDown()
+                    } else if (it is QuicTransportEvent.Closed) {
+                        terminal.set(it)
+                        terminalDelivered.countDown()
                     }
                 },
                 bindings,
@@ -161,15 +166,38 @@ class NativeQuicTransportTest {
             )
             assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
             assertTrue(bindings.callback.onStream0Data(0, queuedData, false, false, 2))
-            assertFalse(bindings.callback.onStream0Data(3, rejectedData, false, false, 3))
+            val rejectedResult = AtomicReference<Boolean>()
+            val rejectedThread =
+                Thread {
+                    rejectedResult.set(
+                        bindings.callback.onStream0Data(
+                            3,
+                            rejectedData,
+                            false,
+                            false,
+                            3,
+                        ),
+                    )
+                }
+            rejectedThread.start()
 
             assertArrayEquals(ByteArray(3), queuedData)
+            assertTrue(
+                waitUntil {
+                    rejectedThread.state == Thread.State.BLOCKED
+                },
+            )
+            releaseFirst.countDown()
+            rejectedThread.join(5_000)
+            assertFalse(rejectedThread.isAlive)
+            assertFalse(rejectedResult.get())
+            assertTrue(terminalDelivered.await(5, TimeUnit.SECONDS))
+            assertEquals(QuicNativeStatus.TRANSPORT_FAILURE, terminal.get().status)
+            assertEquals(0x1004L, terminal.get().appCode)
             assertArrayEquals(ByteArray(3), rejectedData)
-            transport.close(19)
             assertTrue(bindings.callback.onStream0SendComplete(1, QuicNativeStatus.SUCCESS, 4))
             assertFalse(Thread.currentThread().isInterrupted)
 
-            releaseFirst.countDown()
             assertTrue(firstReturned.await(5, TimeUnit.SECONDS))
             assertTrue(waitUntilCleared { firstEvent.get().copyExporter() })
             assertEquals(1, bindings.closeCalls.get())
@@ -241,10 +269,16 @@ class NativeQuicTransportTest {
     @Test
     fun eventSequenceGapFailsClosed() {
         val bindings = FakeNativeQuicBindings()
-        val deliveries = AtomicInteger()
+        val terminal = AtomicReference<QuicTransportEvent.Closed>()
+        val terminalDelivered = CountDownLatch(1)
         val transport =
             NativeQuicTransport(
-                { deliveries.incrementAndGet() },
+                {
+                    if (it is QuicTransportEvent.Closed) {
+                        terminal.set(it)
+                        terminalDelivered.countDown()
+                    }
+                },
                 bindings,
             )
         val skippedData = byteArrayOf(1, 2, 3)
@@ -263,8 +297,10 @@ class NativeQuicTransportTest {
             )
             assertArrayEquals(ByteArray(32), laterExporter)
             assertArrayEquals(ByteArray(32), laterPeerSpki)
-            Thread.sleep(100)
-            assertEquals(0, deliveries.get())
+            assertTrue(terminalDelivered.await(5, TimeUnit.SECONDS))
+            assertEquals(1L, terminal.get().eventSeq)
+            assertEquals(QuicNativeStatus.PROTOCOL_FAILURE, terminal.get().status)
+            assertEquals(0x1001L, terminal.get().appCode)
             assertEquals(1, bindings.closeCalls.get())
             assertEquals(1, bindings.releaseCalls.get())
             assertEquals(0x1001L, bindings.lastCloseCode)
@@ -414,6 +450,72 @@ class NativeQuicTransportTest {
     }
 
     /**
+     * Verifies a protocol failure racing a native terminal callback cannot publish a second
+     * synthetic terminal event.
+     */
+    @Test
+    fun nativeAndSyntheticTerminalRacePublishesExactlyOneClosedEvent() {
+        val bindings = FakeNativeQuicBindings()
+        val nativeTerminalEntered = CountDownLatch(1)
+        val releaseNativeTerminal = CountDownLatch(1)
+        val closedEvents = AtomicInteger()
+        val transport =
+            NativeQuicTransport(
+                {
+                    if (it is QuicTransportEvent.Closed) {
+                        closedEvents.incrementAndGet()
+                        nativeTerminalEntered.countDown()
+                        releaseNativeTerminal.await(5, TimeUnit.SECONDS)
+                    }
+                },
+                bindings,
+            )
+        val malformedExporter = patternedBytes(31, 1)
+        val peerSpki = patternedBytes(32, 33)
+        try {
+            assertTrue(transport.start(validConfig()))
+            assertTrue(
+                bindings.callback.onClosed(
+                    QuicNativeStatus.TRANSPORT_FAILURE,
+                    77,
+                    1,
+                ),
+            )
+            assertTrue(nativeTerminalEntered.await(5, TimeUnit.SECONDS))
+
+            val failureReturned = CountDownLatch(1)
+            val failureResult = AtomicReference<Boolean>()
+            val failureThread =
+                Thread {
+                    failureResult.set(
+                        bindings.callback.onHandshakeComplete(
+                            QuicNativeStatus.SUCCESS,
+                            malformedExporter,
+                            peerSpki,
+                            2,
+                        ),
+                    )
+                    failureReturned.countDown()
+                }
+            failureThread.start()
+            assertTrue(failureReturned.await(5, TimeUnit.SECONDS))
+            releaseNativeTerminal.countDown()
+            failureThread.join(5_000)
+            assertFalse(failureThread.isAlive)
+            assertFalse(failureResult.get())
+
+            assertArrayEquals(ByteArray(31), malformedExporter)
+            assertArrayEquals(ByteArray(32), peerSpki)
+            assertEquals(1, closedEvents.get())
+            assertEquals(1, bindings.closeCalls.get())
+            assertEquals(1, bindings.releaseCalls.get())
+        } finally {
+            releaseNativeTerminal.countDown()
+            transport.close()
+        }
+    }
+
+    /**
      * Verifies native release still runs if native close reports a non-fatal failure.
      */
     @Test
@@ -472,13 +574,20 @@ class NativeQuicTransportTest {
         val callbackCount = AtomicInteger()
         val firstStarted = CountDownLatch(1)
         val allowFailure = CountDownLatch(1)
+        val terminal = AtomicReference<QuicTransportEvent.Closed>()
+        val terminalDelivered = CountDownLatch(1)
         val transport =
             NativeQuicTransport(
                 {
-                    callbackCount.incrementAndGet()
-                    firstStarted.countDown()
-                    allowFailure.await(5, TimeUnit.SECONDS)
-                    throw IllegalStateException("actor failed")
+                    if (callbackCount.incrementAndGet() == 1) {
+                        firstStarted.countDown()
+                        allowFailure.await(5, TimeUnit.SECONDS)
+                        throw IllegalStateException("actor failed")
+                    }
+                    if (it is QuicTransportEvent.Closed) {
+                        terminal.set(it)
+                        terminalDelivered.countDown()
+                    }
                 },
                 bindings,
                 eventQueueCapacity = 1,
@@ -509,7 +618,11 @@ class NativeQuicTransportTest {
             assertArrayEquals(ByteArray(4), queuedData)
 
             allowFailure.countDown()
+            assertTrue(terminalDelivered.await(5, TimeUnit.SECONDS))
             assertTrue(bindings.releaseCompleted.await(5, TimeUnit.SECONDS))
+            assertEquals(3L, terminal.get().eventSeq)
+            assertEquals(QuicNativeStatus.TRANSPORT_FAILURE, terminal.get().status)
+            assertEquals(0x1004L, terminal.get().appCode)
             assertEquals(1, bindings.closeCalls.get())
             assertEquals(1, bindings.releaseCalls.get())
             assertEquals(0x1004L, bindings.lastCloseCode)
@@ -524,8 +637,7 @@ class NativeQuicTransportTest {
             )
             assertArrayEquals(ByteArray(32), lateExporter)
             assertArrayEquals(ByteArray(32), latePeerSpki)
-            Thread.sleep(100)
-            assertEquals(1, callbackCount.get())
+            assertEquals(2, callbackCount.get())
 
             transport.close()
             transport.release()
@@ -608,7 +720,9 @@ class NativeQuicTransportTest {
         val firstStarted = CountDownLatch(1)
         val releaseFirst = CountDownLatch(1)
         val firstReturned = CountDownLatch(1)
+        val terminalDelivered = CountDownLatch(1)
         val firstEvent = AtomicReference<QuicTransportEvent.Stream0Data>()
+        val terminal = AtomicReference<QuicTransportEvent.Closed>()
         val transport =
             NativeQuicTransport(
                 {
@@ -617,6 +731,9 @@ class NativeQuicTransportTest {
                         firstStarted.countDown()
                         releaseFirst.await(5, TimeUnit.SECONDS)
                         firstReturned.countDown()
+                    } else if (it is QuicTransportEvent.Closed) {
+                        terminal.set(it)
+                        terminalDelivered.countDown()
                     }
                 },
                 bindings,
@@ -638,23 +755,39 @@ class NativeQuicTransportTest {
             )
             assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
 
-            assertFalse(
-                bindings.callback.onStream0Data(
-                    64,
-                    rejectedBytes,
-                    false,
-                    false,
-                    2,
-                ),
-            )
+            val callbackResult = AtomicReference<Boolean>()
+            val callbackThread =
+                Thread {
+                    callbackResult.set(
+                        bindings.callback.onStream0Data(
+                            64,
+                            rejectedBytes,
+                            false,
+                            false,
+                            2,
+                        ),
+                    )
+                }
+            callbackThread.start()
             assertArrayEquals(ByteArray(64), runningBytes)
+            assertTrue(
+                waitUntil {
+                    callbackThread.state == Thread.State.BLOCKED
+                },
+            )
+            releaseFirst.countDown()
+            callbackThread.join(5_000)
+            assertFalse(callbackThread.isAlive)
+            assertFalse(callbackResult.get())
+            assertTrue(terminalDelivered.await(5, TimeUnit.SECONDS))
+            assertEquals(QuicNativeStatus.TRANSPORT_FAILURE, terminal.get().status)
+            assertEquals(0x1004L, terminal.get().appCode)
             assertArrayEquals(ByteArray(1), rejectedBytes)
             assertTrue(bindings.releaseCompleted.await(5, TimeUnit.SECONDS))
             assertEquals(1, bindings.closeCalls.get())
             assertEquals(1, bindings.releaseCalls.get())
             assertEquals(0x1004L, bindings.lastCloseCode)
 
-            releaseFirst.countDown()
             assertTrue(firstReturned.await(5, TimeUnit.SECONDS))
             assertTrue(waitUntilCleared { firstEvent.get().copyData() })
         } finally {
@@ -867,6 +1000,454 @@ class NativeQuicTransportTest {
         }
     }
 
+    /**
+     * Verifies exact SESSION_READY H.264 values cross the testable native boundary only while the
+     * connection generation is live.
+     */
+    @Test
+    fun h264ReceiverConfigurationIsValidatedAndForwarded() {
+        val bindings = FakeNativeQuicBindings()
+        val transport = NativeQuicTransport({}, bindings)
+        val config =
+            H264VideoReceiveConfig(
+                sessionWireId = 0xffff_ffffL,
+                mediaEpoch = 1,
+                completeDatagram = 552,
+                videoShard = 512,
+                codecConfigurationGeneration = 0xffff_ffffL,
+                maximumVideoAccessUnitBytes = VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+            )
+        try {
+            assertFalse(transport.configureH264VideoReceiver(config))
+            assertTrue(transport.start(validConfig()))
+            assertFalse(transport.configureH264VideoReceiver(config))
+            assertTrue(transport.promote())
+            assertTrue(transport.configureH264VideoReceiver(config))
+            assertEquals(config, bindings.lastVideoConfig)
+        } finally {
+            transport.close()
+        }
+        assertFalse(transport.configureH264VideoReceiver(config))
+    }
+
+    /**
+     * Verifies standalone H.264 receive configuration rejects every packet-fit boundary error.
+     */
+    @Test
+    fun h264ReceiverConfigurationRejectsInvalidLimits() {
+        fun rejects(create: () -> Unit): Boolean =
+            try {
+                create()
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+
+        assertTrue(
+            rejects {
+                H264VideoReceiveConfig(
+                    0,
+                    1,
+                    552,
+                    512,
+                    1,
+                    VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                )
+            },
+        )
+        assertTrue(
+            rejects {
+                H264VideoReceiveConfig(
+                    1,
+                    0,
+                    552,
+                    512,
+                    1,
+                    VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                )
+            },
+        )
+        assertTrue(
+            rejects {
+                H264VideoReceiveConfig(
+                    1,
+                    1,
+                    551,
+                    512,
+                    1,
+                    VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                )
+            },
+        )
+        assertTrue(
+            rejects {
+                H264VideoReceiveConfig(
+                    1,
+                    1,
+                    552,
+                    513,
+                    1,
+                    VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                )
+            },
+        )
+        assertTrue(
+            rejects {
+                H264VideoReceiveConfig(
+                    1,
+                    1,
+                    552,
+                    528,
+                    1,
+                    VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                )
+            },
+        )
+        assertTrue(
+            rejects {
+                H264VideoReceiveConfig(
+                    1,
+                    1,
+                    552,
+                    512,
+                    0,
+                    VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                )
+            },
+        )
+        assertTrue(
+            rejects {
+                H264VideoReceiveConfig(
+                    1,
+                    1,
+                    552,
+                    512,
+                    1,
+                    VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES - 1,
+                )
+            },
+        )
+        assertTrue(
+            rejects {
+                H264VideoReceiveConfig(
+                    1,
+                    1,
+                    552,
+                    512,
+                    1,
+                    VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES + 1,
+                )
+            },
+        )
+    }
+
+    /**
+     * Verifies stable native recovery reasons are serialized and an undefined reason produces the
+     * sole protocol terminal event.
+     */
+    @Test
+    fun videoRecoveryReasonsAreMappedAndUndefinedValueFailsClosed() {
+        val bindings = FakeNativeQuicBindings()
+        val recoveries = Collections.synchronizedList(mutableListOf<QuicVideoRecoveryReason>())
+        val recoveryDelivered = CountDownLatch(4)
+        val terminal = AtomicReference<QuicTransportEvent.Closed>()
+        val terminalDelivered = CountDownLatch(1)
+        val transport =
+            NativeQuicTransport(
+                {
+                    when (it) {
+                        is QuicTransportEvent.VideoRecoveryRequired -> {
+                            recoveries.add(it.reason)
+                            recoveryDelivered.countDown()
+                        }
+                        is QuicTransportEvent.Closed -> {
+                            terminal.set(it)
+                            terminalDelivered.countDown()
+                        }
+                        else -> Unit
+                    }
+                },
+                bindings,
+            )
+        try {
+            configureVideoTransport(transport)
+            assertTrue(bindings.callback.onVideoRecoveryRequired(1, 1))
+            assertTrue(bindings.callback.onVideoRecoveryRequired(2, 2))
+            assertTrue(bindings.callback.onVideoRecoveryRequired(3, 3))
+            assertTrue(bindings.callback.onVideoRecoveryRequired(4, 4))
+            assertTrue(recoveryDelivered.await(5, TimeUnit.SECONDS))
+            assertEquals(
+                listOf(
+                    QuicVideoRecoveryReason.REASSEMBLY_WINDOW_EXHAUSTED,
+                    QuicVideoRecoveryReason.CONFLICTING_SHARD,
+                    QuicVideoRecoveryReason.INVALID_ACCESS_UNIT,
+                    QuicVideoRecoveryReason.KEY_FRAME_MISSING,
+                ),
+                recoveries,
+            )
+
+            assertFalse(bindings.callback.onVideoRecoveryRequired(5, 5))
+            assertTrue(terminalDelivered.await(5, TimeUnit.SECONDS))
+            assertEquals(5L, terminal.get().eventSeq)
+            assertEquals(QuicNativeStatus.PROTOCOL_FAILURE, terminal.get().status)
+            assertEquals(0x1001L, terminal.get().appCode)
+            assertEquals(1, bindings.closeCalls.get())
+            assertEquals(1, bindings.releaseCalls.get())
+        } finally {
+            transport.close()
+        }
+    }
+
+    /**
+     * Verifies one complete native access unit is copied, ordered, delivered once, and overwritten
+     * on both sides of the callback boundary.
+     */
+    @Test
+    fun videoAccessUnitCallbackOwnsAndClearsBytes() {
+        val bindings = FakeNativeQuicBindings()
+        val delivered = CountDownLatch(1)
+        val copied = AtomicReference<ByteArray>()
+        val retainedEvent = AtomicReference<QuicTransportEvent.VideoAccessUnit>()
+        val transport =
+            NativeQuicTransport(
+                {
+                    if (it is QuicTransportEvent.VideoAccessUnit) {
+                        retainedEvent.set(it)
+                        copied.set(it.copyAccessUnit())
+                        delivered.countDown()
+                    }
+                },
+                bindings,
+            )
+        val accessUnit = byteArrayOf(0, 0, 0, 1, 0x67, 0x01)
+        try {
+            configureVideoTransport(transport)
+            assertTrue(
+                bindings.callback.onVideoAccessUnit(
+                    accessUnit,
+                    true,
+                    0x7fff_ffff,
+                    0xffff_ffffL,
+                    1,
+                ),
+            )
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+            assertArrayEquals(byteArrayOf(0, 0, 0, 1, 0x67, 0x01), copied.get())
+            assertEquals(0x7fff_ffffL, retainedEvent.get().frameId)
+            assertEquals(0xffff_ffffL, retainedEvent.get().codecConfigurationGeneration)
+            assertTrue(retainedEvent.get().keyFrame)
+            assertTrue(waitUntilCleared { retainedEvent.get().copyAccessUnit() })
+            assertTrue(waitUntilCleared { accessUnit })
+        } finally {
+            transport.close()
+        }
+    }
+
+    /**
+     * Verifies malformed native access-unit metadata fails closed as a protocol violation and
+     * clears the transferred JNI bytes before returning.
+     */
+    @Test
+    fun malformedVideoAccessUnitCallbackFailsClosed() {
+        val bindings = FakeNativeQuicBindings()
+        val transport = NativeQuicTransport({}, bindings)
+        val accessUnit = byteArrayOf(0, 0, 1, 0x65)
+        try {
+            configureVideoTransport(transport)
+            assertFalse(
+                bindings.callback.onVideoAccessUnit(
+                    accessUnit,
+                    false,
+                    0,
+                    1,
+                    1,
+                ),
+            )
+            assertArrayEquals(ByteArray(accessUnit.size), accessUnit)
+            assertEquals(1, bindings.closeCalls.get())
+            assertEquals(1, bindings.releaseCalls.get())
+            assertEquals(0x1001L, bindings.lastCloseCode)
+        } finally {
+            transport.close()
+        }
+    }
+
+    /**
+     * Verifies complete access units participate in the existing aggregate callback byte budget.
+     */
+    @Test
+    fun videoAccessUnitCallbackUsesAggregateByteBudget() {
+        val bindings = FakeNativeQuicBindings()
+        val callbackStarted = CountDownLatch(1)
+        val releaseCallback = CountDownLatch(1)
+        val terminalDelivered = CountDownLatch(1)
+        val terminal = AtomicReference<QuicTransportEvent.Closed>()
+        val transport =
+            NativeQuicTransport(
+                {
+                    if (it is QuicTransportEvent.Closed) {
+                        terminal.set(it)
+                        terminalDelivered.countDown()
+                    } else {
+                        callbackStarted.countDown()
+                        releaseCallback.await(5, TimeUnit.SECONDS)
+                    }
+                },
+                bindings,
+                eventByteBudget = 64,
+            )
+        val control = ByteArray(VideoReceiveLimits.CONTROL_CALLBACK_HEADROOM_BYTES) { 1 }
+        val accessUnit = ByteArray(VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES) { 7 }
+        val overflow = byteArrayOf(9)
+        try {
+            configureVideoTransport(
+                transport,
+                VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES,
+            )
+            assertTrue(bindings.callback.onStream0Data(0, control, false, false, 1))
+            assertTrue(callbackStarted.await(5, TimeUnit.SECONDS))
+            assertTrue(
+                bindings.callback.onVideoAccessUnit(
+                    accessUnit.clone(),
+                    true,
+                    1,
+                    1,
+                    2,
+                ),
+            )
+            assertTrue(
+                bindings.callback.onVideoAccessUnit(
+                    accessUnit.clone(),
+                    false,
+                    2,
+                    1,
+                    3,
+                ),
+            )
+            val overflowResult = AtomicReference<Boolean>()
+            val overflowThread =
+                Thread {
+                    overflowResult.set(
+                        bindings.callback.onStream0Data(
+                            1,
+                            overflow,
+                            false,
+                            false,
+                            4,
+                        ),
+                    )
+                }
+            overflowThread.start()
+            assertTrue(
+                waitUntil {
+                    overflowThread.state == Thread.State.BLOCKED
+                },
+            )
+            releaseCallback.countDown()
+            overflowThread.join(5_000)
+            assertFalse(overflowThread.isAlive)
+            assertFalse(overflowResult.get())
+            assertTrue(terminalDelivered.await(5, TimeUnit.SECONDS))
+            assertEquals(QuicNativeStatus.TRANSPORT_FAILURE, terminal.get().status)
+            assertEquals(0x1004L, terminal.get().appCode)
+            assertArrayEquals(ByteArray(control.size), control)
+            assertArrayEquals(ByteArray(overflow.size), overflow)
+            assertEquals(1, bindings.closeCalls.get())
+            assertEquals(1, bindings.releaseCalls.get())
+            assertEquals(0x1004L, bindings.lastCloseCode)
+        } finally {
+            releaseCallback.countDown()
+            transport.close()
+        }
+    }
+
+    /**
+     * Verifies the production dispatcher budget can retain two negotiated-maximum Video access
+     * units while one maximum Control callback is still executing.
+     */
+    @Test
+    fun defaultCallbackBudgetAccommodatesTwoMaximumVideosAlongsideControl() {
+        val bindings = FakeNativeQuicBindings()
+        val controlStarted = CountDownLatch(1)
+        val releaseControl = CountDownLatch(1)
+        val videoDelivered = CountDownLatch(2)
+        val transport =
+            NativeQuicTransport(
+                {
+                    when (it) {
+                        is QuicTransportEvent.Stream0Data -> {
+                            controlStarted.countDown()
+                            releaseControl.await(5, TimeUnit.SECONDS)
+                        }
+                        is QuicTransportEvent.VideoAccessUnit -> videoDelivered.countDown()
+                        else -> Unit
+                    }
+                },
+                bindings,
+            )
+        val control = ByteArray(64 * 1024) { 1 }
+        val maximumVideo1 =
+            ByteArray(VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES) { 2 }
+        val maximumVideo2 =
+            ByteArray(VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES) { 3 }
+        try {
+            configureVideoTransport(transport)
+            assertTrue(bindings.callback.onStream0Data(0, control, false, false, 1))
+            assertTrue(controlStarted.await(5, TimeUnit.SECONDS))
+            assertTrue(
+                bindings.callback.onVideoAccessUnit(
+                    maximumVideo1,
+                    true,
+                    1,
+                    1,
+                    2,
+                ),
+            )
+            assertTrue(
+                bindings.callback.onVideoAccessUnit(
+                    maximumVideo2,
+                    false,
+                    2,
+                    1,
+                    3,
+                ),
+            )
+            assertArrayEquals(ByteArray(control.size), control)
+
+            releaseControl.countDown()
+            assertTrue(videoDelivered.await(5, TimeUnit.SECONDS))
+            assertTrue(waitUntilCleared { maximumVideo1 })
+            assertTrue(waitUntilCleared { maximumVideo2 })
+            assertEquals(0, bindings.closeCalls.get())
+        } finally {
+            releaseControl.countDown()
+            transport.close()
+        }
+    }
+
+    /**
+     * Promote and configure one test transport for native Video callback delivery.
+     */
+    private fun configureVideoTransport(
+        transport: NativeQuicTransport,
+        maximumVideoAccessUnitBytes: Int = VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+    ) {
+        assertTrue(transport.start(validConfig()))
+        assertTrue(transport.promote())
+        assertTrue(
+            transport.configureH264VideoReceiver(
+                H264VideoReceiveConfig(
+                    sessionWireId = 1,
+                    mediaEpoch = 1,
+                    completeDatagram = 552,
+                    videoShard = 512,
+                    codecConfigurationGeneration = 1,
+                    maximumVideoAccessUnitBytes = maximumVideoAccessUnitBytes,
+                ),
+            ),
+        )
+    }
+
     private fun validConfig(): QuicTransportConfig =
         QuicTransportConfig(
             "127.0.0.1",
@@ -892,6 +1473,20 @@ class NativeQuicTransportTest {
     }
 
     /**
+     * Waits for an asynchronous test condition without introducing a fixed delay.
+     */
+    private fun waitUntil(condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() - deadline < 0) {
+            if (condition()) {
+                return true
+            }
+            Thread.yield()
+        }
+        return false
+    }
+
+    /**
      * Records native calls and exposes the callback proxy to deterministic JVM tests.
      */
     private class FakeNativeQuicBindings : NativeQuicBindings {
@@ -904,6 +1499,7 @@ class NativeQuicTransportTest {
         var lastDataReference: ByteArray? = null
         var lastFin = false
         var lastTag = 0L
+        var lastVideoConfig: H264VideoReceiveConfig? = null
         var lastCloseCode = -1L
         var closeFailure: Throwable? = null
         var closeAction: (() -> Unit)? = null
@@ -952,6 +1548,15 @@ class NativeQuicTransportTest {
 
         override fun promote(handle: Long): Boolean {
             assertEquals(0x12345678L, handle)
+            return true
+        }
+
+        override fun configureH264VideoReceiver(
+            handle: Long,
+            config: H264VideoReceiveConfig,
+        ): Boolean {
+            assertEquals(0x12345678L, handle)
+            lastVideoConfig = config
             return true
         }
 

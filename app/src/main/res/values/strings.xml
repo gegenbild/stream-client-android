@@ -827,8 +827,10 @@
     <string name="direct_display_stream_status_connecting">Reconnecting to the paired Host…</string>
     <string name="direct_display_stream_status_verifying">Checking the current screen list…</string>
     <string name="direct_display_stream_status_negotiating">Negotiating video for the exact selected screen…</string>
+    <string name="direct_display_stream_status_initializing_decoder">Preparing the video decoder…</string>
     <string name="direct_display_stream_status_confirming">Confirming media packet limits…</string>
-    <string name="direct_display_stream_status_streaming">The exact selected screen is ready for video.</string>
+    <string name="direct_display_stream_status_waiting_for_video">Waiting for the first frame from the exact selected screen…</string>
+    <string name="direct_display_stream_status_streaming">Streaming the exact selected screen.</string>
     <string name="direct_display_stream_status_failed">Stream failed: %1$s</string>
     <string name="direct_display_stream_verified_screen">Verified screen: %1$s</string>
     <string name="direct_display_stream_launch_failed">Could not start the selected screen: %1$s</string>
@@ -844,6 +846,9 @@
     <string name="direct_display_stream_failure_start_rejected">The Host rejected the stream request (%1$s).</string>
     <string name="direct_display_stream_failure_ready_rejected">The Host rejected media readiness (%1$s).</string>
     <string name="direct_display_stream_failure_local_queue">The bounded local control queue rejected a required request.</string>
+    <string name="direct_display_stream_failure_video_decoder">The negotiated video could not be decoded on this device.</string>
+    <string name="direct_display_stream_failure_video_pipeline">The bounded video pipeline rejected the selected screen stream.</string>
+    <string name="direct_display_stream_failure_video_start_timeout">The selected screen did not produce decoded output for the display in time.</string>
     <string name="direct_display_stream_failure_protocol">The Host response did not match this exact stream attempt.</string>
     <string name="paired_quic_hosts_display_selected_button">Selected: %1$s</string>
     <string name="paired_quic_hosts_test_connection">Test secure connection</string>

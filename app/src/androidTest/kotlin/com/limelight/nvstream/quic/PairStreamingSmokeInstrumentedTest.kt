@@ -769,6 +769,9 @@ class PairStreamingSmokeInstrumentedTest {
                 is StreamingSessionEvent.StartSessionRequestFailed,
                 is StreamingSessionEvent.SessionReadySucceeded,
                 is StreamingSessionEvent.SessionReadyRequestFailed,
+                is StreamingSessionEvent.RequestIdrSucceeded,
+                is StreamingSessionEvent.RequestIdrRequestFailed,
+                is StreamingSessionEvent.VideoAccessUnit,
                 -> {
                     recordFailure(
                         "Host unexpectedly completed a direct-session transaction during the application-catalog smoke gate",

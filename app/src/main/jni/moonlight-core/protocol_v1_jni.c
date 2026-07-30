@@ -41,49 +41,58 @@
 /**
  * @brief Largest complete preface-free post-READY Control frame.
  */
-#define POST_READY_CONTROL_FRAME_MAX                                                           \
-    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX)
+#define POST_READY_CONTROL_FRAME_MAX                                           \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX)
 
 /**
  * @brief Minimum complete preface-free GET_HOST_INFO success response.
  */
-#define HOST_INFO_RESPONSE_FRAME_MIN                                                            \
-    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
-     MOONLIGHT_PROTOCOL_V1_HOST_INFO_RESPONSE_PAYLOAD_MIN)
+#define HOST_INFO_RESPONSE_FRAME_MIN                                           \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_HOST_INFO_RESPONSE_PAYLOAD_MIN)
 
 /**
  * @brief Maximum complete preface-free GET_HOST_INFO success response.
  */
-#define HOST_INFO_RESPONSE_FRAME_MAX                                                            \
-    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
-     MOONLIGHT_PROTOCOL_V1_HOST_INFO_RESPONSE_PAYLOAD_MAX)
+#define HOST_INFO_RESPONSE_FRAME_MAX                                           \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_HOST_INFO_RESPONSE_PAYLOAD_MAX)
 
 /**
  * @brief Maximum complete preface-free GET_APP_LIST success response.
  */
-#define GET_APP_LIST_RESPONSE_FRAME_MAX                                                         \
-    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
-     MOONLIGHT_PROTOCOL_V1_GET_APP_LIST_RESPONSE_PAYLOAD_MAX)
+#define GET_APP_LIST_RESPONSE_FRAME_MAX                                        \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_GET_APP_LIST_RESPONSE_PAYLOAD_MAX)
 
 /**
  * @brief Minimum complete preface-free GET_DISPLAY_LIST success response.
  */
-#define GET_DISPLAY_LIST_RESPONSE_FRAME_MIN                                                     \
-    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + MOONLIGHT_PROTOCOL_V1_TLV_HEADER_SIZE + 8u)
+#define GET_DISPLAY_LIST_RESPONSE_FRAME_MIN                                    \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_TLV_HEADER_SIZE + 8u)
 
 /**
  * @brief Maximum complete preface-free GET_DISPLAY_LIST success response.
  */
-#define GET_DISPLAY_LIST_RESPONSE_FRAME_MAX                                                     \
-    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
-     MOONLIGHT_PROTOCOL_V1_GET_DISPLAY_LIST_RESPONSE_PAYLOAD_MAX)
+#define GET_DISPLAY_LIST_RESPONSE_FRAME_MAX                                    \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_GET_DISPLAY_LIST_RESPONSE_PAYLOAD_MAX)
 
 /**
  * @brief Exact complete preface-free successful START_SESSION response.
  */
-#define START_SESSION_RESPONSE_FRAME_SIZE                                                        \
-    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
-     MOONLIGHT_PROTOCOL_V1_START_SESSION_RESPONSE_PAYLOAD_SIZE)
+#define START_SESSION_RESPONSE_FRAME_SIZE                                      \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_START_SESSION_RESPONSE_PAYLOAD_SIZE)
+
+/**
+ * @brief Exact complete preface-free successful REQUEST_IDR response.
+ */
+#define REQUEST_IDR_RESPONSE_FRAME_SIZE                                        \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_REQUEST_IDR_RESPONSE_PAYLOAD_SIZE)
 
 /**
  * @brief Maximum raw token carried by a PING request or response.
@@ -93,54 +102,61 @@
 /**
  * @brief Largest canonical admission envelope and payload.
  */
-#define ADMISSION_REQUEST_MAX                                                                      \
-    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + MOONLIGHT_PROTOCOL_V1_PAIR_REQUEST_PAYLOAD_MAX)
+#define ADMISSION_REQUEST_MAX                                                  \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_PAIR_REQUEST_PAYLOAD_MAX)
 
 /**
  * @brief Largest proof-first Pairing stream-zero batch.
  */
-#define PROOF_FIRST_ADMISSION_MAX                                                                  \
-    (MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +       \
-     MOONLIGHT_PROTOCOL_V1_PAIRING_CLIENT_PROOF_REQUEST_PAYLOAD_MAX + ADMISSION_REQUEST_MAX)
+#define PROOF_FIRST_ADMISSION_MAX                                              \
+  (MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE +                                   \
+   MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_PAIRING_CLIENT_PROOF_REQUEST_PAYLOAD_MAX +            \
+   ADMISSION_REQUEST_MAX)
 
 /**
  * @brief Exact successful Pairing reverse admission byte count.
  */
-#define PAIRING_ADMISSION_RESPONSE_SIZE                                                            \
-    (2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                            \
-     MOONLIGHT_PROTOCOL_V1_PAIR_RESPONSE_PAYLOAD_SIZE)
+#define PAIRING_ADMISSION_RESPONSE_SIZE                                        \
+  (2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                          \
+   MOONLIGHT_PROTOCOL_V1_PAIR_RESPONSE_PAYLOAD_SIZE)
 
 /**
  * @brief Exact successful Streaming reverse admission byte count.
  */
-#define STREAMING_ADMISSION_RESPONSE_SIZE                                                          \
-    (2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                            \
-     MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_RESPONSE_PAYLOAD_SIZE)
+#define STREAMING_ADMISSION_RESPONSE_SIZE                                      \
+  (2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                          \
+   MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_RESPONSE_PAYLOAD_SIZE)
 
 /**
- * @brief Throws a Java IllegalArgumentException for one failed native codec operation.
+ * @brief Throws a Java IllegalArgumentException for one failed native codec
+ * operation.
  *
  * @param env JNI environment.
  * @param message Stable failure description.
  */
 static void throw_illegal_argument(JNIEnv *env, const char *message) {
-    jclass exception_class = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
-    if (exception_class != NULL) {
-        (*env)->ThrowNew(env, exception_class, message);
-    }
+  jclass exception_class =
+      (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+  if (exception_class != NULL) {
+    (*env)->ThrowNew(env, exception_class, message);
+  }
 }
 
 /**
- * @brief Throws a Java IllegalStateException for one impossible JNI collection result.
+ * @brief Throws a Java IllegalStateException for one impossible JNI collection
+ * result.
  *
  * @param env JNI environment.
  * @param message Stable failure description.
  */
 static void throw_illegal_state(JNIEnv *env, const char *message) {
-    jclass exception_class = (*env)->FindClass(env, "java/lang/IllegalStateException");
-    if (exception_class != NULL) {
-        (*env)->ThrowNew(env, exception_class, message);
-    }
+  jclass exception_class =
+      (*env)->FindClass(env, "java/lang/IllegalStateException");
+  if (exception_class != NULL) {
+    (*env)->ThrowNew(env, exception_class, message);
+  }
 }
 
 /**
@@ -150,35 +166,31 @@ static void throw_illegal_state(JNIEnv *env, const char *message) {
  * @param message Stable failure description.
  */
 static void throw_out_of_memory(JNIEnv *env, const char *message) {
-    jclass exception_class = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
-    if (exception_class != NULL) {
-        (*env)->ThrowNew(env, exception_class, message);
-    }
+  jclass exception_class = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
+  if (exception_class != NULL) {
+    (*env)->ThrowNew(env, exception_class, message);
+  }
 }
 
 /**
- * @brief Throws a Java IllegalArgumentException containing a protocol result code.
+ * @brief Throws a Java IllegalArgumentException containing a protocol result
+ * code.
  *
  * @param env JNI environment.
  * @param operation Stable codec operation name.
  * @param result Failed codec result.
  */
-static void throw_protocol_result(
-        JNIEnv *env,
-        const char *operation,
-        MoonlightProtocolResult result) {
-    char message[128];
-    int written = snprintf(
-            message,
-            sizeof(message),
-            "%s rejected protocol-v1 value with result %d",
-            operation,
-            (int) result);
-    if (written < 0 || (size_t) written >= sizeof(message)) {
-        throw_illegal_argument(env, "Protocol-v1 codec rejected a value");
-        return;
-    }
-    throw_illegal_argument(env, message);
+static void throw_protocol_result(JNIEnv *env, const char *operation,
+                                  MoonlightProtocolResult result) {
+  char message[128];
+  int written = snprintf(message, sizeof(message),
+                         "%s rejected protocol-v1 value with result %d",
+                         operation, (int)result);
+  if (written < 0 || (size_t)written >= sizeof(message)) {
+    throw_illegal_argument(env, "Protocol-v1 codec rejected a value");
+    return;
+  }
+  throw_illegal_argument(env, message);
 }
 
 /**
@@ -188,11 +200,11 @@ static void throw_protocol_result(
  * @param value_size Number of bytes to overwrite.
  */
 static void secure_clear(void *value, size_t value_size) {
-    volatile uint8_t *cursor = (volatile uint8_t *) value;
-    while (value_size > 0) {
-        *cursor++ = 0;
-        --value_size;
-    }
+  volatile uint8_t *cursor = (volatile uint8_t *)value;
+  while (value_size > 0) {
+    *cursor++ = 0;
+    --value_size;
+  }
 }
 
 /**
@@ -203,37 +215,39 @@ static void secure_clear(void *value, size_t value_size) {
  * @param value_size Exact byte count.
  * @return True only when every byte is equal.
  */
-static bool constant_time_equal(const uint8_t *left, const uint8_t *right, size_t value_size) {
-    uint8_t difference = 0;
-    size_t offset;
-    for (offset = 0; offset < value_size; ++offset) {
-        difference |= (uint8_t)(left[offset] ^ right[offset]);
-    }
-    return difference == 0;
+static bool constant_time_equal(const uint8_t *left, const uint8_t *right,
+                                size_t value_size) {
+  uint8_t difference = 0;
+  size_t offset;
+  for (offset = 0; offset < value_size; ++offset) {
+    difference |= (uint8_t)(left[offset] ^ right[offset]);
+  }
+  return difference == 0;
 }
 
 /**
- * @brief Tests whether a message type is a Client request legal on post-READY Control.
+ * @brief Tests whether a message type is a Client request legal on post-READY
+ * Control.
  *
  * @param message_type Candidate Java message-type integer.
  * @return True only for the hard-coded safe Client request allowlist.
  */
 static bool post_ready_control_request_type_is_allowed(jint message_type) {
-    switch (message_type) {
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_PING:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_HOST_INFO:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_DISPLAY_LIST:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_LIST_APPLICATION_INSTANCES:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_START_APPLICATION:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_STOP_APPLICATION:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_ATTACH_APPLICATION:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_DETACH_APPLICATION:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_MEDIA_EPOCH_READY:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_REQUEST_IDR:
-            return true;
-        default:
-            return false;
-    }
+  switch (message_type) {
+  case MOONLIGHT_PROTOCOL_V1_MESSAGE_PING:
+  case MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_HOST_INFO:
+  case MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_DISPLAY_LIST:
+  case MOONLIGHT_PROTOCOL_V1_MESSAGE_LIST_APPLICATION_INSTANCES:
+  case MOONLIGHT_PROTOCOL_V1_MESSAGE_START_APPLICATION:
+  case MOONLIGHT_PROTOCOL_V1_MESSAGE_STOP_APPLICATION:
+  case MOONLIGHT_PROTOCOL_V1_MESSAGE_ATTACH_APPLICATION:
+  case MOONLIGHT_PROTOCOL_V1_MESSAGE_DETACH_APPLICATION:
+  case MOONLIGHT_PROTOCOL_V1_MESSAGE_MEDIA_EPOCH_READY:
+  case MOONLIGHT_PROTOCOL_V1_MESSAGE_REQUEST_IDR:
+    return true;
+  default:
+    return false;
+  }
 }
 
 /**
@@ -244,52 +258,44 @@ static bool post_ready_control_request_type_is_allowed(jint message_type) {
  * @param copied Receives allocated native bytes, or null for an empty array.
  * @param copied_size Receives the exact byte count.
  * @param field_name Stable field description for exceptions.
- * @return True only when the complete input was copied without a pending exception.
+ * @return True only when the complete input was copied without a pending
+ * exception.
  */
-static bool copy_control_bytes(
-        JNIEnv *env,
-        jbyteArray source,
-        uint8_t **copied,
-        size_t *copied_size,
-        const char *field_name) {
-    jsize source_size;
-    uint8_t *allocation;
+static bool copy_control_bytes(JNIEnv *env, jbyteArray source, uint8_t **copied,
+                               size_t *copied_size, const char *field_name) {
+  jsize source_size;
+  uint8_t *allocation;
 
-    *copied = NULL;
-    *copied_size = 0;
-    if (source == NULL) {
-        throw_illegal_argument(env, field_name);
-        return false;
-    }
-    source_size = (*env)->GetArrayLength(env, source);
-    if (source_size < 0 ||
-            (size_t) source_size > MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX) {
-        throw_illegal_argument(env, field_name);
-        return false;
-    }
-    if (source_size == 0) {
-        return true;
-    }
-
-    allocation = (uint8_t *) malloc((size_t) source_size);
-    if (allocation == NULL) {
-        throw_out_of_memory(env, "Unable to allocate native Control payload");
-        return false;
-    }
-    (*env)->GetByteArrayRegion(
-            env,
-            source,
-            0,
-            source_size,
-            (jbyte *) allocation);
-    if ((*env)->ExceptionCheck(env)) {
-        secure_clear(allocation, (size_t) source_size);
-        free(allocation);
-        return false;
-    }
-    *copied = allocation;
-    *copied_size = (size_t) source_size;
+  *copied = NULL;
+  *copied_size = 0;
+  if (source == NULL) {
+    throw_illegal_argument(env, field_name);
+    return false;
+  }
+  source_size = (*env)->GetArrayLength(env, source);
+  if (source_size < 0 ||
+      (size_t)source_size > MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX) {
+    throw_illegal_argument(env, field_name);
+    return false;
+  }
+  if (source_size == 0) {
     return true;
+  }
+
+  allocation = (uint8_t *)malloc((size_t)source_size);
+  if (allocation == NULL) {
+    throw_out_of_memory(env, "Unable to allocate native Control payload");
+    return false;
+  }
+  (*env)->GetByteArrayRegion(env, source, 0, source_size, (jbyte *)allocation);
+  if ((*env)->ExceptionCheck(env)) {
+    secure_clear(allocation, (size_t)source_size);
+    free(allocation);
+    return false;
+  }
+  *copied = allocation;
+  *copied_size = (size_t)source_size;
+  return true;
 }
 
 /**
@@ -299,10 +305,10 @@ static bool copy_control_bytes(
  * @param value_size Allocation byte count.
  */
 static void clear_and_free(uint8_t *value, size_t value_size) {
-    if (value != NULL) {
-        secure_clear(value, value_size);
-        free(value);
-    }
+  if (value != NULL) {
+    secure_clear(value, value_size);
+    free(value);
+  }
 }
 
 /**
@@ -310,79 +316,68 @@ static void clear_and_free(uint8_t *value, size_t value_size) {
  *
  * @param payload Complete copied payload, or null when empty.
  * @param payload_size Exact payload size.
- * @param require_ping_schema Whether to require the empty-or-one-token PING schema.
+ * @param require_ping_schema Whether to require the empty-or-one-token PING
+ * schema.
  * @return The shared codec result.
  */
-static MoonlightProtocolResult validate_control_tlv_payload(
-        const uint8_t *payload,
-        size_t payload_size,
-        bool require_ping_schema) {
-    MoonlightProtocolV1TlvParser parser;
-    MoonlightProtocolV1TlvEvent event;
-    MoonlightProtocolResult result;
-    size_t offset = 0;
-    size_t field_count = 0;
+static MoonlightProtocolResult
+validate_control_tlv_payload(const uint8_t *payload, size_t payload_size,
+                             bool require_ping_schema) {
+  MoonlightProtocolV1TlvParser parser;
+  MoonlightProtocolV1TlvEvent event;
+  MoonlightProtocolResult result;
+  size_t offset = 0;
+  size_t field_count = 0;
 
-    memset(&parser, 0, sizeof(parser));
+  memset(&parser, 0, sizeof(parser));
+  memset(&event, 0, sizeof(event));
+  result = MoonlightProtocolV1TlvParserInitialize(&parser,
+                                                  (uint32_t)payload_size, 0);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    goto cleanup;
+  }
+
+  while (!MoonlightProtocolV1TlvParserIsComplete(&parser)) {
+    size_t consumed = 0;
+    const uint8_t *next_input = offset < payload_size ? payload + offset : NULL;
+    const size_t next_size = payload_size - offset;
+
     memset(&event, 0, sizeof(event));
-    result = MoonlightProtocolV1TlvParserInitialize(
-            &parser,
-            (uint32_t) payload_size,
-            0);
+    result = MoonlightProtocolV1TlvParserFeed(&parser, next_input, next_size,
+                                              &consumed, &event);
     if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        goto cleanup;
+      goto cleanup;
     }
-
-    while (!MoonlightProtocolV1TlvParserIsComplete(&parser)) {
-        size_t consumed = 0;
-        const uint8_t *next_input = offset < payload_size ? payload + offset : NULL;
-        const size_t next_size = payload_size - offset;
-
-        memset(&event, 0, sizeof(event));
-        result = MoonlightProtocolV1TlvParserFeed(
-                &parser,
-                next_input,
-                next_size,
-                &consumed,
-                &event);
-        if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-            goto cleanup;
-        }
-        offset += consumed;
-        if (event.type == MOONLIGHT_PROTOCOL_V1_TLV_EVENT_FIELD_BEGIN) {
-            ++field_count;
-            if (require_ping_schema &&
-                    (field_count != 1 ||
-                     event.field.field_id != 1 ||
-                     event.field.flags != 0 ||
-                     event.field.field_length == 0 ||
-                     event.field.field_length > PING_TOKEN_MAX)) {
-                result = MOONLIGHT_PROTOCOL_RESULT_MALFORMED;
-                goto cleanup;
-            }
-        } else if (consumed == 0 &&
-                event.type == MOONLIGHT_PROTOCOL_V1_TLV_EVENT_NONE) {
-            result = MOONLIGHT_PROTOCOL_RESULT_INTERNAL_ERROR;
-            goto cleanup;
-        }
-    }
-    result = MoonlightProtocolV1TlvParserFinish(&parser);
-    if (result == MOONLIGHT_PROTOCOL_RESULT_OK &&
-            require_ping_schema &&
-            field_count > 1) {
+    offset += consumed;
+    if (event.type == MOONLIGHT_PROTOCOL_V1_TLV_EVENT_FIELD_BEGIN) {
+      ++field_count;
+      if (require_ping_schema &&
+          (field_count != 1 || event.field.field_id != 1 ||
+           event.field.flags != 0 || event.field.field_length == 0 ||
+           event.field.field_length > PING_TOKEN_MAX)) {
         result = MOONLIGHT_PROTOCOL_RESULT_MALFORMED;
+        goto cleanup;
+      }
+    } else if (consumed == 0 &&
+               event.type == MOONLIGHT_PROTOCOL_V1_TLV_EVENT_NONE) {
+      result = MOONLIGHT_PROTOCOL_RESULT_INTERNAL_ERROR;
+      goto cleanup;
     }
+  }
+  result = MoonlightProtocolV1TlvParserFinish(&parser);
+  if (result == MOONLIGHT_PROTOCOL_RESULT_OK && require_ping_schema &&
+      field_count > 1) {
+    result = MOONLIGHT_PROTOCOL_RESULT_MALFORMED;
+  }
 
 cleanup:
-    secure_clear(&event, sizeof(event));
-    secure_clear(&parser, sizeof(parser));
-    return result;
+  secure_clear(&event, sizeof(event));
+  secure_clear(&parser, sizeof(parser));
+  return result;
 }
 
-static jbyteArray create_byte_array(
-        JNIEnv *env,
-        const uint8_t *source,
-        size_t source_size);
+static jbyteArray create_byte_array(JNIEnv *env, const uint8_t *source,
+                                    size_t source_size);
 
 /**
  * @brief Encodes one complete preface-free post-READY Control frame.
@@ -396,60 +391,53 @@ static jbyteArray create_byte_array(
  * @return Owned Java frame, or null with a pending Java exception.
  */
 static jbyteArray encode_post_ready_control_frame(
-        JNIEnv *env,
-        MoonlightProtocolV1MessageType message_type,
-        uint16_t flags,
-        uint64_t correlation_id,
-        const uint8_t *payload,
-        size_t payload_size) {
-    MoonlightProtocolV1MessageEnvelope envelope;
-    MoonlightProtocolResult result;
-    const size_t encoded_size =
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + payload_size;
-    uint8_t *encoded;
-    jbyteArray output = NULL;
+    JNIEnv *env, MoonlightProtocolV1MessageType message_type, uint16_t flags,
+    uint64_t correlation_id, const uint8_t *payload, size_t payload_size) {
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolResult result;
+  const size_t encoded_size =
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + payload_size;
+  uint8_t *encoded;
+  jbyteArray output = NULL;
 
-    if (encoded_size > POST_READY_CONTROL_FRAME_MAX) {
-        throw_illegal_argument(env, "Control frame exceeds the protocol maximum");
-        return NULL;
-    }
-    encoded = (uint8_t *) malloc(encoded_size);
-    if (encoded == NULL) {
-        throw_out_of_memory(env, "Unable to allocate native Control frame");
-        return NULL;
-    }
-    memset(encoded, 0, encoded_size);
-    memset(&envelope, 0, sizeof(envelope));
-    envelope.message_type = message_type;
-    envelope.flags = flags;
-    envelope.payload_length = (uint32_t) payload_size;
-    envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
-    envelope.correlation_id = correlation_id;
-    result = MoonlightProtocolV1EncodeMessageEnvelope(
-            &envelope,
-            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
-            encoded,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
-    secure_clear(&envelope, sizeof(envelope));
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "Post-READY Control envelope", result);
-        goto cleanup;
-    }
-    if (payload_size != 0) {
-        memcpy(
-                encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-                payload,
-                payload_size);
-    }
-    output = create_byte_array(env, encoded, encoded_size);
+  if (encoded_size > POST_READY_CONTROL_FRAME_MAX) {
+    throw_illegal_argument(env, "Control frame exceeds the protocol maximum");
+    return NULL;
+  }
+  encoded = (uint8_t *)malloc(encoded_size);
+  if (encoded == NULL) {
+    throw_out_of_memory(env, "Unable to allocate native Control frame");
+    return NULL;
+  }
+  memset(encoded, 0, encoded_size);
+  memset(&envelope, 0, sizeof(envelope));
+  envelope.message_type = message_type;
+  envelope.flags = flags;
+  envelope.payload_length = (uint32_t)payload_size;
+  envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
+  envelope.correlation_id = correlation_id;
+  result = MoonlightProtocolV1EncodeMessageEnvelope(
+      &envelope, MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, encoded,
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
+  secure_clear(&envelope, sizeof(envelope));
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "Post-READY Control envelope", result);
+    goto cleanup;
+  }
+  if (payload_size != 0) {
+    memcpy(encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE, payload,
+           payload_size);
+  }
+  output = create_byte_array(env, encoded, encoded_size);
 
 cleanup:
-    clear_and_free(encoded, encoded_size);
-    return output;
+  clear_and_free(encoded, encoded_size);
+  return output;
 }
 
 /**
- * @brief Decode the exact empty proof response followed by one successful admission response.
+ * @brief Decode the exact empty proof response followed by one successful
+ * admission response.
  *
  * @param env JNI environment.
  * @param input Complete preface-free reverse stream bytes.
@@ -457,64 +445,63 @@ cleanup:
  * @param admission_type Expected Pairing or Streaming message type.
  * @param admission_payload_size Exact successful response payload size.
  * @param payload_limit Active lane payload limit.
- * @return True only when both envelopes match the proof-first request correlation sequence.
+ * @return True only when both envelopes match the proof-first request
+ * correlation sequence.
  */
 static bool decode_success_response_envelopes(
-        JNIEnv *env,
-        const uint8_t *input,
-        size_t input_size,
-        MoonlightProtocolV1MessageType admission_type,
-        uint32_t admission_payload_size,
-        uint32_t payload_limit) {
-    MoonlightProtocolV1MessageEnvelope proof_envelope;
-    MoonlightProtocolV1MessageEnvelope admission_envelope;
-    MoonlightProtocolResult result;
-    memset(&proof_envelope, 0, sizeof(proof_envelope));
-    memset(&admission_envelope, 0, sizeof(admission_envelope));
+    JNIEnv *env, const uint8_t *input, size_t input_size,
+    MoonlightProtocolV1MessageType admission_type,
+    uint32_t admission_payload_size, uint32_t payload_limit) {
+  MoonlightProtocolV1MessageEnvelope proof_envelope;
+  MoonlightProtocolV1MessageEnvelope admission_envelope;
+  MoonlightProtocolResult result;
+  memset(&proof_envelope, 0, sizeof(proof_envelope));
+  memset(&admission_envelope, 0, sizeof(admission_envelope));
 
-    if (input_size !=
-            2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
-                    admission_payload_size) {
-        throw_illegal_argument(env, "Admission response has an unexpected byte count");
-        return false;
-    }
+  if (input_size != 2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
+                        admission_payload_size) {
+    throw_illegal_argument(env,
+                           "Admission response has an unexpected byte count");
+    return false;
+  }
 
-    result = MoonlightProtocolV1DecodeMessageEnvelope(
-            input,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            payload_limit,
-            &proof_envelope);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "CLIENT_PROOF response envelope", result);
-        return false;
-    }
-    if (proof_envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_PROOF ||
-            proof_envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
-            proof_envelope.payload_length != 0 ||
-            proof_envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
-            proof_envelope.correlation_id != CLIENT_PROOF_CORRELATION_ID) {
-        throw_illegal_argument(env, "Admission response does not begin with proof success");
-        return false;
-    }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      input, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE, payload_limit,
+      &proof_envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "CLIENT_PROOF response envelope", result);
+    return false;
+  }
+  if (proof_envelope.message_type !=
+          MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_PROOF ||
+      proof_envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+      proof_envelope.payload_length != 0 ||
+      proof_envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      proof_envelope.correlation_id != CLIENT_PROOF_CORRELATION_ID) {
+    throw_illegal_argument(
+        env, "Admission response does not begin with proof success");
+    return false;
+  }
 
-    result = MoonlightProtocolV1DecodeMessageEnvelope(
-            input + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            payload_limit,
-            &admission_envelope);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "Admission response envelope", result);
-        return false;
-    }
-    if (admission_envelope.message_type != admission_type ||
-            admission_envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
-            admission_envelope.payload_length != admission_payload_size ||
-            admission_envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
-            admission_envelope.correlation_id != ADMISSION_CORRELATION_ID) {
-        throw_illegal_argument(env, "Admission response does not match the bound request");
-        return false;
-    }
-    return true;
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      input + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE, payload_limit,
+      &admission_envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "Admission response envelope", result);
+    return false;
+  }
+  if (admission_envelope.message_type != admission_type ||
+      admission_envelope.flags !=
+          MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+      admission_envelope.payload_length != admission_payload_size ||
+      admission_envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      admission_envelope.correlation_id != ADMISSION_CORRELATION_ID) {
+    throw_illegal_argument(
+        env, "Admission response does not match the bound request");
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -527,24 +514,16 @@ static bool decode_success_response_envelopes(
  * @param field_name Stable field name for exceptions.
  * @return True when copied without a pending Java exception.
  */
-static bool copy_exact(
-        JNIEnv *env,
-        jbyteArray source,
-        uint8_t *destination,
-        size_t expected_size,
-        const char *field_name) {
-    if (source == NULL ||
-            (*env)->GetArrayLength(env, source) != (jsize) expected_size) {
-        throw_illegal_argument(env, field_name);
-        return false;
-    }
-    (*env)->GetByteArrayRegion(
-            env,
-            source,
-            0,
-            (jsize) expected_size,
-            (jbyte *) destination);
-    return !(*env)->ExceptionCheck(env);
+static bool copy_exact(JNIEnv *env, jbyteArray source, uint8_t *destination,
+                       size_t expected_size, const char *field_name) {
+  if (source == NULL ||
+      (*env)->GetArrayLength(env, source) != (jsize)expected_size) {
+    throw_illegal_argument(env, field_name);
+    return false;
+  }
+  (*env)->GetByteArrayRegion(env, source, 0, (jsize)expected_size,
+                             (jbyte *)destination);
+  return !(*env)->ExceptionCheck(env);
 }
 
 /**
@@ -558,33 +537,24 @@ static bool copy_exact(
  * @param field_name Stable field name for exceptions.
  * @return True when copied without a pending Java exception.
  */
-static bool copy_bounded(
-        JNIEnv *env,
-        jbyteArray source,
-        uint8_t *destination,
-        size_t capacity,
-        size_t *copied_size,
-        const char *field_name) {
-    if (source == NULL) {
-        throw_illegal_argument(env, field_name);
-        return false;
-    }
-    jsize source_size = (*env)->GetArrayLength(env, source);
-    if (source_size < 0 || (size_t) source_size > capacity) {
-        throw_illegal_argument(env, field_name);
-        return false;
-    }
-    (*env)->GetByteArrayRegion(
-            env,
-            source,
-            0,
-            source_size,
-            (jbyte *) destination);
-    if ((*env)->ExceptionCheck(env)) {
-        return false;
-    }
-    *copied_size = (size_t) source_size;
-    return true;
+static bool copy_bounded(JNIEnv *env, jbyteArray source, uint8_t *destination,
+                         size_t capacity, size_t *copied_size,
+                         const char *field_name) {
+  if (source == NULL) {
+    throw_illegal_argument(env, field_name);
+    return false;
+  }
+  jsize source_size = (*env)->GetArrayLength(env, source);
+  if (source_size < 0 || (size_t)source_size > capacity) {
+    throw_illegal_argument(env, field_name);
+    return false;
+  }
+  (*env)->GetByteArrayRegion(env, source, 0, source_size, (jbyte *)destination);
+  if ((*env)->ExceptionCheck(env)) {
+    return false;
+  }
+  *copied_size = (size_t)source_size;
+  return true;
 }
 
 /**
@@ -595,25 +565,19 @@ static bool copy_bounded(
  * @param source_size Number of bytes.
  * @return New Java byte array, or null with an exception pending.
  */
-static jbyteArray create_byte_array(
-        JNIEnv *env,
-        const uint8_t *source,
-        size_t source_size) {
-    jbyteArray result = (*env)->NewByteArray(env, (jsize) source_size);
-    if (result == NULL) {
-        return NULL;
-    }
-    (*env)->SetByteArrayRegion(
-            env,
-            result,
-            0,
-            (jsize) source_size,
-            (const jbyte *) source);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->DeleteLocalRef(env, result);
-        return NULL;
-    }
-    return result;
+static jbyteArray create_byte_array(JNIEnv *env, const uint8_t *source,
+                                    size_t source_size) {
+  jbyteArray result = (*env)->NewByteArray(env, (jsize)source_size);
+  if (result == NULL) {
+    return NULL;
+  }
+  (*env)->SetByteArrayRegion(env, result, 0, (jsize)source_size,
+                             (const jbyte *)source);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->DeleteLocalRef(env, result);
+    return NULL;
+  }
+  return result;
 }
 
 /**
@@ -628,56 +592,43 @@ static jbyteArray create_byte_array(
  */
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyControlRequest(
-        JNIEnv *env,
-        jclass clazz,
-        jint message_type,
-        jlong correlation_id,
-        jbyteArray payload_input) {
-    uint8_t *payload = NULL;
-    size_t payload_size = 0;
-    MoonlightProtocolResult result;
-    jbyteArray output = NULL;
-    (void) clazz;
+    JNIEnv *env, jclass clazz, jint message_type, jlong correlation_id,
+    jbyteArray payload_input) {
+  uint8_t *payload = NULL;
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
 
-    if (!post_ready_control_request_type_is_allowed(message_type)) {
-        throw_illegal_argument(
-                env,
-                "Message type is not a post-READY Client Control request");
-        return NULL;
-    }
-    if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
-        throw_illegal_argument(
-                env,
-                "correlationId must be positive and greater than reserved IDs 1 and 2");
-        return NULL;
-    }
-    if (!copy_control_bytes(
-                env,
-                payload_input,
-                &payload,
-                &payload_size,
-                "payload must contain at most 65536 bytes")) {
-        return NULL;
-    }
-    result = validate_control_tlv_payload(
-            payload,
-            payload_size,
-            message_type == MOONLIGHT_PROTOCOL_V1_MESSAGE_PING);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "Post-READY Control request payload", result);
-        goto cleanup;
-    }
-    output = encode_post_ready_control_frame(
-            env,
-            (MoonlightProtocolV1MessageType) message_type,
-            0,
-            (uint64_t) correlation_id,
-            payload,
-            payload_size);
+  if (!post_ready_control_request_type_is_allowed(message_type)) {
+    throw_illegal_argument(
+        env, "Message type is not a post-READY Client Control request");
+    return NULL;
+  }
+  if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+    throw_illegal_argument(
+        env,
+        "correlationId must be positive and greater than reserved IDs 1 and 2");
+    return NULL;
+  }
+  if (!copy_control_bytes(env, payload_input, &payload, &payload_size,
+                          "payload must contain at most 65536 bytes")) {
+    return NULL;
+  }
+  result = validate_control_tlv_payload(payload, payload_size,
+                                        message_type ==
+                                            MOONLIGHT_PROTOCOL_V1_MESSAGE_PING);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "Post-READY Control request payload", result);
+    goto cleanup;
+  }
+  output = encode_post_ready_control_frame(
+      env, (MoonlightProtocolV1MessageType)message_type, 0,
+      (uint64_t)correlation_id, payload, payload_size);
 
 cleanup:
-    clear_and_free(payload, payload_size);
-    return output;
+  clear_and_free(payload, payload_size);
+  return output;
 }
 
 /**
@@ -687,71 +638,57 @@ cleanup:
  * @param clazz Ignored declaring class.
  * @param correlation_id Positive non-reserved Client correlation identifier.
  * @param cursor_input Optional exact opaque continuation cursor.
- * @param maximum_entries Zero for the protocol default or an explicit 1-128 page size.
+ * @param maximum_entries Zero for the protocol default or an explicit 1-128
+ * page size.
  * @return Owned preface-free frame, or null with an exception pending.
  */
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyGetAppListRequest(
-        JNIEnv *env,
-        jclass clazz,
-        jlong correlation_id,
-        jbyteArray cursor_input,
-        jint maximum_entries) {
-    MoonlightProtocolV1GetAppListRequest request;
-    uint8_t payload[MOONLIGHT_PROTOCOL_V1_GET_APP_LIST_REQUEST_PAYLOAD_MAX];
-    size_t payload_size = 0;
-    MoonlightProtocolResult result;
-    jbyteArray output = NULL;
-    (void) clazz;
-    memset(&request, 0, sizeof(request));
-    memset(payload, 0, sizeof(payload));
+    JNIEnv *env, jclass clazz, jlong correlation_id, jbyteArray cursor_input,
+    jint maximum_entries) {
+  MoonlightProtocolV1GetAppListRequest request;
+  uint8_t payload[MOONLIGHT_PROTOCOL_V1_GET_APP_LIST_REQUEST_PAYLOAD_MAX];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  memset(payload, 0, sizeof(payload));
 
-    if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
-        throw_illegal_argument(
-                env,
-                "correlationId must be positive and greater than reserved IDs 1 and 2");
-        goto cleanup;
-    }
-    if (maximum_entries < 0 ||
-            maximum_entries > (jint) MOONLIGHT_PROTOCOL_V1_APP_LIST_MAX_ENTRIES) {
-        throw_illegal_argument(
-                env,
-                "maximumEntries must be zero or between 1 and 128");
-        goto cleanup;
-    }
-    if (cursor_input != NULL) {
-        if (!copy_exact(
-                    env,
-                    cursor_input,
-                    request.cursor,
-                    sizeof(request.cursor),
+  if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+    throw_illegal_argument(
+        env,
+        "correlationId must be positive and greater than reserved IDs 1 and 2");
+    goto cleanup;
+  }
+  if (maximum_entries < 0 ||
+      maximum_entries > (jint)MOONLIGHT_PROTOCOL_V1_APP_LIST_MAX_ENTRIES) {
+    throw_illegal_argument(env,
+                           "maximumEntries must be zero or between 1 and 128");
+    goto cleanup;
+  }
+  if (cursor_input != NULL) {
+    if (!copy_exact(env, cursor_input, request.cursor, sizeof(request.cursor),
                     "cursor must be absent or contain exactly 16 bytes")) {
-            goto cleanup;
-        }
-        request.cursor_size = sizeof(request.cursor);
+      goto cleanup;
     }
-    request.maximum_entries = (uint16_t) maximum_entries;
-    result = MoonlightProtocolV1EncodeGetAppListRequest(
-            &request,
-            payload,
-            sizeof(payload),
-            &payload_size);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "GET_APP_LIST request payload", result);
-        goto cleanup;
-    }
-    output = encode_post_ready_control_frame(
-            env,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_APP_LIST,
-            0,
-            (uint64_t) correlation_id,
-            payload,
-            payload_size);
+    request.cursor_size = sizeof(request.cursor);
+  }
+  request.maximum_entries = (uint16_t)maximum_entries;
+  result = MoonlightProtocolV1EncodeGetAppListRequest(
+      &request, payload, sizeof(payload), &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "GET_APP_LIST request payload", result);
+    goto cleanup;
+  }
+  output = encode_post_ready_control_frame(
+      env, MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_APP_LIST, 0,
+      (uint64_t)correlation_id, payload, payload_size);
 
 cleanup:
-    secure_clear(payload, sizeof(payload));
-    secure_clear(&request, sizeof(request));
-    return output;
+  secure_clear(payload, sizeof(payload));
+  secure_clear(&request, sizeof(request));
+  return output;
 }
 
 /**
@@ -774,118 +711,91 @@ cleanup:
  */
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyStartSessionRequest(
-        JNIEnv *env,
-        jclass clazz,
-        jlong correlation_id,
-        jbyteArray display_id_input,
-        jlong catalog_revision,
-        jint width,
-        jint height,
-        jlong frame_rate_numerator,
-        jlong frame_rate_denominator,
-        jlong bitrate_kbps,
-        jintArray codec_preferences_input,
-        jint dynamic_range,
-        jint chroma) {
-    MoonlightProtocolV1StartSessionRequest request;
-    uint8_t payload[MOONLIGHT_PROTOCOL_V1_START_SESSION_REQUEST_PAYLOAD_MAX];
-    jint codec_preferences[MOONLIGHT_PROTOCOL_V1_VIDEO_CODEC_PREFERENCE_MAX];
-    jsize codec_preference_count;
-    size_t payload_size = 0;
-    size_t index;
-    MoonlightProtocolResult result;
-    jbyteArray output = NULL;
-    (void) clazz;
-    memset(&request, 0, sizeof(request));
-    memset(payload, 0, sizeof(payload));
-    memset(codec_preferences, 0, sizeof(codec_preferences));
+    JNIEnv *env, jclass clazz, jlong correlation_id,
+    jbyteArray display_id_input, jlong catalog_revision, jint width,
+    jint height, jlong frame_rate_numerator, jlong frame_rate_denominator,
+    jlong bitrate_kbps, jintArray codec_preferences_input, jint dynamic_range,
+    jint chroma) {
+  MoonlightProtocolV1StartSessionRequest request;
+  uint8_t payload[MOONLIGHT_PROTOCOL_V1_START_SESSION_REQUEST_PAYLOAD_MAX];
+  jint codec_preferences[MOONLIGHT_PROTOCOL_V1_VIDEO_CODEC_PREFERENCE_MAX];
+  jsize codec_preference_count;
+  size_t payload_size = 0;
+  size_t index;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  memset(payload, 0, sizeof(payload));
+  memset(codec_preferences, 0, sizeof(codec_preferences));
 
-    if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
-        throw_illegal_argument(
-                env,
-                "correlationId must be positive and greater than reserved IDs 1 and 2");
-        goto cleanup;
-    }
-    if (!copy_exact(
-                env,
-                display_id_input,
-                request.display_id,
-                sizeof(request.display_id),
-                "displayId must contain exactly 16 bytes")) {
-        goto cleanup;
-    }
-    if (catalog_revision == 0 ||
-            width < 0 || width > (jint) UINT16_MAX ||
-            height < 0 || height > (jint) UINT16_MAX ||
-            frame_rate_numerator <= 0 ||
-            (uint64_t) frame_rate_numerator > UINT32_MAX ||
-            frame_rate_denominator <= 0 ||
-            (uint64_t) frame_rate_denominator > UINT32_MAX ||
-            bitrate_kbps <= 0 ||
-            (uint64_t) bitrate_kbps > UINT32_MAX) {
-        throw_illegal_argument(env, "START_SESSION numeric field is outside its wire range");
-        goto cleanup;
-    }
-    if (codec_preferences_input == NULL) {
-        throw_illegal_argument(env, "codecPreferences is required");
-        goto cleanup;
-    }
-    codec_preference_count =
-            (*env)->GetArrayLength(env, codec_preferences_input);
-    if (codec_preference_count < 1 ||
-            codec_preference_count >
-                    (jsize) MOONLIGHT_PROTOCOL_V1_VIDEO_CODEC_PREFERENCE_MAX) {
-        throw_illegal_argument(
-                env,
-                "codecPreferences must contain between 1 and 3 entries");
-        goto cleanup;
-    }
-    (*env)->GetIntArrayRegion(
-            env,
-            codec_preferences_input,
-            0,
-            codec_preference_count,
-            codec_preferences);
-    if ((*env)->ExceptionCheck(env)) {
-        goto cleanup;
-    }
+  if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+    throw_illegal_argument(
+        env,
+        "correlationId must be positive and greater than reserved IDs 1 and 2");
+    goto cleanup;
+  }
+  if (!copy_exact(env, display_id_input, request.display_id,
+                  sizeof(request.display_id),
+                  "displayId must contain exactly 16 bytes")) {
+    goto cleanup;
+  }
+  if (catalog_revision == 0 || width < 0 || width > (jint)UINT16_MAX ||
+      height < 0 || height > (jint)UINT16_MAX || frame_rate_numerator <= 0 ||
+      (uint64_t)frame_rate_numerator > UINT32_MAX ||
+      frame_rate_denominator <= 0 ||
+      (uint64_t)frame_rate_denominator > UINT32_MAX || bitrate_kbps <= 0 ||
+      (uint64_t)bitrate_kbps > UINT32_MAX) {
+    throw_illegal_argument(
+        env, "START_SESSION numeric field is outside its wire range");
+    goto cleanup;
+  }
+  if (codec_preferences_input == NULL) {
+    throw_illegal_argument(env, "codecPreferences is required");
+    goto cleanup;
+  }
+  codec_preference_count = (*env)->GetArrayLength(env, codec_preferences_input);
+  if (codec_preference_count < 1 ||
+      codec_preference_count >
+          (jsize)MOONLIGHT_PROTOCOL_V1_VIDEO_CODEC_PREFERENCE_MAX) {
+    throw_illegal_argument(
+        env, "codecPreferences must contain between 1 and 3 entries");
+    goto cleanup;
+  }
+  (*env)->GetIntArrayRegion(env, codec_preferences_input, 0,
+                            codec_preference_count, codec_preferences);
+  if ((*env)->ExceptionCheck(env)) {
+    goto cleanup;
+  }
 
-    request.catalog_revision = (uint64_t) catalog_revision;
-    request.width = (uint16_t) width;
-    request.height = (uint16_t) height;
-    request.frame_rate_numerator = (uint32_t) frame_rate_numerator;
-    request.frame_rate_denominator = (uint32_t) frame_rate_denominator;
-    request.bitrate_kbps = (uint32_t) bitrate_kbps;
-    request.codec_preference_count = (size_t) codec_preference_count;
-    for (index = 0; index < request.codec_preference_count; ++index) {
-        request.codec_preferences[index] =
-                (MoonlightProtocolV1VideoCodec) codec_preferences[index];
-    }
-    request.dynamic_range =
-            (MoonlightProtocolV1VideoDynamicRange) dynamic_range;
-    request.chroma = (MoonlightProtocolV1VideoChroma) chroma;
-    result = MoonlightProtocolV1EncodeStartSessionRequest(
-            &request,
-            payload,
-            sizeof(payload),
-            &payload_size);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "START_SESSION request payload", result);
-        goto cleanup;
-    }
-    output = encode_post_ready_control_frame(
-            env,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_START_SESSION,
-            0,
-            (uint64_t) correlation_id,
-            payload,
-            payload_size);
+  request.catalog_revision = (uint64_t)catalog_revision;
+  request.width = (uint16_t)width;
+  request.height = (uint16_t)height;
+  request.frame_rate_numerator = (uint32_t)frame_rate_numerator;
+  request.frame_rate_denominator = (uint32_t)frame_rate_denominator;
+  request.bitrate_kbps = (uint32_t)bitrate_kbps;
+  request.codec_preference_count = (size_t)codec_preference_count;
+  for (index = 0; index < request.codec_preference_count; ++index) {
+    request.codec_preferences[index] =
+        (MoonlightProtocolV1VideoCodec)codec_preferences[index];
+  }
+  request.dynamic_range = (MoonlightProtocolV1VideoDynamicRange)dynamic_range;
+  request.chroma = (MoonlightProtocolV1VideoChroma)chroma;
+  result = MoonlightProtocolV1EncodeStartSessionRequest(
+      &request, payload, sizeof(payload), &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "START_SESSION request payload", result);
+    goto cleanup;
+  }
+  output = encode_post_ready_control_frame(
+      env, MOONLIGHT_PROTOCOL_V1_MESSAGE_START_SESSION, 0,
+      (uint64_t)correlation_id, payload, payload_size);
 
 cleanup:
-    secure_clear(codec_preferences, sizeof(codec_preferences));
-    secure_clear(payload, sizeof(payload));
-    secure_clear(&request, sizeof(request));
-    return output;
+  secure_clear(codec_preferences, sizeof(codec_preferences));
+  secure_clear(payload, sizeof(payload));
+  secure_clear(&request, sizeof(request));
+  return output;
 }
 
 /**
@@ -899,77 +809,127 @@ cleanup:
  * @param media_epoch Initial unsigned Media Epoch.
  * @param complete_datagram Client-selected complete-DATAGRAM limit.
  * @param video_shard Client-selected exact Video coding-shard size.
+ * @param maximum_video_access_unit_bytes Client-owned complete Video
+ * access-unit ceiling.
  * @return Owned preface-free frame, or null with an exception pending.
  */
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadySessionReadyRequest(
-        JNIEnv *env,
-        jclass clazz,
-        jlong correlation_id,
-        jbyteArray session_id_input,
-        jlong session_wire_id,
-        jlong media_epoch,
-        jint complete_datagram,
-        jint video_shard) {
-    MoonlightProtocolV1SessionReadyRequest request;
-    uint8_t payload[MOONLIGHT_PROTOCOL_V1_SESSION_READY_REQUEST_PAYLOAD_SIZE];
-    size_t payload_size = 0;
-    MoonlightProtocolResult result;
-    jbyteArray output = NULL;
-    (void) clazz;
-    memset(&request, 0, sizeof(request));
-    memset(payload, 0, sizeof(payload));
+    JNIEnv *env, jclass clazz, jlong correlation_id,
+    jbyteArray session_id_input, jlong session_wire_id, jlong media_epoch,
+    jint complete_datagram, jint video_shard,
+    jint maximum_video_access_unit_bytes) {
+  MoonlightProtocolV1SessionReadyRequest request;
+  uint8_t payload[MOONLIGHT_PROTOCOL_V1_SESSION_READY_REQUEST_PAYLOAD_SIZE];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  memset(payload, 0, sizeof(payload));
 
-    if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
-        throw_illegal_argument(
-                env,
-                "correlationId must be positive and greater than reserved IDs 1 and 2");
-        goto cleanup;
-    }
-    if (!copy_exact(
-                env,
-                session_id_input,
-                request.session_id,
-                sizeof(request.session_id),
-                "sessionId must contain exactly 16 bytes")) {
-        goto cleanup;
-    }
-    if (session_wire_id <= 0 ||
-            (uint64_t) session_wire_id > UINT32_MAX ||
-            media_epoch <= 0 ||
-            (uint64_t) media_epoch > UINT32_MAX ||
-            complete_datagram < 0 ||
-            complete_datagram > (jint) UINT16_MAX ||
-            video_shard < 0 ||
-            video_shard > (jint) UINT16_MAX) {
-        throw_illegal_argument(env, "SESSION_READY numeric field is outside its wire range");
-        goto cleanup;
-    }
-    request.session_wire_id = (uint32_t) session_wire_id;
-    request.media_epoch = (uint32_t) media_epoch;
-    request.complete_datagram = (uint16_t) complete_datagram;
-    request.video_shard = (uint16_t) video_shard;
-    result = MoonlightProtocolV1EncodeSessionReadyRequest(
-            &request,
-            payload,
-            sizeof(payload),
-            &payload_size);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "SESSION_READY request payload", result);
-        goto cleanup;
-    }
-    output = encode_post_ready_control_frame(
-            env,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_SESSION_READY,
-            0,
-            (uint64_t) correlation_id,
-            payload,
-            payload_size);
+  if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+    throw_illegal_argument(
+        env,
+        "correlationId must be positive and greater than reserved IDs 1 and 2");
+    goto cleanup;
+  }
+  if (!copy_exact(env, session_id_input, request.session_id,
+                  sizeof(request.session_id),
+                  "sessionId must contain exactly 16 bytes")) {
+    goto cleanup;
+  }
+  if (session_wire_id <= 0 || (uint64_t)session_wire_id > UINT32_MAX ||
+      media_epoch <= 0 || (uint64_t)media_epoch > UINT32_MAX ||
+      complete_datagram < 0 || complete_datagram > (jint)UINT16_MAX ||
+      video_shard < 0 || video_shard > (jint)UINT16_MAX ||
+      maximum_video_access_unit_bytes < 0) {
+    throw_illegal_argument(
+        env, "SESSION_READY numeric field is outside its wire range");
+    goto cleanup;
+  }
+  request.session_wire_id = (uint32_t)session_wire_id;
+  request.media_epoch = (uint32_t)media_epoch;
+  request.complete_datagram = (uint16_t)complete_datagram;
+  request.video_shard = (uint16_t)video_shard;
+  request.maximum_video_access_unit_bytes =
+      (uint32_t)maximum_video_access_unit_bytes;
+  result = MoonlightProtocolV1EncodeSessionReadyRequest(
+      &request, payload, sizeof(payload), &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "SESSION_READY request payload", result);
+    goto cleanup;
+  }
+  output = encode_post_ready_control_frame(
+      env, MOONLIGHT_PROTOCOL_V1_MESSAGE_SESSION_READY, 0,
+      (uint64_t)correlation_id, payload, payload_size);
 
 cleanup:
-    secure_clear(payload, sizeof(payload));
-    secure_clear(&request, sizeof(request));
-    return output;
+  secure_clear(payload, sizeof(payload));
+  secure_clear(&request, sizeof(request));
+  return output;
+}
+
+/**
+ * @brief Encodes one strict post-READY REQUEST_IDR Client request.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param correlation_id Positive non-reserved Client correlation identifier.
+ * @param session_id_input Exact opaque active Stream Session UUID.
+ * @param highest_complete_video_frame Zero or latest decoder-accepted Video
+ * frame identifier.
+ * @param preferred_repair Defined Video repair registry value.
+ * @return Owned preface-free frame, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyRequestIdrRequest(
+    JNIEnv *env, jclass clazz, jlong correlation_id,
+    jbyteArray session_id_input, jlong highest_complete_video_frame,
+    jint preferred_repair) {
+  MoonlightProtocolV1RequestIdrRequest request;
+  uint8_t payload[MOONLIGHT_PROTOCOL_V1_REQUEST_IDR_REQUEST_PAYLOAD_SIZE];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  memset(payload, 0, sizeof(payload));
+
+  if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+    throw_illegal_argument(
+        env,
+        "correlationId must be positive and greater than reserved IDs 1 and 2");
+    goto cleanup;
+  }
+  if (!copy_exact(env, session_id_input, request.session_id,
+                  sizeof(request.session_id),
+                  "sessionId must contain exactly 16 bytes")) {
+    goto cleanup;
+  }
+  if (highest_complete_video_frame < 0 ||
+      highest_complete_video_frame > INT32_MAX || preferred_repair < 0 ||
+      preferred_repair > UINT8_MAX) {
+    throw_illegal_argument(
+        env, "REQUEST_IDR numeric field is outside its wire range");
+    goto cleanup;
+  }
+  request.highest_complete_video_frame = (uint32_t)highest_complete_video_frame;
+  request.preferred_repair = (MoonlightProtocolV1VideoRepair)preferred_repair;
+  result = MoonlightProtocolV1EncodeRequestIdrRequest(
+      &request, payload, sizeof(payload), &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "REQUEST_IDR request payload", result);
+    goto cleanup;
+  }
+  output = encode_post_ready_control_frame(
+      env, MOONLIGHT_PROTOCOL_V1_MESSAGE_REQUEST_IDR, 0,
+      (uint64_t)correlation_id, payload, payload_size);
+
+cleanup:
+  secure_clear(payload, sizeof(payload));
+  secure_clear(&request, sizeof(request));
+  return output;
 }
 
 /**
@@ -983,991 +943,881 @@ cleanup:
  */
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyPingResponse(
-        JNIEnv *env,
-        jclass clazz,
-        jlong correlation_id,
-        jbyteArray token_input) {
-    uint8_t token[PING_TOKEN_MAX];
-    uint8_t payload[MOONLIGHT_PROTOCOL_V1_TLV_HEADER_SIZE + PING_TOKEN_MAX];
-    size_t token_size = 0;
-    size_t payload_size = 0;
-    MoonlightProtocolV1TlvWriter writer;
-    MoonlightProtocolResult result;
-    jbyteArray output = NULL;
-    (void) clazz;
-    memset(token, 0, sizeof(token));
-    memset(payload, 0, sizeof(payload));
-    memset(&writer, 0, sizeof(writer));
+    JNIEnv *env, jclass clazz, jlong correlation_id, jbyteArray token_input) {
+  uint8_t token[PING_TOKEN_MAX];
+  uint8_t payload[MOONLIGHT_PROTOCOL_V1_TLV_HEADER_SIZE + PING_TOKEN_MAX];
+  size_t token_size = 0;
+  size_t payload_size = 0;
+  MoonlightProtocolV1TlvWriter writer;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(token, 0, sizeof(token));
+  memset(payload, 0, sizeof(payload));
+  memset(&writer, 0, sizeof(writer));
 
-    if (correlation_id == 0) {
-        throw_illegal_argument(
-                env,
-                "PING response correlationId must be nonzero");
-        goto cleanup;
-    }
-    if (!copy_bounded(
-                env,
-                token_input,
-                token,
-                sizeof(token),
-                &token_size,
-                "token must contain between 0 and 32 bytes")) {
-        goto cleanup;
-    }
-    result = MoonlightProtocolV1TlvWriterInitialize(
-            &writer,
-            payload,
-            sizeof(payload),
-            0);
-    if (result == MOONLIGHT_PROTOCOL_RESULT_OK && token_size != 0) {
-        result = MoonlightProtocolV1TlvWriterAppend(
-                &writer,
-                1,
-                0,
-                token,
-                token_size);
-    }
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "PING response token", result);
-        goto cleanup;
-    }
-    payload_size = MoonlightProtocolV1TlvWriterSize(&writer);
-    output = encode_post_ready_control_frame(
-            env,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_PING,
-            MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE,
-            (uint64_t) correlation_id,
-            payload,
-            payload_size);
+  if (correlation_id == 0) {
+    throw_illegal_argument(env, "PING response correlationId must be nonzero");
+    goto cleanup;
+  }
+  if (!copy_bounded(env, token_input, token, sizeof(token), &token_size,
+                    "token must contain between 0 and 32 bytes")) {
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1TlvWriterInitialize(&writer, payload,
+                                                  sizeof(payload), 0);
+  if (result == MOONLIGHT_PROTOCOL_RESULT_OK && token_size != 0) {
+    result =
+        MoonlightProtocolV1TlvWriterAppend(&writer, 1, 0, token, token_size);
+  }
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "PING response token", result);
+    goto cleanup;
+  }
+  payload_size = MoonlightProtocolV1TlvWriterSize(&writer);
+  output = encode_post_ready_control_frame(
+      env, MOONLIGHT_PROTOCOL_V1_MESSAGE_PING,
+      MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE, (uint64_t)correlation_id,
+      payload, payload_size);
 
 cleanup:
-    secure_clear(&writer, sizeof(writer));
-    secure_clear(payload, sizeof(payload));
-    secure_clear(token, sizeof(token));
-    return output;
+  secure_clear(&writer, sizeof(writer));
+  secure_clear(payload, sizeof(payload));
+  secure_clear(token, sizeof(token));
+  return output;
 }
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeBuildPairingProofTranscript(
-        JNIEnv *env,
-        jclass clazz,
-        jbyteArray exporter,
-        jbyteArray host_id,
-        jbyteArray host_identity,
-        jint credential_scheme,
-        jbyteArray credential_digest,
-        jbyteArray admission_hash) {
-    MoonlightProtocolV1PairingProofTranscript transcript;
-    uint8_t encoded[MOONLIGHT_PROTOCOL_V1_PAIRING_PROOF_TRANSCRIPT_SIZE];
-    (void) clazz;
-    memset(&transcript, 0, sizeof(transcript));
-    transcript.proof_format = MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_FORMAT;
-    transcript.credential_scheme = (MoonlightProtocolV1CredentialScheme) credential_scheme;
-    if (!copy_exact(
-                env,
-                exporter,
-                transcript.exporter,
-                sizeof(transcript.exporter),
-                "exporter must contain exactly 32 bytes") ||
-            !copy_exact(
-                env,
-                host_id,
-                transcript.host_id,
-                sizeof(transcript.host_id),
-                "hostId must contain exactly 16 bytes") ||
-            !copy_exact(
-                env,
-                host_identity,
-                transcript.host_identity,
-                sizeof(transcript.host_identity),
-                "hostIdentity must contain exactly 32 bytes") ||
-            !copy_exact(
-                env,
-                credential_digest,
-                transcript.credential_digest,
-                sizeof(transcript.credential_digest),
-                "credentialDigest must contain exactly 32 bytes") ||
-            !copy_exact(
-                env,
-                admission_hash,
-                transcript.admission_hash,
-                sizeof(transcript.admission_hash),
-                "admissionHash must contain exactly 32 bytes")) {
-        secure_clear(&transcript, sizeof(transcript));
-        secure_clear(encoded, sizeof(encoded));
-        return NULL;
-    }
-
-    MoonlightProtocolResult result = MoonlightProtocolV1BuildPairingProofTranscript(
-            &transcript,
-            encoded,
-            sizeof(encoded));
+    JNIEnv *env, jclass clazz, jbyteArray exporter, jbyteArray host_id,
+    jbyteArray host_identity, jint credential_scheme,
+    jbyteArray credential_digest, jbyteArray admission_hash) {
+  MoonlightProtocolV1PairingProofTranscript transcript;
+  uint8_t encoded[MOONLIGHT_PROTOCOL_V1_PAIRING_PROOF_TRANSCRIPT_SIZE];
+  (void)clazz;
+  memset(&transcript, 0, sizeof(transcript));
+  transcript.proof_format = MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_FORMAT;
+  transcript.credential_scheme =
+      (MoonlightProtocolV1CredentialScheme)credential_scheme;
+  if (!copy_exact(env, exporter, transcript.exporter,
+                  sizeof(transcript.exporter),
+                  "exporter must contain exactly 32 bytes") ||
+      !copy_exact(env, host_id, transcript.host_id, sizeof(transcript.host_id),
+                  "hostId must contain exactly 16 bytes") ||
+      !copy_exact(env, host_identity, transcript.host_identity,
+                  sizeof(transcript.host_identity),
+                  "hostIdentity must contain exactly 32 bytes") ||
+      !copy_exact(env, credential_digest, transcript.credential_digest,
+                  sizeof(transcript.credential_digest),
+                  "credentialDigest must contain exactly 32 bytes") ||
+      !copy_exact(env, admission_hash, transcript.admission_hash,
+                  sizeof(transcript.admission_hash),
+                  "admissionHash must contain exactly 32 bytes")) {
     secure_clear(&transcript, sizeof(transcript));
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        secure_clear(encoded, sizeof(encoded));
-        throw_protocol_result(env, "Pairing Proof transcript", result);
-        return NULL;
-    }
-    jbyteArray output = create_byte_array(env, encoded, sizeof(encoded));
     secure_clear(encoded, sizeof(encoded));
-    return output;
+    return NULL;
+  }
+
+  MoonlightProtocolResult result =
+      MoonlightProtocolV1BuildPairingProofTranscript(&transcript, encoded,
+                                                     sizeof(encoded));
+  secure_clear(&transcript, sizeof(transcript));
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    secure_clear(encoded, sizeof(encoded));
+    throw_protocol_result(env, "Pairing Proof transcript", result);
+    return NULL;
+  }
+  jbyteArray output = create_byte_array(env, encoded, sizeof(encoded));
+  secure_clear(encoded, sizeof(encoded));
+  return output;
 }
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeBuildStreamingProofTranscript(
-        JNIEnv *env,
-        jclass clazz,
-        jbyteArray exporter,
-        jbyteArray host_id,
-        jbyteArray host_identity,
-        jbyteArray principal_id,
-        jlong credential_epoch,
-        jlong authorization_generation,
-        jint credential_scheme,
-        jbyteArray credential_digest,
-        jbyteArray admission_hash) {
-    MoonlightProtocolV1StreamingProofTranscript transcript;
-    uint8_t encoded[MOONLIGHT_PROTOCOL_V1_STREAMING_PROOF_TRANSCRIPT_SIZE];
-    (void) clazz;
-    memset(&transcript, 0, sizeof(transcript));
-    transcript.proof_format = MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_FORMAT;
-    transcript.credential_epoch = (uint64_t) credential_epoch;
-    transcript.observed_authorization_generation =
-            (uint64_t) authorization_generation;
-    transcript.credential_scheme = (MoonlightProtocolV1CredentialScheme) credential_scheme;
-    if (!copy_exact(
-                env,
-                exporter,
-                transcript.exporter,
-                sizeof(transcript.exporter),
-                "exporter must contain exactly 32 bytes") ||
-            !copy_exact(
-                env,
-                host_id,
-                transcript.host_id,
-                sizeof(transcript.host_id),
-                "hostId must contain exactly 16 bytes") ||
-            !copy_exact(
-                env,
-                host_identity,
-                transcript.host_identity,
-                sizeof(transcript.host_identity),
-                "hostIdentity must contain exactly 32 bytes") ||
-            !copy_exact(
-                env,
-                principal_id,
-                transcript.principal_id,
-                sizeof(transcript.principal_id),
-                "principalId must contain exactly 16 bytes") ||
-            !copy_exact(
-                env,
-                credential_digest,
-                transcript.credential_digest,
-                sizeof(transcript.credential_digest),
-                "credentialDigest must contain exactly 32 bytes") ||
-            !copy_exact(
-                env,
-                admission_hash,
-                transcript.admission_hash,
-                sizeof(transcript.admission_hash),
-                "admissionHash must contain exactly 32 bytes")) {
-        secure_clear(&transcript, sizeof(transcript));
-        secure_clear(encoded, sizeof(encoded));
-        return NULL;
-    }
-
-    MoonlightProtocolResult result = MoonlightProtocolV1BuildStreamingProofTranscript(
-            &transcript,
-            encoded,
-            sizeof(encoded));
+    JNIEnv *env, jclass clazz, jbyteArray exporter, jbyteArray host_id,
+    jbyteArray host_identity, jbyteArray principal_id, jlong credential_epoch,
+    jlong authorization_generation, jint credential_scheme,
+    jbyteArray credential_digest, jbyteArray admission_hash) {
+  MoonlightProtocolV1StreamingProofTranscript transcript;
+  uint8_t encoded[MOONLIGHT_PROTOCOL_V1_STREAMING_PROOF_TRANSCRIPT_SIZE];
+  (void)clazz;
+  memset(&transcript, 0, sizeof(transcript));
+  transcript.proof_format = MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_FORMAT;
+  transcript.credential_epoch = (uint64_t)credential_epoch;
+  transcript.observed_authorization_generation =
+      (uint64_t)authorization_generation;
+  transcript.credential_scheme =
+      (MoonlightProtocolV1CredentialScheme)credential_scheme;
+  if (!copy_exact(env, exporter, transcript.exporter,
+                  sizeof(transcript.exporter),
+                  "exporter must contain exactly 32 bytes") ||
+      !copy_exact(env, host_id, transcript.host_id, sizeof(transcript.host_id),
+                  "hostId must contain exactly 16 bytes") ||
+      !copy_exact(env, host_identity, transcript.host_identity,
+                  sizeof(transcript.host_identity),
+                  "hostIdentity must contain exactly 32 bytes") ||
+      !copy_exact(env, principal_id, transcript.principal_id,
+                  sizeof(transcript.principal_id),
+                  "principalId must contain exactly 16 bytes") ||
+      !copy_exact(env, credential_digest, transcript.credential_digest,
+                  sizeof(transcript.credential_digest),
+                  "credentialDigest must contain exactly 32 bytes") ||
+      !copy_exact(env, admission_hash, transcript.admission_hash,
+                  sizeof(transcript.admission_hash),
+                  "admissionHash must contain exactly 32 bytes")) {
     secure_clear(&transcript, sizeof(transcript));
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        secure_clear(encoded, sizeof(encoded));
-        throw_protocol_result(env, "Streaming Proof transcript", result);
-        return NULL;
-    }
-    jbyteArray output = create_byte_array(env, encoded, sizeof(encoded));
     secure_clear(encoded, sizeof(encoded));
-    return output;
+    return NULL;
+  }
+
+  MoonlightProtocolResult result =
+      MoonlightProtocolV1BuildStreamingProofTranscript(&transcript, encoded,
+                                                       sizeof(encoded));
+  secure_clear(&transcript, sizeof(transcript));
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    secure_clear(encoded, sizeof(encoded));
+    throw_protocol_result(env, "Streaming Proof transcript", result);
+    return NULL;
+  }
+  jbyteArray output = create_byte_array(env, encoded, sizeof(encoded));
+  secure_clear(encoded, sizeof(encoded));
+  return output;
 }
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePairingClientProof(
-        JNIEnv *env,
-        jclass clazz,
-        jint credential_scheme,
-        jbyteArray credential_spki,
-        jbyteArray admission_hash,
-        jbyteArray signature) {
-    MoonlightProtocolV1PairingClientProofRequest request;
-    uint8_t encoded[MOONLIGHT_PROTOCOL_V1_PAIRING_CLIENT_PROOF_REQUEST_PAYLOAD_MAX];
-    size_t encoded_size = 0;
-    (void) clazz;
-    memset(&request, 0, sizeof(request));
-    request.proof_format = MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_FORMAT;
-    request.credential_scheme = (MoonlightProtocolV1CredentialScheme) credential_scheme;
-    if (!copy_bounded(
-                env,
-                credential_spki,
-                request.credential_spki,
-                sizeof(request.credential_spki),
-                &request.credential_spki_size,
-                "credentialSpki exceeds the protocol maximum") ||
-            !copy_exact(
-                env,
-                admission_hash,
-                request.admission_hash,
-                sizeof(request.admission_hash),
-                "admissionHash must contain exactly 32 bytes") ||
-            !copy_bounded(
-                env,
-                signature,
-                request.signature,
-                sizeof(request.signature),
-                &request.signature_size,
-                "signature exceeds the protocol maximum")) {
-        secure_clear(&request, sizeof(request));
-        secure_clear(encoded, sizeof(encoded));
-        return NULL;
-    }
-
-    MoonlightProtocolResult result = MoonlightProtocolV1EncodePairingClientProofRequest(
-            &request,
-            encoded,
-            sizeof(encoded),
-            &encoded_size);
+    JNIEnv *env, jclass clazz, jint credential_scheme,
+    jbyteArray credential_spki, jbyteArray admission_hash,
+    jbyteArray signature) {
+  MoonlightProtocolV1PairingClientProofRequest request;
+  uint8_t
+      encoded[MOONLIGHT_PROTOCOL_V1_PAIRING_CLIENT_PROOF_REQUEST_PAYLOAD_MAX];
+  size_t encoded_size = 0;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  request.proof_format = MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_FORMAT;
+  request.credential_scheme =
+      (MoonlightProtocolV1CredentialScheme)credential_scheme;
+  if (!copy_bounded(env, credential_spki, request.credential_spki,
+                    sizeof(request.credential_spki),
+                    &request.credential_spki_size,
+                    "credentialSpki exceeds the protocol maximum") ||
+      !copy_exact(env, admission_hash, request.admission_hash,
+                  sizeof(request.admission_hash),
+                  "admissionHash must contain exactly 32 bytes") ||
+      !copy_bounded(env, signature, request.signature,
+                    sizeof(request.signature), &request.signature_size,
+                    "signature exceeds the protocol maximum")) {
     secure_clear(&request, sizeof(request));
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        secure_clear(encoded, sizeof(encoded));
-        throw_protocol_result(env, "Pairing CLIENT_PROOF", result);
-        return NULL;
-    }
-    jbyteArray output = create_byte_array(env, encoded, encoded_size);
     secure_clear(encoded, sizeof(encoded));
-    return output;
+    return NULL;
+  }
+
+  MoonlightProtocolResult result =
+      MoonlightProtocolV1EncodePairingClientProofRequest(
+          &request, encoded, sizeof(encoded), &encoded_size);
+  secure_clear(&request, sizeof(request));
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    secure_clear(encoded, sizeof(encoded));
+    throw_protocol_result(env, "Pairing CLIENT_PROOF", result);
+    return NULL;
+  }
+  jbyteArray output = create_byte_array(env, encoded, encoded_size);
+  secure_clear(encoded, sizeof(encoded));
+  return output;
 }
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeStreamingClientProof(
-        JNIEnv *env,
-        jclass clazz,
-        jbyteArray principal_id,
-        jlong credential_epoch,
-        jlong authorization_generation,
-        jbyteArray admission_hash,
-        jbyteArray signature,
-        jint credential_scheme) {
-    MoonlightProtocolV1StreamingClientProofRequest request;
-    uint8_t encoded[MOONLIGHT_PROTOCOL_V1_STREAMING_CLIENT_PROOF_REQUEST_PAYLOAD_MAX];
-    size_t encoded_size = 0;
-    (void) clazz;
-    memset(&request, 0, sizeof(request));
-    request.proof_format = MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_FORMAT;
-    request.credential_epoch = (uint64_t) credential_epoch;
-    request.observed_authorization_generation =
-            (uint64_t) authorization_generation;
-    if (!copy_exact(
-                env,
-                principal_id,
-                request.principal_id,
-                sizeof(request.principal_id),
-                "principalId must contain exactly 16 bytes") ||
-            !copy_exact(
-                env,
-                admission_hash,
-                request.admission_hash,
-                sizeof(request.admission_hash),
-                "admissionHash must contain exactly 32 bytes") ||
-            !copy_bounded(
-                env,
-                signature,
-                request.signature,
-                sizeof(request.signature),
-                &request.signature_size,
-                "signature exceeds the protocol maximum")) {
-        secure_clear(&request, sizeof(request));
-        secure_clear(encoded, sizeof(encoded));
-        return NULL;
-    }
-
-    MoonlightProtocolResult result = MoonlightProtocolV1EncodeStreamingClientProofRequest(
-            &request,
-            (MoonlightProtocolV1CredentialScheme) credential_scheme,
-            encoded,
-            sizeof(encoded),
-            &encoded_size);
+    JNIEnv *env, jclass clazz, jbyteArray principal_id, jlong credential_epoch,
+    jlong authorization_generation, jbyteArray admission_hash,
+    jbyteArray signature, jint credential_scheme) {
+  MoonlightProtocolV1StreamingClientProofRequest request;
+  uint8_t
+      encoded[MOONLIGHT_PROTOCOL_V1_STREAMING_CLIENT_PROOF_REQUEST_PAYLOAD_MAX];
+  size_t encoded_size = 0;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  request.proof_format = MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_FORMAT;
+  request.credential_epoch = (uint64_t)credential_epoch;
+  request.observed_authorization_generation =
+      (uint64_t)authorization_generation;
+  if (!copy_exact(env, principal_id, request.principal_id,
+                  sizeof(request.principal_id),
+                  "principalId must contain exactly 16 bytes") ||
+      !copy_exact(env, admission_hash, request.admission_hash,
+                  sizeof(request.admission_hash),
+                  "admissionHash must contain exactly 32 bytes") ||
+      !copy_bounded(env, signature, request.signature,
+                    sizeof(request.signature), &request.signature_size,
+                    "signature exceeds the protocol maximum")) {
     secure_clear(&request, sizeof(request));
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        secure_clear(encoded, sizeof(encoded));
-        throw_protocol_result(env, "Streaming CLIENT_PROOF", result);
-        return NULL;
-    }
-    jbyteArray output = create_byte_array(env, encoded, encoded_size);
     secure_clear(encoded, sizeof(encoded));
-    return output;
+    return NULL;
+  }
+
+  MoonlightProtocolResult result =
+      MoonlightProtocolV1EncodeStreamingClientProofRequest(
+          &request, (MoonlightProtocolV1CredentialScheme)credential_scheme,
+          encoded, sizeof(encoded), &encoded_size);
+  secure_clear(&request, sizeof(request));
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    secure_clear(encoded, sizeof(encoded));
+    throw_protocol_result(env, "Streaming CLIENT_PROOF", result);
+    return NULL;
+  }
+  jbyteArray output = create_byte_array(env, encoded, encoded_size);
+  secure_clear(encoded, sizeof(encoded));
+  return output;
 }
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePairingAdmission(
-        JNIEnv *env,
-        jclass clazz,
-        jbyteArray host_id,
-        jbyteArray token_id,
-        jbyteArray invitation_secret,
-        jbyteArray client_name_utf8) {
-    MoonlightProtocolV1PairRequest request;
-    MoonlightProtocolV1MessageEnvelope envelope;
-    uint8_t encoded[ADMISSION_REQUEST_MAX];
-    size_t payload_size = 0;
-    MoonlightProtocolResult result;
-    (void)clazz;
-    memset(&request, 0, sizeof(request));
-    memset(&envelope, 0, sizeof(envelope));
-    memset(encoded, 0, sizeof(encoded));
+    JNIEnv *env, jclass clazz, jbyteArray host_id, jbyteArray token_id,
+    jbyteArray invitation_secret, jbyteArray client_name_utf8) {
+  MoonlightProtocolV1PairRequest request;
+  MoonlightProtocolV1MessageEnvelope envelope;
+  uint8_t encoded[ADMISSION_REQUEST_MAX];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(encoded, 0, sizeof(encoded));
 
-    if (!copy_exact(
-                env,
-                host_id,
-                request.host_id,
-                sizeof(request.host_id),
-                "hostId must contain exactly 16 bytes") ||
-        !copy_exact(
-                env,
-                token_id,
-                request.token_id,
-                sizeof(request.token_id),
-                "tokenId must contain exactly 16 bytes") ||
-        !copy_exact(
-                env,
-                invitation_secret,
-                request.invitation_secret,
-                sizeof(request.invitation_secret),
-                "invitationSecret must contain exactly 32 bytes") ||
-        !copy_bounded(
-                env,
-                client_name_utf8,
-                request.client_name,
-                sizeof(request.client_name),
-                &request.client_name_size,
-                "clientNameUtf8 exceeds the protocol maximum")) {
-        secure_clear(&request, sizeof(request));
-        secure_clear(encoded, sizeof(encoded));
-        return NULL;
-    }
-
-    result = MoonlightProtocolV1EncodePairRequest(
-            &request,
-            encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_PAIR_REQUEST_PAYLOAD_MAX,
-            &payload_size);
+  if (!copy_exact(env, host_id, request.host_id, sizeof(request.host_id),
+                  "hostId must contain exactly 16 bytes") ||
+      !copy_exact(env, token_id, request.token_id, sizeof(request.token_id),
+                  "tokenId must contain exactly 16 bytes") ||
+      !copy_exact(env, invitation_secret, request.invitation_secret,
+                  sizeof(request.invitation_secret),
+                  "invitationSecret must contain exactly 32 bytes") ||
+      !copy_bounded(env, client_name_utf8, request.client_name,
+                    sizeof(request.client_name), &request.client_name_size,
+                    "clientNameUtf8 exceeds the protocol maximum")) {
     secure_clear(&request, sizeof(request));
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        secure_clear(encoded, sizeof(encoded));
-        throw_protocol_result(env, "PAIR_REQUEST admission", result);
-        return NULL;
-    }
-
-    envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_PAIR_REQUEST;
-    envelope.flags = 0;
-    envelope.payload_length = (uint32_t)payload_size;
-    envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
-    envelope.correlation_id = ADMISSION_CORRELATION_ID;
-    result = MoonlightProtocolV1EncodeMessageEnvelope(
-            &envelope,
-            MOONLIGHT_PROTOCOL_V1_PAIR_CONTROL_PAYLOAD_MAX,
-            encoded,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        secure_clear(encoded, sizeof(encoded));
-        throw_protocol_result(env, "PAIR_REQUEST envelope", result);
-        return NULL;
-    }
-
-    jbyteArray output = create_byte_array(
-            env, encoded, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + payload_size);
     secure_clear(encoded, sizeof(encoded));
-    return output;
+    return NULL;
+  }
+
+  result = MoonlightProtocolV1EncodePairRequest(
+      &request, encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_PAIR_REQUEST_PAYLOAD_MAX, &payload_size);
+  secure_clear(&request, sizeof(request));
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    secure_clear(encoded, sizeof(encoded));
+    throw_protocol_result(env, "PAIR_REQUEST admission", result);
+    return NULL;
+  }
+
+  envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_PAIR_REQUEST;
+  envelope.flags = 0;
+  envelope.payload_length = (uint32_t)payload_size;
+  envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
+  envelope.correlation_id = ADMISSION_CORRELATION_ID;
+  result = MoonlightProtocolV1EncodeMessageEnvelope(
+      &envelope, MOONLIGHT_PROTOCOL_V1_PAIR_CONTROL_PAYLOAD_MAX, encoded,
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    secure_clear(encoded, sizeof(encoded));
+    throw_protocol_result(env, "PAIR_REQUEST envelope", result);
+    return NULL;
+  }
+
+  jbyteArray output = create_byte_array(
+      env, encoded, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + payload_size);
+  secure_clear(encoded, sizeof(encoded));
+  return output;
 }
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeStreamingAdmission(
-        JNIEnv *env, jclass clazz, jlong capability_bits, jbyteArray software_version_utf8) {
-    MoonlightProtocolV1ClientHelloRequest request;
-    MoonlightProtocolV1MessageEnvelope envelope;
-    uint8_t
-            encoded[MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
-                    MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_REQUEST_PAYLOAD_MAX];
-    size_t payload_size = 0;
-    MoonlightProtocolResult result;
-    (void)clazz;
-    memset(&request, 0, sizeof(request));
-    memset(&envelope, 0, sizeof(envelope));
-    memset(encoded, 0, sizeof(encoded));
-    request.protocol_minor = MOONLIGHT_PROTOCOL_V1_MINOR;
-    request.capability_bits = (uint64_t)capability_bits;
+    JNIEnv *env, jclass clazz, jlong capability_bits,
+    jbyteArray software_version_utf8) {
+  MoonlightProtocolV1ClientHelloRequest request;
+  MoonlightProtocolV1MessageEnvelope envelope;
+  uint8_t encoded[MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
+                  MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_REQUEST_PAYLOAD_MAX];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(encoded, 0, sizeof(encoded));
+  request.protocol_minor = MOONLIGHT_PROTOCOL_V1_MINOR;
+  request.capability_bits = (uint64_t)capability_bits;
 
-    if (!copy_bounded(
-                env,
-                software_version_utf8,
-                request.software_version,
-                sizeof(request.software_version),
-                &request.software_version_size,
-                "softwareVersionUtf8 exceeds the protocol maximum")) {
-        secure_clear(&request, sizeof(request));
-        secure_clear(encoded, sizeof(encoded));
-        return NULL;
-    }
-
-    result = MoonlightProtocolV1EncodeClientHelloRequest(
-            &request,
-            encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_REQUEST_PAYLOAD_MAX,
-            &payload_size);
+  if (!copy_bounded(env, software_version_utf8, request.software_version,
+                    sizeof(request.software_version),
+                    &request.software_version_size,
+                    "softwareVersionUtf8 exceeds the protocol maximum")) {
     secure_clear(&request, sizeof(request));
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        secure_clear(encoded, sizeof(encoded));
-        throw_protocol_result(env, "CLIENT_HELLO admission", result);
-        return NULL;
-    }
-
-    envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_HELLO;
-    envelope.flags = 0;
-    envelope.payload_length = (uint32_t)payload_size;
-    envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
-    envelope.correlation_id = ADMISSION_CORRELATION_ID;
-    result = MoonlightProtocolV1EncodeMessageEnvelope(
-            &envelope,
-            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
-            encoded,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        secure_clear(encoded, sizeof(encoded));
-        throw_protocol_result(env, "CLIENT_HELLO envelope", result);
-        return NULL;
-    }
-
-    jbyteArray output = create_byte_array(
-            env, encoded, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + payload_size);
     secure_clear(encoded, sizeof(encoded));
-    return output;
+    return NULL;
+  }
+
+  result = MoonlightProtocolV1EncodeClientHelloRequest(
+      &request, encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_REQUEST_PAYLOAD_MAX, &payload_size);
+  secure_clear(&request, sizeof(request));
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    secure_clear(encoded, sizeof(encoded));
+    throw_protocol_result(env, "CLIENT_HELLO admission", result);
+    return NULL;
+  }
+
+  envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_HELLO;
+  envelope.flags = 0;
+  envelope.payload_length = (uint32_t)payload_size;
+  envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
+  envelope.correlation_id = ADMISSION_CORRELATION_ID;
+  result = MoonlightProtocolV1EncodeMessageEnvelope(
+      &envelope, MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, encoded,
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    secure_clear(encoded, sizeof(encoded));
+    throw_protocol_result(env, "CLIENT_HELLO envelope", result);
+    return NULL;
+  }
+
+  jbyteArray output = create_byte_array(
+      env, encoded, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + payload_size);
+  secure_clear(encoded, sizeof(encoded));
+  return output;
 }
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeAssembleProofFirstAdmission(
-        JNIEnv *env,
-        jclass clazz,
-        jint profile,
-        jint credential_scheme,
-        jbyteArray proof_payload_input,
-        jbyteArray admission_request_input) {
-    MoonlightProtocolV1MessageEnvelope admission_envelope;
-    MoonlightProtocolV1MessageEnvelope proof_envelope;
-    MoonlightProtocolV1LanePreface preface;
-    MoonlightProtocolV1PairingClientProofRequest pairing_proof;
-    MoonlightProtocolV1StreamingClientProofRequest streaming_proof;
-    MoonlightProtocolV1PairRequest pairing_admission;
-    MoonlightProtocolV1ClientHelloRequest streaming_admission;
-    uint8_t proof_payload[MOONLIGHT_PROTOCOL_V1_PAIRING_CLIENT_PROOF_REQUEST_PAYLOAD_MAX];
-    uint8_t admission_request[ADMISSION_REQUEST_MAX];
-    uint8_t admission_hash[SHA256_DIGEST_LENGTH];
-    uint8_t proof_admission_hash[MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_SHA256_SIZE];
-    uint8_t encoded[PROOF_FIRST_ADMISSION_MAX];
-    size_t proof_payload_size = 0;
-    size_t admission_request_size = 0;
-    size_t encoded_size;
-    uint32_t payload_limit;
-    MoonlightProtocolV1MessageType expected_admission_type;
-    MoonlightProtocolResult result;
-    jbyteArray output = NULL;
-    (void)clazz;
+    JNIEnv *env, jclass clazz, jint profile, jint credential_scheme,
+    jbyteArray proof_payload_input, jbyteArray admission_request_input) {
+  MoonlightProtocolV1MessageEnvelope admission_envelope;
+  MoonlightProtocolV1MessageEnvelope proof_envelope;
+  MoonlightProtocolV1LanePreface preface;
+  MoonlightProtocolV1PairingClientProofRequest pairing_proof;
+  MoonlightProtocolV1StreamingClientProofRequest streaming_proof;
+  MoonlightProtocolV1PairRequest pairing_admission;
+  MoonlightProtocolV1ClientHelloRequest streaming_admission;
+  uint8_t proof_payload
+      [MOONLIGHT_PROTOCOL_V1_PAIRING_CLIENT_PROOF_REQUEST_PAYLOAD_MAX];
+  uint8_t admission_request[ADMISSION_REQUEST_MAX];
+  uint8_t admission_hash[SHA256_DIGEST_LENGTH];
+  uint8_t proof_admission_hash[MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_SHA256_SIZE];
+  uint8_t encoded[PROOF_FIRST_ADMISSION_MAX];
+  size_t proof_payload_size = 0;
+  size_t admission_request_size = 0;
+  size_t encoded_size;
+  uint32_t payload_limit;
+  MoonlightProtocolV1MessageType expected_admission_type;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
 
-    memset(&admission_envelope, 0, sizeof(admission_envelope));
-    memset(&proof_envelope, 0, sizeof(proof_envelope));
-    memset(&preface, 0, sizeof(preface));
-    memset(&pairing_proof, 0, sizeof(pairing_proof));
-    memset(&streaming_proof, 0, sizeof(streaming_proof));
-    memset(&pairing_admission, 0, sizeof(pairing_admission));
-    memset(&streaming_admission, 0, sizeof(streaming_admission));
-    memset(proof_payload, 0, sizeof(proof_payload));
-    memset(admission_request, 0, sizeof(admission_request));
-    memset(admission_hash, 0, sizeof(admission_hash));
-    memset(proof_admission_hash, 0, sizeof(proof_admission_hash));
-    memset(encoded, 0, sizeof(encoded));
+  memset(&admission_envelope, 0, sizeof(admission_envelope));
+  memset(&proof_envelope, 0, sizeof(proof_envelope));
+  memset(&preface, 0, sizeof(preface));
+  memset(&pairing_proof, 0, sizeof(pairing_proof));
+  memset(&streaming_proof, 0, sizeof(streaming_proof));
+  memset(&pairing_admission, 0, sizeof(pairing_admission));
+  memset(&streaming_admission, 0, sizeof(streaming_admission));
+  memset(proof_payload, 0, sizeof(proof_payload));
+  memset(admission_request, 0, sizeof(admission_request));
+  memset(admission_hash, 0, sizeof(admission_hash));
+  memset(proof_admission_hash, 0, sizeof(proof_admission_hash));
+  memset(encoded, 0, sizeof(encoded));
 
-    if (profile == PROTOCOL_PROFILE_PAIRING) {
-        preface.kind = MOONLIGHT_PROTOCOL_V1_LANE_PAIR_CONTROL;
-        expected_admission_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_PAIR_REQUEST;
-        payload_limit = MOONLIGHT_PROTOCOL_V1_PAIR_CONTROL_PAYLOAD_MAX;
-    } else if (profile == PROTOCOL_PROFILE_STREAMING) {
-        preface.kind = MOONLIGHT_PROTOCOL_V1_LANE_CONTROL;
-        expected_admission_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_HELLO;
-        payload_limit = MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX;
-    } else {
-        throw_illegal_argument(env, "Unknown protocol-v1 profile");
-        goto cleanup;
-    }
-    preface.session_wire_id = 0;
+  if (profile == PROTOCOL_PROFILE_PAIRING) {
+    preface.kind = MOONLIGHT_PROTOCOL_V1_LANE_PAIR_CONTROL;
+    expected_admission_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_PAIR_REQUEST;
+    payload_limit = MOONLIGHT_PROTOCOL_V1_PAIR_CONTROL_PAYLOAD_MAX;
+  } else if (profile == PROTOCOL_PROFILE_STREAMING) {
+    preface.kind = MOONLIGHT_PROTOCOL_V1_LANE_CONTROL;
+    expected_admission_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_HELLO;
+    payload_limit = MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX;
+  } else {
+    throw_illegal_argument(env, "Unknown protocol-v1 profile");
+    goto cleanup;
+  }
+  preface.session_wire_id = 0;
 
-    if (!copy_bounded(
-                env,
-                proof_payload_input,
-                proof_payload,
-                sizeof(proof_payload),
-                &proof_payload_size,
-                "proofPayload exceeds the protocol maximum") ||
-        !copy_bounded(
-                env,
-                admission_request_input,
-                admission_request,
-                sizeof(admission_request),
-                &admission_request_size,
-                "admissionRequest exceeds the protocol maximum")) {
-        goto cleanup;
-    }
-    if (admission_request_size < MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
-        throw_illegal_argument(env, "admissionRequest is truncated");
-        goto cleanup;
-    }
+  if (!copy_bounded(env, proof_payload_input, proof_payload,
+                    sizeof(proof_payload), &proof_payload_size,
+                    "proofPayload exceeds the protocol maximum") ||
+      !copy_bounded(env, admission_request_input, admission_request,
+                    sizeof(admission_request), &admission_request_size,
+                    "admissionRequest exceeds the protocol maximum")) {
+    goto cleanup;
+  }
+  if (admission_request_size < MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+    throw_illegal_argument(env, "admissionRequest is truncated");
+    goto cleanup;
+  }
 
-    result = MoonlightProtocolV1DecodeMessageEnvelope(
-            admission_request,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            payload_limit,
-            &admission_envelope);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK ||
-        admission_envelope.message_type != expected_admission_type ||
-        admission_envelope.flags != 0 ||
-        admission_envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
-        admission_envelope.correlation_id != ADMISSION_CORRELATION_ID ||
-        admission_envelope.payload_length !=
-                admission_request_size - MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
-        throw_illegal_argument(env, "admissionRequest is not the canonical bound request");
-        goto cleanup;
-    }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      admission_request, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      payload_limit, &admission_envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK ||
+      admission_envelope.message_type != expected_admission_type ||
+      admission_envelope.flags != 0 ||
+      admission_envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      admission_envelope.correlation_id != ADMISSION_CORRELATION_ID ||
+      admission_envelope.payload_length !=
+          admission_request_size -
+              MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+    throw_illegal_argument(
+        env, "admissionRequest is not the canonical bound request");
+    goto cleanup;
+  }
 
-    if (profile == PROTOCOL_PROFILE_PAIRING) {
-        result = MoonlightProtocolV1DecodePairRequest(
-                admission_request + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-                admission_envelope.payload_length,
-                &pairing_admission);
-    } else {
-        result = MoonlightProtocolV1DecodeClientHelloRequest(
-                admission_request + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-                admission_envelope.payload_length,
-                &streaming_admission);
-    }
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "Admission request payload", result);
-        goto cleanup;
-    }
+  if (profile == PROTOCOL_PROFILE_PAIRING) {
+    result = MoonlightProtocolV1DecodePairRequest(
+        admission_request + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+        admission_envelope.payload_length, &pairing_admission);
+  } else {
+    result = MoonlightProtocolV1DecodeClientHelloRequest(
+        admission_request + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+        admission_envelope.payload_length, &streaming_admission);
+  }
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "Admission request payload", result);
+    goto cleanup;
+  }
 
-    if (profile == PROTOCOL_PROFILE_PAIRING) {
-        result = MoonlightProtocolV1DecodePairingClientProofRequest(
-                proof_payload, proof_payload_size, &pairing_proof);
-        if (result == MOONLIGHT_PROTOCOL_RESULT_OK &&
-            pairing_proof.credential_scheme !=
-                    (MoonlightProtocolV1CredentialScheme)credential_scheme) {
-            result = MOONLIGHT_PROTOCOL_RESULT_CONTEXT_MISMATCH;
-        }
-        if (result == MOONLIGHT_PROTOCOL_RESULT_OK) {
-            memcpy(proof_admission_hash,
-                   pairing_proof.admission_hash,
-                   sizeof(proof_admission_hash));
-        }
-    } else {
-        result = MoonlightProtocolV1DecodeStreamingClientProofRequest(
-                proof_payload,
-                proof_payload_size,
-                (MoonlightProtocolV1CredentialScheme)credential_scheme,
-                &streaming_proof);
-        if (result == MOONLIGHT_PROTOCOL_RESULT_OK) {
-            memcpy(proof_admission_hash,
-                   streaming_proof.admission_hash,
-                   sizeof(proof_admission_hash));
-        }
+  if (profile == PROTOCOL_PROFILE_PAIRING) {
+    result = MoonlightProtocolV1DecodePairingClientProofRequest(
+        proof_payload, proof_payload_size, &pairing_proof);
+    if (result == MOONLIGHT_PROTOCOL_RESULT_OK &&
+        pairing_proof.credential_scheme !=
+            (MoonlightProtocolV1CredentialScheme)credential_scheme) {
+      result = MOONLIGHT_PROTOCOL_RESULT_CONTEXT_MISMATCH;
     }
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "CLIENT_PROOF payload", result);
-        goto cleanup;
+    if (result == MOONLIGHT_PROTOCOL_RESULT_OK) {
+      memcpy(proof_admission_hash, pairing_proof.admission_hash,
+             sizeof(proof_admission_hash));
     }
+  } else {
+    result = MoonlightProtocolV1DecodeStreamingClientProofRequest(
+        proof_payload, proof_payload_size,
+        (MoonlightProtocolV1CredentialScheme)credential_scheme,
+        &streaming_proof);
+    if (result == MOONLIGHT_PROTOCOL_RESULT_OK) {
+      memcpy(proof_admission_hash, streaming_proof.admission_hash,
+             sizeof(proof_admission_hash));
+    }
+  }
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "CLIENT_PROOF payload", result);
+    goto cleanup;
+  }
 
-    if (SHA256(admission_request, admission_request_size, admission_hash) == NULL ||
-        !constant_time_equal(admission_hash, proof_admission_hash, sizeof(admission_hash))) {
-        throw_illegal_argument(env, "CLIENT_PROOF admission hash does not match admissionRequest");
-        goto cleanup;
-    }
+  if (SHA256(admission_request, admission_request_size, admission_hash) ==
+          NULL ||
+      !constant_time_equal(admission_hash, proof_admission_hash,
+                           sizeof(admission_hash))) {
+    throw_illegal_argument(
+        env, "CLIENT_PROOF admission hash does not match admissionRequest");
+    goto cleanup;
+  }
 
-    result = MoonlightProtocolV1EncodeLanePreface(
-            &preface, encoded, MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "Stream-zero lane preface", result);
-        goto cleanup;
-    }
+  result = MoonlightProtocolV1EncodeLanePreface(
+      &preface, encoded, MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "Stream-zero lane preface", result);
+    goto cleanup;
+  }
 
-    proof_envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_PROOF;
-    proof_envelope.flags = 0;
-    proof_envelope.payload_length = (uint32_t)proof_payload_size;
-    proof_envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
-    proof_envelope.correlation_id = CLIENT_PROOF_CORRELATION_ID;
-    result = MoonlightProtocolV1EncodeMessageEnvelope(
-            &proof_envelope,
-            payload_limit,
-            encoded + MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "CLIENT_PROOF envelope", result);
-        goto cleanup;
-    }
+  proof_envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_PROOF;
+  proof_envelope.flags = 0;
+  proof_envelope.payload_length = (uint32_t)proof_payload_size;
+  proof_envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
+  proof_envelope.correlation_id = CLIENT_PROOF_CORRELATION_ID;
+  result = MoonlightProtocolV1EncodeMessageEnvelope(
+      &proof_envelope, payload_limit,
+      encoded + MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "CLIENT_PROOF envelope", result);
+    goto cleanup;
+  }
 
-    encoded_size =
-            MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE;
-    memcpy(encoded + encoded_size, proof_payload, proof_payload_size);
-    encoded_size += proof_payload_size;
-    memcpy(encoded + encoded_size, admission_request, admission_request_size);
-    encoded_size += admission_request_size;
-    output = create_byte_array(env, encoded, encoded_size);
+  encoded_size = MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE +
+                 MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE;
+  memcpy(encoded + encoded_size, proof_payload, proof_payload_size);
+  encoded_size += proof_payload_size;
+  memcpy(encoded + encoded_size, admission_request, admission_request_size);
+  encoded_size += admission_request_size;
+  output = create_byte_array(env, encoded, encoded_size);
 
 cleanup:
-    secure_clear(&pairing_proof, sizeof(pairing_proof));
-    secure_clear(&streaming_proof, sizeof(streaming_proof));
-    secure_clear(&pairing_admission, sizeof(pairing_admission));
-    secure_clear(&streaming_admission, sizeof(streaming_admission));
-    secure_clear(proof_payload, sizeof(proof_payload));
-    secure_clear(admission_request, sizeof(admission_request));
-    secure_clear(admission_hash, sizeof(admission_hash));
-    secure_clear(proof_admission_hash, sizeof(proof_admission_hash));
-    secure_clear(encoded, sizeof(encoded));
-    return output;
+  secure_clear(&pairing_proof, sizeof(pairing_proof));
+  secure_clear(&streaming_proof, sizeof(streaming_proof));
+  secure_clear(&pairing_admission, sizeof(pairing_admission));
+  secure_clear(&streaming_admission, sizeof(streaming_admission));
+  secure_clear(proof_payload, sizeof(proof_payload));
+  secure_clear(admission_request, sizeof(admission_request));
+  secure_clear(admission_hash, sizeof(admission_hash));
+  secure_clear(proof_admission_hash, sizeof(proof_admission_hash));
+  secure_clear(encoded, sizeof(encoded));
+  return output;
 }
 
 JNIEXPORT jobject JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePairingAdmissionResponse(
-        JNIEnv *env,
-        jclass clazz,
-        jbyteArray response_bytes_input) {
-    uint8_t response_bytes[PAIRING_ADMISSION_RESPONSE_SIZE];
-    MoonlightProtocolV1PairResponse response;
-    jclass response_class = NULL;
-    jmethodID constructor = NULL;
-    jbyteArray principal_id = NULL;
-    jbyteArray host_id = NULL;
-    jobject output = NULL;
-    MoonlightProtocolResult result;
-    (void) clazz;
-    memset(response_bytes, 0, sizeof(response_bytes));
-    memset(&response, 0, sizeof(response));
+    JNIEnv *env, jclass clazz, jbyteArray response_bytes_input) {
+  uint8_t response_bytes[PAIRING_ADMISSION_RESPONSE_SIZE];
+  MoonlightProtocolV1PairResponse response;
+  jclass response_class = NULL;
+  jmethodID constructor = NULL;
+  jbyteArray principal_id = NULL;
+  jbyteArray host_id = NULL;
+  jobject output = NULL;
+  MoonlightProtocolResult result;
+  (void)clazz;
+  memset(response_bytes, 0, sizeof(response_bytes));
+  memset(&response, 0, sizeof(response));
 
-    if (!copy_exact(
-                env,
-                response_bytes_input,
-                response_bytes,
-                sizeof(response_bytes),
-                "Pairing response must have the exact successful byte count")) {
-        goto cleanup;
-    }
-    if (!decode_success_response_envelopes(
-                env,
-                response_bytes,
-                sizeof(response_bytes),
-                MOONLIGHT_PROTOCOL_V1_MESSAGE_PAIR_REQUEST,
-                MOONLIGHT_PROTOCOL_V1_PAIR_RESPONSE_PAYLOAD_SIZE,
-                MOONLIGHT_PROTOCOL_V1_PAIR_CONTROL_PAYLOAD_MAX)) {
-        goto cleanup;
-    }
+  if (!copy_exact(
+          env, response_bytes_input, response_bytes, sizeof(response_bytes),
+          "Pairing response must have the exact successful byte count")) {
+    goto cleanup;
+  }
+  if (!decode_success_response_envelopes(
+          env, response_bytes, sizeof(response_bytes),
+          MOONLIGHT_PROTOCOL_V1_MESSAGE_PAIR_REQUEST,
+          MOONLIGHT_PROTOCOL_V1_PAIR_RESPONSE_PAYLOAD_SIZE,
+          MOONLIGHT_PROTOCOL_V1_PAIR_CONTROL_PAYLOAD_MAX)) {
+    goto cleanup;
+  }
 
-    result = MoonlightProtocolV1DecodePairResponse(
-            response_bytes + 2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_PAIR_RESPONSE_PAYLOAD_SIZE,
-            &response);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "PAIR_REQUEST response payload", result);
-        goto cleanup;
-    }
+  result = MoonlightProtocolV1DecodePairResponse(
+      response_bytes + 2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_PAIR_RESPONSE_PAYLOAD_SIZE, &response);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "PAIR_REQUEST response payload", result);
+    goto cleanup;
+  }
 
-    response_class = (*env)->FindClass(
-            env,
-            "com/limelight/nvstream/quic/PairingAdmissionResponse");
-    if (response_class == NULL) {
-        goto cleanup;
-    }
-    constructor = (*env)->GetMethodID(env, response_class, "<init>", "([B[BJJJI)V");
-    if (constructor == NULL) {
-        goto cleanup;
-    }
-    principal_id = create_byte_array(
-            env,
-            response.client_principal_id,
-            sizeof(response.client_principal_id));
-    if (principal_id == NULL) {
-        goto cleanup;
-    }
-    host_id = create_byte_array(env, response.host_id, sizeof(response.host_id));
-    if (host_id == NULL) {
-        goto cleanup;
-    }
-    output = (*env)->NewObject(
-            env,
-            response_class,
-            constructor,
-            principal_id,
-            host_id,
-            (jlong) response.granted_acl_permission_bits,
-            (jlong) response.authorization_generation,
-            (jlong) response.credential_epoch,
-            (jint) response.instance_visibility);
+  response_class = (*env)->FindClass(
+      env, "com/limelight/nvstream/quic/PairingAdmissionResponse");
+  if (response_class == NULL) {
+    goto cleanup;
+  }
+  constructor =
+      (*env)->GetMethodID(env, response_class, "<init>", "([B[BJJJI)V");
+  if (constructor == NULL) {
+    goto cleanup;
+  }
+  principal_id = create_byte_array(env, response.client_principal_id,
+                                   sizeof(response.client_principal_id));
+  if (principal_id == NULL) {
+    goto cleanup;
+  }
+  host_id = create_byte_array(env, response.host_id, sizeof(response.host_id));
+  if (host_id == NULL) {
+    goto cleanup;
+  }
+  output = (*env)->NewObject(
+      env, response_class, constructor, principal_id, host_id,
+      (jlong)response.granted_acl_permission_bits,
+      (jlong)response.authorization_generation,
+      (jlong)response.credential_epoch, (jint)response.instance_visibility);
 
 cleanup:
-    if (principal_id != NULL) {
-        (*env)->DeleteLocalRef(env, principal_id);
-    }
-    if (host_id != NULL) {
-        (*env)->DeleteLocalRef(env, host_id);
-    }
-    if (response_class != NULL) {
-        (*env)->DeleteLocalRef(env, response_class);
-    }
-    secure_clear(response_bytes, sizeof(response_bytes));
-    secure_clear(&response, sizeof(response));
-    return output;
+  if (principal_id != NULL) {
+    (*env)->DeleteLocalRef(env, principal_id);
+  }
+  if (host_id != NULL) {
+    (*env)->DeleteLocalRef(env, host_id);
+  }
+  if (response_class != NULL) {
+    (*env)->DeleteLocalRef(env, response_class);
+  }
+  secure_clear(response_bytes, sizeof(response_bytes));
+  secure_clear(&response, sizeof(response));
+  return output;
 }
 
 JNIEXPORT jobject JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodeStreamingAdmissionResponse(
-        JNIEnv *env,
-        jclass clazz,
-        jbyteArray response_bytes_input) {
-    uint8_t response_bytes[STREAMING_ADMISSION_RESPONSE_SIZE];
-    MoonlightProtocolV1ClientHelloResponse response;
-    jclass response_class = NULL;
-    jmethodID constructor = NULL;
-    jbyteArray host_id = NULL;
-    jobject output = NULL;
-    MoonlightProtocolResult result;
-    (void) clazz;
-    memset(response_bytes, 0, sizeof(response_bytes));
-    memset(&response, 0, sizeof(response));
+    JNIEnv *env, jclass clazz, jbyteArray response_bytes_input) {
+  uint8_t response_bytes[STREAMING_ADMISSION_RESPONSE_SIZE];
+  MoonlightProtocolV1ClientHelloResponse response;
+  jclass response_class = NULL;
+  jmethodID constructor = NULL;
+  jbyteArray host_id = NULL;
+  jobject output = NULL;
+  MoonlightProtocolResult result;
+  (void)clazz;
+  memset(response_bytes, 0, sizeof(response_bytes));
+  memset(&response, 0, sizeof(response));
 
-    if (!copy_exact(
-                env,
-                response_bytes_input,
-                response_bytes,
-                sizeof(response_bytes),
-                "Streaming response must have the exact successful byte count")) {
-        goto cleanup;
-    }
-    if (!decode_success_response_envelopes(
-                env,
-                response_bytes,
-                sizeof(response_bytes),
-                MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_HELLO,
-                MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_RESPONSE_PAYLOAD_SIZE,
-                MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX)) {
-        goto cleanup;
-    }
+  if (!copy_exact(
+          env, response_bytes_input, response_bytes, sizeof(response_bytes),
+          "Streaming response must have the exact successful byte count")) {
+    goto cleanup;
+  }
+  if (!decode_success_response_envelopes(
+          env, response_bytes, sizeof(response_bytes),
+          MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_HELLO,
+          MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_RESPONSE_PAYLOAD_SIZE,
+          MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX)) {
+    goto cleanup;
+  }
 
-    result = MoonlightProtocolV1DecodeClientHelloResponse(
-            response_bytes + 2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_RESPONSE_PAYLOAD_SIZE,
-            &response);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "CLIENT_HELLO response payload", result);
-        goto cleanup;
-    }
+  result = MoonlightProtocolV1DecodeClientHelloResponse(
+      response_bytes + 2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_RESPONSE_PAYLOAD_SIZE, &response);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "CLIENT_HELLO response payload", result);
+    goto cleanup;
+  }
 
-    response_class = (*env)->FindClass(
-            env,
-            "com/limelight/nvstream/quic/StreamingAdmissionResponse");
-    if (response_class == NULL) {
-        goto cleanup;
-    }
-    constructor = (*env)->GetMethodID(env, response_class, "<init>", "(J[BII)V");
-    if (constructor == NULL) {
-        goto cleanup;
-    }
-    host_id = create_byte_array(env, response.host_id, sizeof(response.host_id));
-    if (host_id == NULL) {
-        goto cleanup;
-    }
-    output = (*env)->NewObject(
-            env,
-            response_class,
-            constructor,
-            (jlong) response.capability_bits,
-            host_id,
-            (jint) response.maximum_control_payload,
-            (jint) response.maximum_bulk_payload);
+  response_class = (*env)->FindClass(
+      env, "com/limelight/nvstream/quic/StreamingAdmissionResponse");
+  if (response_class == NULL) {
+    goto cleanup;
+  }
+  constructor = (*env)->GetMethodID(env, response_class, "<init>", "(J[BII)V");
+  if (constructor == NULL) {
+    goto cleanup;
+  }
+  host_id = create_byte_array(env, response.host_id, sizeof(response.host_id));
+  if (host_id == NULL) {
+    goto cleanup;
+  }
+  output = (*env)->NewObject(env, response_class, constructor,
+                             (jlong)response.capability_bits, host_id,
+                             (jint)response.maximum_control_payload,
+                             (jint)response.maximum_bulk_payload);
 
 cleanup:
-    if (host_id != NULL) {
-        (*env)->DeleteLocalRef(env, host_id);
-    }
-    if (response_class != NULL) {
-        (*env)->DeleteLocalRef(env, response_class);
-    }
-    secure_clear(response_bytes, sizeof(response_bytes));
-    secure_clear(&response, sizeof(response));
-    return output;
+  if (host_id != NULL) {
+    (*env)->DeleteLocalRef(env, host_id);
+  }
+  if (response_class != NULL) {
+    (*env)->DeleteLocalRef(env, response_class);
+  }
+  secure_clear(response_bytes, sizeof(response_bytes));
+  secure_clear(&response, sizeof(response));
+  return output;
 }
 
 /**
- * @brief Decodes one complete successful post-READY START_SESSION response frame.
+ * @brief Decodes one complete successful post-READY START_SESSION response
+ * frame.
  *
  * @param env JNI environment.
  * @param clazz Ignored declaring class.
  * @param response_bytes_input Complete preface-free response frame.
- * @return Immutable Kotlin START_SESSION response, or null with an exception pending.
+ * @return Immutable Kotlin START_SESSION response, or null with an exception
+ * pending.
  */
 JNIEXPORT jobject JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyStartSessionResponse(
-        JNIEnv *env,
-        jclass clazz,
-        jbyteArray response_bytes_input) {
-    uint8_t response_bytes[START_SESSION_RESPONSE_FRAME_SIZE];
-    MoonlightProtocolV1MessageEnvelope envelope;
-    MoonlightProtocolV1StartSessionResponse response;
-    MoonlightProtocolResult result;
-    jclass video_class = NULL;
-    jclass response_class = NULL;
-    jmethodID video_constructor = NULL;
-    jmethodID response_constructor = NULL;
-    jbyteArray session_id = NULL;
-    jobject video = NULL;
-    jobject output = NULL;
-    (void) clazz;
-    memset(response_bytes, 0, sizeof(response_bytes));
-    memset(&envelope, 0, sizeof(envelope));
-    memset(&response, 0, sizeof(response));
+    JNIEnv *env, jclass clazz, jbyteArray response_bytes_input) {
+  uint8_t response_bytes[START_SESSION_RESPONSE_FRAME_SIZE];
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolV1StartSessionResponse response;
+  MoonlightProtocolResult result;
+  jclass video_class = NULL;
+  jclass response_class = NULL;
+  jmethodID video_constructor = NULL;
+  jmethodID response_constructor = NULL;
+  jbyteArray session_id = NULL;
+  jobject video = NULL;
+  jobject output = NULL;
+  (void)clazz;
+  memset(response_bytes, 0, sizeof(response_bytes));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(&response, 0, sizeof(response));
 
-    if (!copy_exact(
-                env,
-                response_bytes_input,
-                response_bytes,
-                sizeof(response_bytes),
-                "START_SESSION response must have the exact successful byte count")) {
-        goto cleanup;
-    }
-    result = MoonlightProtocolV1DecodeMessageEnvelope(
-            response_bytes,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
-            &envelope);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "START_SESSION response envelope", result);
-        goto cleanup;
-    }
-    if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_START_SESSION ||
-            envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
-            envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
-            envelope.correlation_id < (uint64_t) POST_READY_CORRELATION_ID_MIN ||
-            envelope.correlation_id > (uint64_t) INT64_MAX ||
-            envelope.payload_length !=
-                    MOONLIGHT_PROTOCOL_V1_START_SESSION_RESPONSE_PAYLOAD_SIZE) {
-        throw_illegal_argument(
-                env,
-                "START_SESSION response does not match a post-READY Client request");
-        goto cleanup;
-    }
-    result = MoonlightProtocolV1DecodeStartSessionResponse(
-            response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_START_SESSION_RESPONSE_PAYLOAD_SIZE,
-            &response);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "START_SESSION response payload", result);
-        goto cleanup;
-    }
+  if (!copy_exact(
+          env, response_bytes_input, response_bytes, sizeof(response_bytes),
+          "START_SESSION response must have the exact successful byte count")) {
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      response_bytes, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, &envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "START_SESSION response envelope", result);
+    goto cleanup;
+  }
+  if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_START_SESSION ||
+      envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id < (uint64_t)POST_READY_CORRELATION_ID_MIN ||
+      envelope.correlation_id > (uint64_t)INT64_MAX ||
+      envelope.payload_length !=
+          MOONLIGHT_PROTOCOL_V1_START_SESSION_RESPONSE_PAYLOAD_SIZE) {
+    throw_illegal_argument(
+        env,
+        "START_SESSION response does not match a post-READY Client request");
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeStartSessionResponse(
+      response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_START_SESSION_RESPONSE_PAYLOAD_SIZE, &response);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "START_SESSION response payload", result);
+    goto cleanup;
+  }
 
-    video_class = (*env)->FindClass(
-            env,
-            "com/limelight/nvstream/quic/AcceptedVideoConfiguration");
-    if (video_class == NULL) {
-        goto cleanup;
-    }
-    response_class = (*env)->FindClass(
-            env,
-            "com/limelight/nvstream/quic/StartSessionResponse");
-    if (response_class == NULL) {
-        goto cleanup;
-    }
-    video_constructor = (*env)->GetMethodID(
-            env,
-            video_class,
-            "<init>",
-            "(IIIIIIIJJJIJII)V");
-    if (video_constructor == NULL) {
-        goto cleanup;
-    }
-    response_constructor = (*env)->GetMethodID(
-            env,
-            response_class,
-            "<init>",
-            "(J[BJJIILcom/limelight/nvstream/quic/AcceptedVideoConfiguration;)V");
-    if (response_constructor == NULL) {
-        goto cleanup;
-    }
-    session_id = create_byte_array(
-            env,
-            response.session_id,
-            sizeof(response.session_id));
-    if (session_id == NULL) {
-        goto cleanup;
-    }
-    video = (*env)->NewObject(
-            env,
-            video_class,
-            video_constructor,
-            (jint) response.video.codec,
-            (jint) response.video.profile,
-            (jint) response.video.bit_depth,
-            (jint) response.video.chroma,
-            (jint) response.video.dynamic_range,
-            (jint) response.video.width,
-            (jint) response.video.height,
-            (jlong) response.video.frame_rate_numerator,
-            (jlong) response.video.frame_rate_denominator,
-            (jlong) response.video.bitrate_kbps,
-            (jint) response.video.initial_fec_percentage,
-            (jlong) response.video.codec_configuration_generation,
-            (jint) response.video.minimum_fec_percentage,
-            (jint) response.video.maximum_fec_percentage);
-    if (video == NULL) {
-        goto cleanup;
-    }
-    output = (*env)->NewObject(
-            env,
-            response_class,
-            response_constructor,
-            (jlong) envelope.correlation_id,
-            session_id,
-            (jlong) response.session_wire_id,
-            (jlong) response.media_epoch,
-            (jint) response.maximum_complete_datagram,
-            (jint) response.maximum_video_shard,
-            video);
-    if (output == NULL && !(*env)->ExceptionCheck(env)) {
-        throw_illegal_state(env, "Unable to construct decoded START_SESSION response");
-    }
+  video_class = (*env)->FindClass(
+      env, "com/limelight/nvstream/quic/AcceptedVideoConfiguration");
+  if (video_class == NULL) {
+    goto cleanup;
+  }
+  response_class = (*env)->FindClass(
+      env, "com/limelight/nvstream/quic/StartSessionResponse");
+  if (response_class == NULL) {
+    goto cleanup;
+  }
+  video_constructor =
+      (*env)->GetMethodID(env, video_class, "<init>", "(IIIIIIIJJJIJII)V");
+  if (video_constructor == NULL) {
+    goto cleanup;
+  }
+  response_constructor = (*env)->GetMethodID(
+      env, response_class, "<init>",
+      "(J[BJJIILcom/limelight/nvstream/quic/AcceptedVideoConfiguration;)V");
+  if (response_constructor == NULL) {
+    goto cleanup;
+  }
+  session_id =
+      create_byte_array(env, response.session_id, sizeof(response.session_id));
+  if (session_id == NULL) {
+    goto cleanup;
+  }
+  video = (*env)->NewObject(
+      env, video_class, video_constructor, (jint)response.video.codec,
+      (jint)response.video.profile, (jint)response.video.bit_depth,
+      (jint)response.video.chroma, (jint)response.video.dynamic_range,
+      (jint)response.video.width, (jint)response.video.height,
+      (jlong)response.video.frame_rate_numerator,
+      (jlong)response.video.frame_rate_denominator,
+      (jlong)response.video.bitrate_kbps,
+      (jint)response.video.initial_fec_percentage,
+      (jlong)response.video.codec_configuration_generation,
+      (jint)response.video.minimum_fec_percentage,
+      (jint)response.video.maximum_fec_percentage);
+  if (video == NULL) {
+    goto cleanup;
+  }
+  output = (*env)->NewObject(
+      env, response_class, response_constructor, (jlong)envelope.correlation_id,
+      session_id, (jlong)response.session_wire_id, (jlong)response.media_epoch,
+      (jint)response.maximum_complete_datagram,
+      (jint)response.maximum_video_shard, video);
+  if (output == NULL && !(*env)->ExceptionCheck(env)) {
+    throw_illegal_state(env,
+                        "Unable to construct decoded START_SESSION response");
+  }
 
 cleanup:
-    if (video != NULL) {
-        (*env)->DeleteLocalRef(env, video);
-    }
-    if (session_id != NULL) {
-        (*env)->DeleteLocalRef(env, session_id);
-    }
-    if (response_class != NULL) {
-        (*env)->DeleteLocalRef(env, response_class);
-    }
-    if (video_class != NULL) {
-        (*env)->DeleteLocalRef(env, video_class);
-    }
-    secure_clear(&response, sizeof(response));
-    secure_clear(&envelope, sizeof(envelope));
-    secure_clear(response_bytes, sizeof(response_bytes));
-    return output;
+  if (video != NULL) {
+    (*env)->DeleteLocalRef(env, video);
+  }
+  if (session_id != NULL) {
+    (*env)->DeleteLocalRef(env, session_id);
+  }
+  if (response_class != NULL) {
+    (*env)->DeleteLocalRef(env, response_class);
+  }
+  if (video_class != NULL) {
+    (*env)->DeleteLocalRef(env, video_class);
+  }
+  secure_clear(&response, sizeof(response));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(response_bytes, sizeof(response_bytes));
+  return output;
 }
 
 /**
- * @brief Decodes one complete successful post-READY GET_HOST_INFO response frame.
+ * @brief Decodes one complete successful post-READY REQUEST_IDR response frame.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param response_bytes_input Complete preface-free response frame.
+ * @return Immutable Kotlin REQUEST_IDR response, or null with an exception
+ * pending.
+ */
+JNIEXPORT jobject JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyRequestIdrResponse(
+    JNIEnv *env, jclass clazz, jbyteArray response_bytes_input) {
+  uint8_t response_bytes[REQUEST_IDR_RESPONSE_FRAME_SIZE];
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolV1RequestIdrResponse response;
+  MoonlightProtocolResult result;
+  jclass response_class = NULL;
+  jmethodID response_constructor = NULL;
+  jobject output = NULL;
+  (void)clazz;
+  memset(response_bytes, 0, sizeof(response_bytes));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(&response, 0, sizeof(response));
+
+  if (!copy_exact(
+          env, response_bytes_input, response_bytes, sizeof(response_bytes),
+          "REQUEST_IDR response must have the exact successful byte count")) {
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      response_bytes, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, &envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "REQUEST_IDR response envelope", result);
+    goto cleanup;
+  }
+  if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_REQUEST_IDR ||
+      envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id < (uint64_t)POST_READY_CORRELATION_ID_MIN ||
+      envelope.correlation_id > (uint64_t)INT64_MAX ||
+      envelope.payload_length !=
+          MOONLIGHT_PROTOCOL_V1_REQUEST_IDR_RESPONSE_PAYLOAD_SIZE) {
+    throw_illegal_argument(
+        env, "REQUEST_IDR response does not match a post-READY Client request");
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeRequestIdrResponse(
+      response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_REQUEST_IDR_RESPONSE_PAYLOAD_SIZE, &response);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "REQUEST_IDR response payload", result);
+    goto cleanup;
+  }
+
+  response_class =
+      (*env)->FindClass(env, "com/limelight/nvstream/quic/RequestIdrResponse");
+  if (response_class == NULL) {
+    goto cleanup;
+  }
+  response_constructor =
+      (*env)->GetMethodID(env, response_class, "<init>", "(JI)V");
+  if (response_constructor == NULL) {
+    goto cleanup;
+  }
+  output = (*env)->NewObject(env, response_class, response_constructor,
+                             (jlong)envelope.correlation_id,
+                             (jint)response.selected_repair);
+  if (output == NULL && !(*env)->ExceptionCheck(env)) {
+    throw_illegal_state(env,
+                        "Unable to construct decoded REQUEST_IDR response");
+  }
+
+cleanup:
+  if (response_class != NULL) {
+    (*env)->DeleteLocalRef(env, response_class);
+  }
+  secure_clear(&response, sizeof(response));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(response_bytes, sizeof(response_bytes));
+  return output;
+}
+
+/**
+ * @brief Decodes one complete successful post-READY GET_HOST_INFO response
+ * frame.
  *
  * @param env JNI environment.
  * @param clazz Ignored declaring class.
@@ -1976,145 +1826,125 @@ cleanup:
  */
 JNIEXPORT jobject JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyHostInfoResponse(
-        JNIEnv *env,
-        jclass clazz,
-        jbyteArray response_bytes_input) {
-    uint8_t response_bytes[HOST_INFO_RESPONSE_FRAME_MAX];
-    MoonlightProtocolV1MessageEnvelope envelope;
-    MoonlightProtocolV1HostInfoResponse response;
-    jclass response_class = NULL;
-    jmethodID constructor = NULL;
-    jbyteArray host_id = NULL;
-    jbyteArray display_name = NULL;
-    jbyteArray software_version = NULL;
-    jobject output = NULL;
-    MoonlightProtocolResult result;
-    jsize response_size;
-    (void) clazz;
-    memset(response_bytes, 0, sizeof(response_bytes));
-    memset(&envelope, 0, sizeof(envelope));
-    memset(&response, 0, sizeof(response));
+    JNIEnv *env, jclass clazz, jbyteArray response_bytes_input) {
+  uint8_t response_bytes[HOST_INFO_RESPONSE_FRAME_MAX];
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolV1HostInfoResponse response;
+  jclass response_class = NULL;
+  jmethodID constructor = NULL;
+  jbyteArray host_id = NULL;
+  jbyteArray display_name = NULL;
+  jbyteArray software_version = NULL;
+  jobject output = NULL;
+  MoonlightProtocolResult result;
+  jsize response_size;
+  (void)clazz;
+  memset(response_bytes, 0, sizeof(response_bytes));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(&response, 0, sizeof(response));
 
-    if (response_bytes_input == NULL) {
-        throw_illegal_argument(env, "GET_HOST_INFO response frame is required");
-        goto cleanup;
-    }
-    response_size = (*env)->GetArrayLength(env, response_bytes_input);
-    if (response_size < (jsize) HOST_INFO_RESPONSE_FRAME_MIN ||
-            response_size > (jsize) HOST_INFO_RESPONSE_FRAME_MAX) {
-        throw_illegal_argument(env, "GET_HOST_INFO response has an unexpected byte count");
-        goto cleanup;
-    }
-    (*env)->GetByteArrayRegion(
-            env,
-            response_bytes_input,
-            0,
-            response_size,
-            (jbyte *) response_bytes);
-    if ((*env)->ExceptionCheck(env)) {
-        goto cleanup;
-    }
+  if (response_bytes_input == NULL) {
+    throw_illegal_argument(env, "GET_HOST_INFO response frame is required");
+    goto cleanup;
+  }
+  response_size = (*env)->GetArrayLength(env, response_bytes_input);
+  if (response_size < (jsize)HOST_INFO_RESPONSE_FRAME_MIN ||
+      response_size > (jsize)HOST_INFO_RESPONSE_FRAME_MAX) {
+    throw_illegal_argument(
+        env, "GET_HOST_INFO response has an unexpected byte count");
+    goto cleanup;
+  }
+  (*env)->GetByteArrayRegion(env, response_bytes_input, 0, response_size,
+                             (jbyte *)response_bytes);
+  if ((*env)->ExceptionCheck(env)) {
+    goto cleanup;
+  }
 
-    result = MoonlightProtocolV1DecodeMessageEnvelope(
-            response_bytes,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
-            &envelope);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "GET_HOST_INFO response envelope", result);
-        goto cleanup;
-    }
-    if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_HOST_INFO ||
-            envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
-            envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
-            envelope.correlation_id < (uint64_t) POST_READY_CORRELATION_ID_MIN ||
-            envelope.correlation_id > (uint64_t) INT64_MAX ||
-            envelope.payload_length !=
-                    (uint32_t) response_size - MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
-        throw_illegal_argument(
-                env,
-                "GET_HOST_INFO response does not match a post-READY Client request");
-        goto cleanup;
-    }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      response_bytes, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, &envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "GET_HOST_INFO response envelope", result);
+    goto cleanup;
+  }
+  if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_HOST_INFO ||
+      envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id < (uint64_t)POST_READY_CORRELATION_ID_MIN ||
+      envelope.correlation_id > (uint64_t)INT64_MAX ||
+      envelope.payload_length !=
+          (uint32_t)response_size -
+              MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+    throw_illegal_argument(
+        env,
+        "GET_HOST_INFO response does not match a post-READY Client request");
+    goto cleanup;
+  }
 
-    result = MoonlightProtocolV1DecodeHostInfoResponse(
-            response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            envelope.payload_length,
-            &response);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "GET_HOST_INFO response payload", result);
-        goto cleanup;
-    }
+  result = MoonlightProtocolV1DecodeHostInfoResponse(
+      response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      envelope.payload_length, &response);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "GET_HOST_INFO response payload", result);
+    goto cleanup;
+  }
 
-    response_class = (*env)->FindClass(
-            env,
-            "com/limelight/nvstream/quic/HostInfoResponse");
-    if (response_class == NULL) {
-        goto cleanup;
-    }
-    constructor = (*env)->GetMethodID(
-            env,
-            response_class,
-            "<init>",
-            "(J[B[B[BIJIIJJI)V");
-    if (constructor == NULL) {
-        goto cleanup;
-    }
-    host_id = create_byte_array(env, response.host_id, sizeof(response.host_id));
-    if (host_id == NULL) {
-        goto cleanup;
-    }
-    display_name = create_byte_array(
-            env,
-            response.display_name,
-            response.display_name_size);
-    if (display_name == NULL) {
-        goto cleanup;
-    }
-    software_version = create_byte_array(
-            env,
-            response.software_version,
-            response.software_version_size);
-    if (software_version == NULL) {
-        goto cleanup;
-    }
-    output = (*env)->NewObject(
-            env,
-            response_class,
-            constructor,
-            (jlong) envelope.correlation_id,
-            host_id,
-            display_name,
-            software_version,
-            (jint) response.configured_quic_port,
-            (jlong) response.capability_bits,
-            (jint) response.maximum_active_stream_sessions,
-            (jint) response.available_stream_session_slots,
-            (jlong) response.acl_permission_bits,
-            (jlong) response.authorization_generation,
-            (jint) response.instance_visibility);
+  response_class =
+      (*env)->FindClass(env, "com/limelight/nvstream/quic/HostInfoResponse");
+  if (response_class == NULL) {
+    goto cleanup;
+  }
+  constructor =
+      (*env)->GetMethodID(env, response_class, "<init>", "(J[B[B[BIJIIJJI)V");
+  if (constructor == NULL) {
+    goto cleanup;
+  }
+  host_id = create_byte_array(env, response.host_id, sizeof(response.host_id));
+  if (host_id == NULL) {
+    goto cleanup;
+  }
+  display_name =
+      create_byte_array(env, response.display_name, response.display_name_size);
+  if (display_name == NULL) {
+    goto cleanup;
+  }
+  software_version = create_byte_array(env, response.software_version,
+                                       response.software_version_size);
+  if (software_version == NULL) {
+    goto cleanup;
+  }
+  output = (*env)->NewObject(
+      env, response_class, constructor, (jlong)envelope.correlation_id, host_id,
+      display_name, software_version, (jint)response.configured_quic_port,
+      (jlong)response.capability_bits,
+      (jint)response.maximum_active_stream_sessions,
+      (jint)response.available_stream_session_slots,
+      (jlong)response.acl_permission_bits,
+      (jlong)response.authorization_generation,
+      (jint)response.instance_visibility);
 
 cleanup:
-    if (host_id != NULL) {
-        (*env)->DeleteLocalRef(env, host_id);
-    }
-    if (display_name != NULL) {
-        (*env)->DeleteLocalRef(env, display_name);
-    }
-    if (software_version != NULL) {
-        (*env)->DeleteLocalRef(env, software_version);
-    }
-    if (response_class != NULL) {
-        (*env)->DeleteLocalRef(env, response_class);
-    }
-    secure_clear(response_bytes, sizeof(response_bytes));
-    secure_clear(&envelope, sizeof(envelope));
-    secure_clear(&response, sizeof(response));
-    return output;
+  if (host_id != NULL) {
+    (*env)->DeleteLocalRef(env, host_id);
+  }
+  if (display_name != NULL) {
+    (*env)->DeleteLocalRef(env, display_name);
+  }
+  if (software_version != NULL) {
+    (*env)->DeleteLocalRef(env, software_version);
+  }
+  if (response_class != NULL) {
+    (*env)->DeleteLocalRef(env, response_class);
+  }
+  secure_clear(response_bytes, sizeof(response_bytes));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(&response, sizeof(response));
+  return output;
 }
 
 /**
- * @brief Decodes one complete successful post-READY GET_APP_LIST response frame.
+ * @brief Decodes one complete successful post-READY GET_APP_LIST response
+ * frame.
  *
  * @param env JNI environment.
  * @param clazz Ignored declaring class.
@@ -2123,525 +1953,448 @@ cleanup:
  */
 JNIEXPORT jobject JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyGetAppListResponse(
-        JNIEnv *env,
-        jclass clazz,
-        jbyteArray response_bytes_input) {
-    uint8_t *response_bytes = NULL;
-    MoonlightProtocolV1GetAppListResponse *response = NULL;
-    MoonlightProtocolV1MessageEnvelope envelope;
-    MoonlightProtocolResult result;
-    jclass application_class = NULL;
-    jclass list_class = NULL;
-    jclass page_class = NULL;
-    jmethodID application_constructor = NULL;
-    jmethodID list_constructor = NULL;
-    jmethodID list_add = NULL;
-    jmethodID page_constructor = NULL;
-    jobject applications = NULL;
-    jbyteArray next_cursor = NULL;
-    jobject output = NULL;
-    jsize response_size = 0;
-    size_t index;
-    (void) clazz;
-    memset(&envelope, 0, sizeof(envelope));
+    JNIEnv *env, jclass clazz, jbyteArray response_bytes_input) {
+  uint8_t *response_bytes = NULL;
+  MoonlightProtocolV1GetAppListResponse *response = NULL;
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolResult result;
+  jclass application_class = NULL;
+  jclass list_class = NULL;
+  jclass page_class = NULL;
+  jmethodID application_constructor = NULL;
+  jmethodID list_constructor = NULL;
+  jmethodID list_add = NULL;
+  jmethodID page_constructor = NULL;
+  jobject applications = NULL;
+  jbyteArray next_cursor = NULL;
+  jobject output = NULL;
+  jsize response_size = 0;
+  size_t index;
+  (void)clazz;
+  memset(&envelope, 0, sizeof(envelope));
 
-    if (response_bytes_input == NULL) {
-        throw_illegal_argument(env, "GET_APP_LIST response frame is required");
-        goto cleanup;
-    }
-    response_size = (*env)->GetArrayLength(env, response_bytes_input);
-    if (response_size < (jsize) MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE ||
-            response_size > (jsize) GET_APP_LIST_RESPONSE_FRAME_MAX) {
-        throw_illegal_argument(env, "GET_APP_LIST response has an unexpected byte count");
-        goto cleanup;
-    }
-    response_bytes = (uint8_t *) malloc((size_t) response_size);
-    response = (MoonlightProtocolV1GetAppListResponse *) calloc(1, sizeof(*response));
-    if (response_bytes == NULL || response == NULL) {
-        throw_out_of_memory(env, "Unable to allocate native GET_APP_LIST decode storage");
-        goto cleanup;
-    }
-    (*env)->GetByteArrayRegion(
-            env,
-            response_bytes_input,
-            0,
-            response_size,
-            (jbyte *) response_bytes);
-    if ((*env)->ExceptionCheck(env)) {
-        goto cleanup;
-    }
+  if (response_bytes_input == NULL) {
+    throw_illegal_argument(env, "GET_APP_LIST response frame is required");
+    goto cleanup;
+  }
+  response_size = (*env)->GetArrayLength(env, response_bytes_input);
+  if (response_size < (jsize)MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE ||
+      response_size > (jsize)GET_APP_LIST_RESPONSE_FRAME_MAX) {
+    throw_illegal_argument(
+        env, "GET_APP_LIST response has an unexpected byte count");
+    goto cleanup;
+  }
+  response_bytes = (uint8_t *)malloc((size_t)response_size);
+  response =
+      (MoonlightProtocolV1GetAppListResponse *)calloc(1, sizeof(*response));
+  if (response_bytes == NULL || response == NULL) {
+    throw_out_of_memory(
+        env, "Unable to allocate native GET_APP_LIST decode storage");
+    goto cleanup;
+  }
+  (*env)->GetByteArrayRegion(env, response_bytes_input, 0, response_size,
+                             (jbyte *)response_bytes);
+  if ((*env)->ExceptionCheck(env)) {
+    goto cleanup;
+  }
 
-    result = MoonlightProtocolV1DecodeMessageEnvelope(
-            response_bytes,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
-            &envelope);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "GET_APP_LIST response envelope", result);
-        goto cleanup;
-    }
-    if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_APP_LIST ||
-            envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
-            envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
-            envelope.correlation_id < (uint64_t) POST_READY_CORRELATION_ID_MIN ||
-            envelope.correlation_id > (uint64_t) INT64_MAX ||
-            envelope.payload_length !=
-                    (uint32_t) response_size - MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
-        throw_illegal_argument(
-                env,
-                "GET_APP_LIST response does not match a post-READY Client request");
-        goto cleanup;
-    }
-    result = MoonlightProtocolV1DecodeGetAppListResponse(
-            response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            envelope.payload_length,
-            response);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "GET_APP_LIST response payload", result);
-        goto cleanup;
-    }
-    if (response->entry_count > MOONLIGHT_PROTOCOL_V1_APP_LIST_MAX_ENTRIES) {
-        throw_illegal_argument(env, "GET_APP_LIST decoder returned too many applications");
-        goto cleanup;
-    }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      response_bytes, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, &envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "GET_APP_LIST response envelope", result);
+    goto cleanup;
+  }
+  if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_APP_LIST ||
+      envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id < (uint64_t)POST_READY_CORRELATION_ID_MIN ||
+      envelope.correlation_id > (uint64_t)INT64_MAX ||
+      envelope.payload_length !=
+          (uint32_t)response_size -
+              MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+    throw_illegal_argument(
+        env,
+        "GET_APP_LIST response does not match a post-READY Client request");
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeGetAppListResponse(
+      response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      envelope.payload_length, response);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "GET_APP_LIST response payload", result);
+    goto cleanup;
+  }
+  if (response->entry_count > MOONLIGHT_PROTOCOL_V1_APP_LIST_MAX_ENTRIES) {
+    throw_illegal_argument(
+        env, "GET_APP_LIST decoder returned too many applications");
+    goto cleanup;
+  }
 
-    application_class = (*env)->FindClass(
-            env,
-            "com/limelight/nvstream/quic/QuicApplication");
-    if (application_class == NULL) {
-        goto cleanup;
-    }
-    list_class = (*env)->FindClass(env, "java/util/ArrayList");
-    if (list_class == NULL) {
-        goto cleanup;
-    }
-    page_class = (*env)->FindClass(
-            env,
-            "com/limelight/nvstream/quic/AppListPage");
-    if (page_class == NULL) {
-        goto cleanup;
-    }
-    application_constructor = (*env)->GetMethodID(
-            env,
-            application_class,
-            "<init>",
-            "([B[B[B)V");
-    if (application_constructor == NULL) {
-        goto cleanup;
-    }
-    list_constructor = (*env)->GetMethodID(env, list_class, "<init>", "(I)V");
-    if (list_constructor == NULL) {
-        goto cleanup;
-    }
-    list_add = (*env)->GetMethodID(env, list_class, "add", "(Ljava/lang/Object;)Z");
-    if (list_add == NULL) {
-        goto cleanup;
-    }
-    page_constructor = (*env)->GetMethodID(
-            env,
-            page_class,
-            "<init>",
-            "(JLjava/util/List;[B)V");
-    if (page_constructor == NULL) {
-        goto cleanup;
-    }
-    applications = (*env)->NewObject(
-            env,
-            list_class,
-            list_constructor,
-            (jint) response->entry_count);
-    if (applications == NULL) {
-        goto cleanup;
-    }
+  application_class =
+      (*env)->FindClass(env, "com/limelight/nvstream/quic/QuicApplication");
+  if (application_class == NULL) {
+    goto cleanup;
+  }
+  list_class = (*env)->FindClass(env, "java/util/ArrayList");
+  if (list_class == NULL) {
+    goto cleanup;
+  }
+  page_class =
+      (*env)->FindClass(env, "com/limelight/nvstream/quic/AppListPage");
+  if (page_class == NULL) {
+    goto cleanup;
+  }
+  application_constructor =
+      (*env)->GetMethodID(env, application_class, "<init>", "([B[B[B)V");
+  if (application_constructor == NULL) {
+    goto cleanup;
+  }
+  list_constructor = (*env)->GetMethodID(env, list_class, "<init>", "(I)V");
+  if (list_constructor == NULL) {
+    goto cleanup;
+  }
+  list_add =
+      (*env)->GetMethodID(env, list_class, "add", "(Ljava/lang/Object;)Z");
+  if (list_add == NULL) {
+    goto cleanup;
+  }
+  page_constructor =
+      (*env)->GetMethodID(env, page_class, "<init>", "(JLjava/util/List;[B)V");
+  if (page_constructor == NULL) {
+    goto cleanup;
+  }
+  applications = (*env)->NewObject(env, list_class, list_constructor,
+                                   (jint)response->entry_count);
+  if (applications == NULL) {
+    goto cleanup;
+  }
 
-    for (index = 0; index < response->entry_count; ++index) {
-        MoonlightProtocolV1ApplicationRecord *record = &response->entries[index];
-        jbyteArray application_id = NULL;
-        jbyteArray display_name = NULL;
-        jbyteArray icon_digest = NULL;
-        jobject application = NULL;
-        jboolean added = JNI_FALSE;
+  for (index = 0; index < response->entry_count; ++index) {
+    MoonlightProtocolV1ApplicationRecord *record = &response->entries[index];
+    jbyteArray application_id = NULL;
+    jbyteArray display_name = NULL;
+    jbyteArray icon_digest = NULL;
+    jobject application = NULL;
+    jboolean added = JNI_FALSE;
 
-        application_id = create_byte_array(
-                env,
-                record->application_id,
-                record->application_id_size);
-        if (application_id == NULL) {
-            goto cleanup;
-        }
-        display_name = create_byte_array(
-                env,
-                record->display_name,
-                record->display_name_size);
-        if (display_name == NULL) {
-            (*env)->DeleteLocalRef(env, application_id);
-            goto cleanup;
-        }
-        if (record->icon_asset_sha256_size != 0) {
-            icon_digest = create_byte_array(
-                    env,
-                    record->icon_asset_sha256,
-                    record->icon_asset_sha256_size);
-            if (icon_digest == NULL) {
-                (*env)->DeleteLocalRef(env, display_name);
-                (*env)->DeleteLocalRef(env, application_id);
-                goto cleanup;
-            }
-        }
-        application = (*env)->NewObject(
-                env,
-                application_class,
-                application_constructor,
-                application_id,
-                display_name,
-                icon_digest);
-        if (application == NULL) {
-            if (icon_digest != NULL) {
-                (*env)->DeleteLocalRef(env, icon_digest);
-            }
-            (*env)->DeleteLocalRef(env, display_name);
-            (*env)->DeleteLocalRef(env, application_id);
-            goto cleanup;
-        }
-        added = (*env)->CallBooleanMethod(
-                env,
-                applications,
-                list_add,
-                application);
-        if (!(*env)->ExceptionCheck(env) && added != JNI_TRUE) {
-            throw_illegal_state(env, "ArrayList rejected a decoded GET_APP_LIST application");
-        }
-        (*env)->DeleteLocalRef(env, application);
-        if (icon_digest != NULL) {
-            (*env)->DeleteLocalRef(env, icon_digest);
-        }
+    application_id = create_byte_array(env, record->application_id,
+                                       record->application_id_size);
+    if (application_id == NULL) {
+      goto cleanup;
+    }
+    display_name =
+        create_byte_array(env, record->display_name, record->display_name_size);
+    if (display_name == NULL) {
+      (*env)->DeleteLocalRef(env, application_id);
+      goto cleanup;
+    }
+    if (record->icon_asset_sha256_size != 0) {
+      icon_digest = create_byte_array(env, record->icon_asset_sha256,
+                                      record->icon_asset_sha256_size);
+      if (icon_digest == NULL) {
         (*env)->DeleteLocalRef(env, display_name);
         (*env)->DeleteLocalRef(env, application_id);
-        if ((*env)->ExceptionCheck(env) || added != JNI_TRUE) {
-            goto cleanup;
-        }
+        goto cleanup;
+      }
     }
+    application =
+        (*env)->NewObject(env, application_class, application_constructor,
+                          application_id, display_name, icon_digest);
+    if (application == NULL) {
+      if (icon_digest != NULL) {
+        (*env)->DeleteLocalRef(env, icon_digest);
+      }
+      (*env)->DeleteLocalRef(env, display_name);
+      (*env)->DeleteLocalRef(env, application_id);
+      goto cleanup;
+    }
+    added = (*env)->CallBooleanMethod(env, applications, list_add, application);
+    if (!(*env)->ExceptionCheck(env) && added != JNI_TRUE) {
+      throw_illegal_state(
+          env, "ArrayList rejected a decoded GET_APP_LIST application");
+    }
+    (*env)->DeleteLocalRef(env, application);
+    if (icon_digest != NULL) {
+      (*env)->DeleteLocalRef(env, icon_digest);
+    }
+    (*env)->DeleteLocalRef(env, display_name);
+    (*env)->DeleteLocalRef(env, application_id);
+    if ((*env)->ExceptionCheck(env) || added != JNI_TRUE) {
+      goto cleanup;
+    }
+  }
 
-    if (response->next_cursor_size != 0) {
-        next_cursor = create_byte_array(
-                env,
-                response->next_cursor,
-                response->next_cursor_size);
-        if (next_cursor == NULL) {
-            goto cleanup;
-        }
+  if (response->next_cursor_size != 0) {
+    next_cursor = create_byte_array(env, response->next_cursor,
+                                    response->next_cursor_size);
+    if (next_cursor == NULL) {
+      goto cleanup;
     }
-    output = (*env)->NewObject(
-            env,
-            page_class,
-            page_constructor,
-            (jlong) envelope.correlation_id,
-            applications,
-            next_cursor);
-    if (output == NULL && !(*env)->ExceptionCheck(env)) {
-        throw_illegal_state(env, "Unable to construct decoded GET_APP_LIST page");
-    }
+  }
+  output = (*env)->NewObject(env, page_class, page_constructor,
+                             (jlong)envelope.correlation_id, applications,
+                             next_cursor);
+  if (output == NULL && !(*env)->ExceptionCheck(env)) {
+    throw_illegal_state(env, "Unable to construct decoded GET_APP_LIST page");
+  }
 
 cleanup:
-    if (next_cursor != NULL) {
-        (*env)->DeleteLocalRef(env, next_cursor);
-    }
-    if (applications != NULL) {
-        (*env)->DeleteLocalRef(env, applications);
-    }
-    if (page_class != NULL) {
-        (*env)->DeleteLocalRef(env, page_class);
-    }
-    if (list_class != NULL) {
-        (*env)->DeleteLocalRef(env, list_class);
-    }
-    if (application_class != NULL) {
-        (*env)->DeleteLocalRef(env, application_class);
-    }
-    clear_and_free((uint8_t *) response, response == NULL ? 0 : sizeof(*response));
-    clear_and_free(response_bytes, response_size < 0 ? 0 : (size_t) response_size);
-    secure_clear(&envelope, sizeof(envelope));
-    return output;
+  if (next_cursor != NULL) {
+    (*env)->DeleteLocalRef(env, next_cursor);
+  }
+  if (applications != NULL) {
+    (*env)->DeleteLocalRef(env, applications);
+  }
+  if (page_class != NULL) {
+    (*env)->DeleteLocalRef(env, page_class);
+  }
+  if (list_class != NULL) {
+    (*env)->DeleteLocalRef(env, list_class);
+  }
+  if (application_class != NULL) {
+    (*env)->DeleteLocalRef(env, application_class);
+  }
+  clear_and_free((uint8_t *)response, response == NULL ? 0 : sizeof(*response));
+  clear_and_free(response_bytes, response_size < 0 ? 0 : (size_t)response_size);
+  secure_clear(&envelope, sizeof(envelope));
+  return output;
 }
 
 /**
- * @brief Decodes one complete successful post-READY GET_DISPLAY_LIST response frame.
+ * @brief Decodes one complete successful post-READY GET_DISPLAY_LIST response
+ * frame.
  *
  * @param env JNI environment.
  * @param clazz Ignored declaring class.
  * @param response_bytes_input Complete preface-free response frame.
- * @return Immutable Kotlin Display Catalog snapshot, or null with an exception pending.
+ * @return Immutable Kotlin Display Catalog snapshot, or null with an exception
+ * pending.
  */
 JNIEXPORT jobject JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyGetDisplayListResponse(
-        JNIEnv *env,
-        jclass clazz,
-        jbyteArray response_bytes_input) {
-    uint8_t *response_bytes = NULL;
-    MoonlightProtocolV1GetDisplayListResponse *response = NULL;
-    MoonlightProtocolV1MessageEnvelope envelope;
-    MoonlightProtocolResult result;
-    jclass display_class = NULL;
-    jclass list_class = NULL;
-    jclass snapshot_class = NULL;
-    jmethodID display_constructor = NULL;
-    jmethodID list_constructor = NULL;
-    jmethodID list_add = NULL;
-    jmethodID snapshot_constructor = NULL;
-    jobject displays = NULL;
-    jobject output = NULL;
-    jsize response_size = 0;
-    size_t index;
-    (void) clazz;
-    memset(&envelope, 0, sizeof(envelope));
+    JNIEnv *env, jclass clazz, jbyteArray response_bytes_input) {
+  uint8_t *response_bytes = NULL;
+  MoonlightProtocolV1GetDisplayListResponse *response = NULL;
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolResult result;
+  jclass display_class = NULL;
+  jclass list_class = NULL;
+  jclass snapshot_class = NULL;
+  jmethodID display_constructor = NULL;
+  jmethodID list_constructor = NULL;
+  jmethodID list_add = NULL;
+  jmethodID snapshot_constructor = NULL;
+  jobject displays = NULL;
+  jobject output = NULL;
+  jsize response_size = 0;
+  size_t index;
+  (void)clazz;
+  memset(&envelope, 0, sizeof(envelope));
 
-    if (response_bytes_input == NULL) {
-        throw_illegal_argument(env, "GET_DISPLAY_LIST response frame is required");
-        goto cleanup;
-    }
-    response_size = (*env)->GetArrayLength(env, response_bytes_input);
-    if (response_size < (jsize) GET_DISPLAY_LIST_RESPONSE_FRAME_MIN ||
-            response_size > (jsize) GET_DISPLAY_LIST_RESPONSE_FRAME_MAX) {
-        throw_illegal_argument(
-                env,
-                "GET_DISPLAY_LIST response has an unexpected byte count");
-        goto cleanup;
-    }
-    response_bytes = (uint8_t *) malloc((size_t) response_size);
-    response =
-            (MoonlightProtocolV1GetDisplayListResponse *) calloc(
-                    1,
-                    sizeof(*response));
-    if (response_bytes == NULL || response == NULL) {
-        throw_out_of_memory(env, "Unable to allocate native GET_DISPLAY_LIST decode storage");
-        goto cleanup;
-    }
-    (*env)->GetByteArrayRegion(
-            env,
-            response_bytes_input,
-            0,
-            response_size,
-            (jbyte *) response_bytes);
-    if ((*env)->ExceptionCheck(env)) {
-        goto cleanup;
-    }
+  if (response_bytes_input == NULL) {
+    throw_illegal_argument(env, "GET_DISPLAY_LIST response frame is required");
+    goto cleanup;
+  }
+  response_size = (*env)->GetArrayLength(env, response_bytes_input);
+  if (response_size < (jsize)GET_DISPLAY_LIST_RESPONSE_FRAME_MIN ||
+      response_size > (jsize)GET_DISPLAY_LIST_RESPONSE_FRAME_MAX) {
+    throw_illegal_argument(
+        env, "GET_DISPLAY_LIST response has an unexpected byte count");
+    goto cleanup;
+  }
+  response_bytes = (uint8_t *)malloc((size_t)response_size);
+  response =
+      (MoonlightProtocolV1GetDisplayListResponse *)calloc(1, sizeof(*response));
+  if (response_bytes == NULL || response == NULL) {
+    throw_out_of_memory(
+        env, "Unable to allocate native GET_DISPLAY_LIST decode storage");
+    goto cleanup;
+  }
+  (*env)->GetByteArrayRegion(env, response_bytes_input, 0, response_size,
+                             (jbyte *)response_bytes);
+  if ((*env)->ExceptionCheck(env)) {
+    goto cleanup;
+  }
 
-    result = MoonlightProtocolV1DecodeMessageEnvelope(
-            response_bytes,
-            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
-            &envelope);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "GET_DISPLAY_LIST response envelope", result);
-        goto cleanup;
-    }
-    if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_DISPLAY_LIST ||
-            envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
-            envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
-            envelope.correlation_id < (uint64_t) POST_READY_CORRELATION_ID_MIN ||
-            envelope.correlation_id > (uint64_t) INT64_MAX ||
-            envelope.payload_length !=
-                    (uint32_t) response_size - MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
-        throw_illegal_argument(
-                env,
-                "GET_DISPLAY_LIST response does not match a post-READY Client request");
-        goto cleanup;
-    }
-    result = MoonlightProtocolV1DecodeGetDisplayListResponse(
-            response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-            envelope.payload_length,
-            response);
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "GET_DISPLAY_LIST response payload", result);
-        goto cleanup;
-    }
-    if (response->entry_count > MOONLIGHT_PROTOCOL_V1_DISPLAY_LIST_MAX_ENTRIES) {
-        throw_illegal_argument(env, "GET_DISPLAY_LIST decoder returned too many Displays");
-        goto cleanup;
-    }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      response_bytes, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, &envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "GET_DISPLAY_LIST response envelope", result);
+    goto cleanup;
+  }
+  if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_DISPLAY_LIST ||
+      envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id < (uint64_t)POST_READY_CORRELATION_ID_MIN ||
+      envelope.correlation_id > (uint64_t)INT64_MAX ||
+      envelope.payload_length !=
+          (uint32_t)response_size -
+              MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+    throw_illegal_argument(
+        env,
+        "GET_DISPLAY_LIST response does not match a post-READY Client request");
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeGetDisplayListResponse(
+      response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      envelope.payload_length, response);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "GET_DISPLAY_LIST response payload", result);
+    goto cleanup;
+  }
+  if (response->entry_count > MOONLIGHT_PROTOCOL_V1_DISPLAY_LIST_MAX_ENTRIES) {
+    throw_illegal_argument(
+        env, "GET_DISPLAY_LIST decoder returned too many Displays");
+    goto cleanup;
+  }
 
-    display_class = (*env)->FindClass(
-            env,
-            "com/limelight/nvstream/quic/QuicDisplayTarget");
-    if (display_class == NULL) {
-        goto cleanup;
-    }
-    list_class = (*env)->FindClass(env, "java/util/ArrayList");
-    if (list_class == NULL) {
-        goto cleanup;
-    }
-    snapshot_class = (*env)->FindClass(
-            env,
-            "com/limelight/nvstream/quic/DisplayCatalogSnapshot");
-    if (snapshot_class == NULL) {
-        goto cleanup;
-    }
-    display_constructor = (*env)->GetMethodID(
-            env,
-            display_class,
-            "<init>",
-            "([B[BJJJJIII)V");
-    if (display_constructor == NULL) {
-        goto cleanup;
-    }
-    list_constructor = (*env)->GetMethodID(env, list_class, "<init>", "(I)V");
-    if (list_constructor == NULL) {
-        goto cleanup;
-    }
-    list_add = (*env)->GetMethodID(env, list_class, "add", "(Ljava/lang/Object;)Z");
-    if (list_add == NULL) {
-        goto cleanup;
-    }
-    snapshot_constructor = (*env)->GetMethodID(
-            env,
-            snapshot_class,
-            "<init>",
-            "(JJLjava/util/List;)V");
-    if (snapshot_constructor == NULL) {
-        goto cleanup;
-    }
-    displays = (*env)->NewObject(
-            env,
-            list_class,
-            list_constructor,
-            (jint) response->entry_count);
-    if (displays == NULL) {
-        goto cleanup;
-    }
+  display_class =
+      (*env)->FindClass(env, "com/limelight/nvstream/quic/QuicDisplayTarget");
+  if (display_class == NULL) {
+    goto cleanup;
+  }
+  list_class = (*env)->FindClass(env, "java/util/ArrayList");
+  if (list_class == NULL) {
+    goto cleanup;
+  }
+  snapshot_class = (*env)->FindClass(
+      env, "com/limelight/nvstream/quic/DisplayCatalogSnapshot");
+  if (snapshot_class == NULL) {
+    goto cleanup;
+  }
+  display_constructor =
+      (*env)->GetMethodID(env, display_class, "<init>", "([B[BJJJJIII)V");
+  if (display_constructor == NULL) {
+    goto cleanup;
+  }
+  list_constructor = (*env)->GetMethodID(env, list_class, "<init>", "(I)V");
+  if (list_constructor == NULL) {
+    goto cleanup;
+  }
+  list_add =
+      (*env)->GetMethodID(env, list_class, "add", "(Ljava/lang/Object;)Z");
+  if (list_add == NULL) {
+    goto cleanup;
+  }
+  snapshot_constructor = (*env)->GetMethodID(env, snapshot_class, "<init>",
+                                             "(JJLjava/util/List;)V");
+  if (snapshot_constructor == NULL) {
+    goto cleanup;
+  }
+  displays = (*env)->NewObject(env, list_class, list_constructor,
+                               (jint)response->entry_count);
+  if (displays == NULL) {
+    goto cleanup;
+  }
 
-    for (index = 0; index < response->entry_count; ++index) {
-        MoonlightProtocolV1DisplayRecord *record = &response->entries[index];
-        jbyteArray display_id = NULL;
-        jbyteArray label = NULL;
-        jobject display = NULL;
-        jboolean added = JNI_FALSE;
+  for (index = 0; index < response->entry_count; ++index) {
+    MoonlightProtocolV1DisplayRecord *record = &response->entries[index];
+    jbyteArray display_id = NULL;
+    jbyteArray label = NULL;
+    jobject display = NULL;
+    jboolean added = JNI_FALSE;
 
-        display_id = create_byte_array(
-                env,
-                record->display_id,
-                sizeof(record->display_id));
-        if (display_id == NULL) {
-            goto cleanup;
-        }
-        label = create_byte_array(env, record->label, record->label_size);
-        if (label == NULL) {
-            (*env)->DeleteLocalRef(env, display_id);
-            goto cleanup;
-        }
-        display = (*env)->NewObject(
-                env,
-                display_class,
-                display_constructor,
-                display_id,
-                label,
-                (jlong) record->width,
-                (jlong) record->height,
-                (jlong) record->refresh_rate_numerator,
-                (jlong) record->refresh_rate_denominator,
-                (jint) record->origin_x,
-                (jint) record->origin_y,
-                (jint) record->flags);
-        if (display == NULL) {
-            (*env)->DeleteLocalRef(env, label);
-            (*env)->DeleteLocalRef(env, display_id);
-            goto cleanup;
-        }
-        added = (*env)->CallBooleanMethod(env, displays, list_add, display);
-        if (!(*env)->ExceptionCheck(env) && added != JNI_TRUE) {
-            throw_illegal_state(env, "ArrayList rejected a decoded GET_DISPLAY_LIST Display");
-        }
-        (*env)->DeleteLocalRef(env, display);
-        (*env)->DeleteLocalRef(env, label);
-        (*env)->DeleteLocalRef(env, display_id);
-        if ((*env)->ExceptionCheck(env) || added != JNI_TRUE) {
-            goto cleanup;
-        }
+    display_id =
+        create_byte_array(env, record->display_id, sizeof(record->display_id));
+    if (display_id == NULL) {
+      goto cleanup;
     }
+    label = create_byte_array(env, record->label, record->label_size);
+    if (label == NULL) {
+      (*env)->DeleteLocalRef(env, display_id);
+      goto cleanup;
+    }
+    display = (*env)->NewObject(
+        env, display_class, display_constructor, display_id, label,
+        (jlong)record->width, (jlong)record->height,
+        (jlong)record->refresh_rate_numerator,
+        (jlong)record->refresh_rate_denominator, (jint)record->origin_x,
+        (jint)record->origin_y, (jint)record->flags);
+    if (display == NULL) {
+      (*env)->DeleteLocalRef(env, label);
+      (*env)->DeleteLocalRef(env, display_id);
+      goto cleanup;
+    }
+    added = (*env)->CallBooleanMethod(env, displays, list_add, display);
+    if (!(*env)->ExceptionCheck(env) && added != JNI_TRUE) {
+      throw_illegal_state(
+          env, "ArrayList rejected a decoded GET_DISPLAY_LIST Display");
+    }
+    (*env)->DeleteLocalRef(env, display);
+    (*env)->DeleteLocalRef(env, label);
+    (*env)->DeleteLocalRef(env, display_id);
+    if ((*env)->ExceptionCheck(env) || added != JNI_TRUE) {
+      goto cleanup;
+    }
+  }
 
-    output = (*env)->NewObject(
-            env,
-            snapshot_class,
-            snapshot_constructor,
-            (jlong) envelope.correlation_id,
-            (jlong) response->catalog_revision,
-            displays);
-    if (output == NULL && !(*env)->ExceptionCheck(env)) {
-        throw_illegal_state(env, "Unable to construct decoded GET_DISPLAY_LIST snapshot");
-    }
+  output = (*env)->NewObject(env, snapshot_class, snapshot_constructor,
+                             (jlong)envelope.correlation_id,
+                             (jlong)response->catalog_revision, displays);
+  if (output == NULL && !(*env)->ExceptionCheck(env)) {
+    throw_illegal_state(
+        env, "Unable to construct decoded GET_DISPLAY_LIST snapshot");
+  }
 
 cleanup:
-    if (displays != NULL) {
-        (*env)->DeleteLocalRef(env, displays);
-    }
-    if (snapshot_class != NULL) {
-        (*env)->DeleteLocalRef(env, snapshot_class);
-    }
-    if (list_class != NULL) {
-        (*env)->DeleteLocalRef(env, list_class);
-    }
-    if (display_class != NULL) {
-        (*env)->DeleteLocalRef(env, display_class);
-    }
-    clear_and_free((uint8_t *) response, response == NULL ? 0 : sizeof(*response));
-    clear_and_free(response_bytes, response_size < 0 ? 0 : (size_t) response_size);
-    secure_clear(&envelope, sizeof(envelope));
-    return output;
+  if (displays != NULL) {
+    (*env)->DeleteLocalRef(env, displays);
+  }
+  if (snapshot_class != NULL) {
+    (*env)->DeleteLocalRef(env, snapshot_class);
+  }
+  if (list_class != NULL) {
+    (*env)->DeleteLocalRef(env, list_class);
+  }
+  if (display_class != NULL) {
+    (*env)->DeleteLocalRef(env, display_class);
+  }
+  clear_and_free((uint8_t *)response, response == NULL ? 0 : sizeof(*response));
+  clear_and_free(response_bytes, response_size < 0 ? 0 : (size_t)response_size);
+  secure_clear(&envelope, sizeof(envelope));
+  return output;
 }
 
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeValidateCredentialSpki(
-        JNIEnv *env,
-        jclass clazz,
-        jint credential_scheme,
-        jbyteArray credential_spki) {
-    uint8_t encoded[MOONLIGHT_PROTOCOL_V1_RSA2048_CREDENTIAL_SPKI_SIZE];
-    size_t encoded_size = 0;
-    (void) clazz;
-    if (!copy_bounded(
-                env,
-                credential_spki,
-                encoded,
-                sizeof(encoded),
-                &encoded_size,
-                "credentialSpki exceeds the protocol maximum")) {
-        secure_clear(encoded, sizeof(encoded));
-        return;
-    }
-    MoonlightProtocolResult result = MoonlightProtocolV1ValidateCredentialSpki(
-            (MoonlightProtocolV1CredentialScheme) credential_scheme,
-            encoded,
-            encoded_size);
+    JNIEnv *env, jclass clazz, jint credential_scheme,
+    jbyteArray credential_spki) {
+  uint8_t encoded[MOONLIGHT_PROTOCOL_V1_RSA2048_CREDENTIAL_SPKI_SIZE];
+  size_t encoded_size = 0;
+  (void)clazz;
+  if (!copy_bounded(env, credential_spki, encoded, sizeof(encoded),
+                    &encoded_size,
+                    "credentialSpki exceeds the protocol maximum")) {
     secure_clear(encoded, sizeof(encoded));
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "Client Credential SPKI", result);
-    }
+    return;
+  }
+  MoonlightProtocolResult result = MoonlightProtocolV1ValidateCredentialSpki(
+      (MoonlightProtocolV1CredentialScheme)credential_scheme, encoded,
+      encoded_size);
+  secure_clear(encoded, sizeof(encoded));
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "Client Credential SPKI", result);
+  }
 }
 
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeValidateProofSignature(
-        JNIEnv *env,
-        jclass clazz,
-        jint credential_scheme,
-        jbyteArray signature) {
-    uint8_t encoded[MOONLIGHT_PROTOCOL_V1_RSA2048_SIGNATURE_SIZE];
-    size_t encoded_size = 0;
-    (void) clazz;
-    if (!copy_bounded(
-                env,
-                signature,
-                encoded,
-                sizeof(encoded),
-                &encoded_size,
-                "signature exceeds the protocol maximum")) {
-        secure_clear(encoded, sizeof(encoded));
-        return;
-    }
-    MoonlightProtocolResult result = MoonlightProtocolV1ValidateProofSignature(
-            (MoonlightProtocolV1CredentialScheme) credential_scheme,
-            encoded,
-            encoded_size);
+    JNIEnv *env, jclass clazz, jint credential_scheme, jbyteArray signature) {
+  uint8_t encoded[MOONLIGHT_PROTOCOL_V1_RSA2048_SIGNATURE_SIZE];
+  size_t encoded_size = 0;
+  (void)clazz;
+  if (!copy_bounded(env, signature, encoded, sizeof(encoded), &encoded_size,
+                    "signature exceeds the protocol maximum")) {
     secure_clear(encoded, sizeof(encoded));
-    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
-        throw_protocol_result(env, "Client Proof signature", result);
-    }
+    return;
+  }
+  MoonlightProtocolResult result = MoonlightProtocolV1ValidateProofSignature(
+      (MoonlightProtocolV1CredentialScheme)credential_scheme, encoded,
+      encoded_size);
+  secure_clear(encoded, sizeof(encoded));
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "Client Proof signature", result);
+  }
 }

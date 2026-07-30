@@ -1,5 +1,6 @@
 package com.limelight.nvstream.quic.transport
 
+import com.limelight.nvstream.quic.ProtocolV1VideoAccessUnitLimits
 import java.io.Closeable
 import java.util.Arrays
 
@@ -16,6 +17,82 @@ enum class QuicTransportProfile(
 
     /** Streaming connection using the `sunshine-stream/1` ALPN. */
     STREAMING(1),
+}
+
+/**
+ * Stable bounded-reassembly reason requiring a fresh Host key frame.
+ *
+ * @property nativeValue Exact value crossing the JNI boundary.
+ */
+enum class QuicVideoRecoveryReason(
+    internal val nativeValue: Int,
+) {
+    /** A third ordinary frame exceeded the negotiated two-frame reassembly window. */
+    REASSEMBLY_WINDOW_EXHAUSTED(1),
+
+    /** Individually valid shards disagreed within one retained frame. */
+    CONFLICTING_SHARD(2),
+
+    /** Complete reassembled bytes were not a canonical Annex-B access unit. */
+    INVALID_ACCESS_UNIT(3),
+
+    /** Predicted Video arrived before any complete key frame could establish decoder state. */
+    KEY_FRAME_MISSING(4),
+    ;
+
+    internal companion object {
+        /**
+         * Resolve one native recovery reason.
+         *
+         * @param nativeValue Candidate stable JNI value.
+         * @return Matching reason, or `null` when undefined.
+         */
+        fun fromNativeValue(nativeValue: Int): QuicVideoRecoveryReason? =
+            entries.firstOrNull { it.nativeValue == nativeValue }
+    }
+}
+
+/**
+ * Shared protocol-v1 Video ownership limits for transport, actor, and runtime pipelines.
+ *
+ * <p>Two complete access units may become ready from one DATAGRAM callback. Every bounded queue
+ * that can retain both units therefore reserves twice the negotiated per-unit ceiling plus one
+ * maximum reliable-Control callback.
+ */
+internal object VideoReceiveLimits {
+    /** Smallest Client-selectable complete H.264 access-unit ceiling. */
+    const val MINIMUM_ACCESS_UNIT_BYTES =
+        ProtocolV1VideoAccessUnitLimits.MINIMUM_BYTES
+
+    /** Production Client-selected complete H.264 access-unit ceiling. */
+    const val DEFAULT_ACCESS_UNIT_BYTES =
+        ProtocolV1VideoAccessUnitLimits.DEFAULT_CLIENT_BYTES
+
+    /** Largest Client-selectable complete H.264 access-unit ceiling. */
+    const val MAXIMUM_ACCESS_UNIT_BYTES =
+        ProtocolV1VideoAccessUnitLimits.MAXIMUM_BYTES
+
+    /** Number of complete frames retained by the native reorder window. */
+    const val MAXIMUM_IN_FLIGHT_FRAMES = 2
+
+    /** Largest byte payload in one reliable-Control receive callback. */
+    const val CONTROL_CALLBACK_HEADROOM_BYTES = 64 * 1024
+
+    /**
+     * Derive the minimum end-to-end queue budget for one selected access-unit ceiling.
+     *
+     * @param maximumAccessUnitBytes Valid Client-selected per-unit ceiling.
+     * @return Exact two-frame plus Control headroom budget.
+     */
+    fun requiredPipelineBytes(maximumAccessUnitBytes: Int): Int {
+        require(maximumAccessUnitBytes in MINIMUM_ACCESS_UNIT_BYTES..MAXIMUM_ACCESS_UNIT_BYTES) {
+            "maximumAccessUnitBytes is outside the protocol range"
+        }
+        return Math.addExact(
+            Math.multiplyExact(maximumAccessUnitBytes, MAXIMUM_IN_FLIGHT_FRAMES),
+            CONTROL_CALLBACK_HEADROOM_BYTES,
+        )
+    }
 }
 
 /**
@@ -70,6 +147,70 @@ class QuicTransportConfig(
 }
 
 /**
+ * Immutable initial-profile H.264 DATAGRAM receive configuration.
+ *
+ * <p>The values are the exact Client-selected SESSION_READY limits and the exact identifiers from
+ * its successful START_SESSION proposal. The initial profile accepts Video data shards only:
+ * parity and reference-recovery channels are intentionally unavailable.
+ *
+ * @property sessionWireId Exact nonzero unsigned Stream Session wire identifier.
+ * @property mediaEpoch Exact nonzero unsigned active Media Epoch.
+ * @property completeDatagram Exact maximum complete QUIC DATAGRAM payload.
+ * @property videoShard Exact aligned Video coding-shard size.
+ * @property codecConfigurationGeneration Exact nonzero unsigned H.264 configuration generation.
+ * @property maximumVideoAccessUnitBytes Exact Client-selected complete access-unit ceiling.
+ */
+class H264VideoReceiveConfig(
+    val sessionWireId: Long,
+    val mediaEpoch: Long,
+    val completeDatagram: Int,
+    val videoShard: Int,
+    val codecConfigurationGeneration: Long,
+    val maximumVideoAccessUnitBytes: Int,
+) {
+    init {
+        require(sessionWireId in 1..UNSIGNED_INT_MAX) {
+            "sessionWireId must be a nonzero unsigned 32-bit value"
+        }
+        require(mediaEpoch in 1..UNSIGNED_INT_MAX) {
+            "mediaEpoch must be a nonzero unsigned 32-bit value"
+        }
+        require(completeDatagram in MINIMUM_COMPLETE_DATAGRAM..UNSIGNED_SHORT_MAX) {
+            "completeDatagram is outside the protocol range"
+        }
+        require(videoShard in MINIMUM_VIDEO_SHARD..MAXIMUM_VIDEO_SHARD) {
+            "videoShard is outside the protocol range"
+        }
+        require(videoShard % VIDEO_SHARD_ALIGNMENT == 0) {
+            "videoShard must be a multiple of $VIDEO_SHARD_ALIGNMENT"
+        }
+        require(videoShard + VIDEO_DATAGRAM_HEADER_BYTES <= completeDatagram) {
+            "videoShard does not fit the completeDatagram limit"
+        }
+        require(codecConfigurationGeneration in 1..UNSIGNED_INT_MAX) {
+            "codecConfigurationGeneration must be a nonzero unsigned 32-bit value"
+        }
+        require(
+            maximumVideoAccessUnitBytes in
+                VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES..
+                VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
+        ) {
+            "maximumVideoAccessUnitBytes is outside the protocol range"
+        }
+    }
+
+    private companion object {
+        const val UNSIGNED_INT_MAX = 0xffff_ffffL
+        const val UNSIGNED_SHORT_MAX = 0xffff
+        const val MINIMUM_COMPLETE_DATAGRAM = 552
+        const val MINIMUM_VIDEO_SHARD = 512
+        const val MAXIMUM_VIDEO_SHARD = 65_488
+        const val VIDEO_SHARD_ALIGNMENT = 16
+        const val VIDEO_DATAGRAM_HEADER_BYTES = 40
+    }
+}
+
+/**
  * Instance-owned QUIC connection transport.
  *
  * <p>Implementations serialize callbacks but do not implement pairing, Client Proof, or the
@@ -113,6 +254,18 @@ interface QuicTransport : Closeable {
      * @return Whether the native backend accepted promotion.
      */
     fun promote(): Boolean
+
+    /**
+     * Atomically install the initial-profile H.264 DATAGRAM receiver before SESSION_READY.
+     *
+     * <p>The receiver may be configured exactly once, after Streaming admission promotion. A
+     * successful return guarantees that every later received DATAGRAM is checked against [config]
+     * before any complete access unit can reach the listener.
+     *
+     * @param config Exact active Stream Session, Media Epoch, shard limit, and codec generation.
+     * @return Whether the receiver became active for this connection.
+     */
+    fun configureH264VideoReceiver(config: H264VideoReceiveConfig): Boolean = false
 
     /**
      * Close and release this connection with an application error code.
@@ -225,6 +378,79 @@ sealed class QuicTransportEvent(
 
         override val ownedByteCount: Int
             get() = streamBytes.size
+    }
+
+    /**
+     * One complete, reassembled H.264 Annex-B access unit.
+     *
+     * @param generation Process-local connection generation.
+     * @param eventSeq Native event sequence assigned only after complete reassembly.
+     * @param accessUnit Nonempty independently owned Annex-B bytes.
+     * @property keyFrame Whether the Host marked every shard as independently decodable.
+     * @property frameId Nonzero protocol frame identifier.
+     * @property codecConfigurationGeneration Exact active codec configuration generation.
+     */
+    class VideoAccessUnit internal constructor(
+        generation: Long,
+        eventSeq: Long,
+        accessUnit: ByteArray,
+        val keyFrame: Boolean,
+        val frameId: Long,
+        val codecConfigurationGeneration: Long,
+    ) : QuicTransportEvent(generation, eventSeq) {
+        private var accessUnitBytes = accessUnit
+
+        /**
+         * Copy the complete Annex-B access unit.
+         *
+         * @return Independently owned access-unit bytes.
+         */
+        fun copyAccessUnit(): ByteArray =
+            synchronized(this) {
+                accessUnitBytes.clone()
+            }
+
+        /**
+         * Transfer the sole callback-owned access unit to the in-module actor.
+         *
+         * @return Original access-unit array, or empty after a prior transfer.
+         */
+        internal fun takeAccessUnit(): ByteArray =
+            synchronized(this) {
+                val owned = accessUnitBytes
+                accessUnitBytes = ByteArray(0)
+                owned
+            }
+
+        override fun clear() {
+            synchronized(this) {
+                Arrays.fill(accessUnitBytes, 0.toByte())
+            }
+        }
+
+        override val ownedByteCount: Int
+            get() =
+                synchronized(this) {
+                    accessUnitBytes.size
+                }
+    }
+
+    /**
+     * The bounded native reassembler requires one coalesced fresh-key-frame request.
+     *
+     * @param generation Process-local connection generation.
+     * @param eventSeq Native event sequence assigned only for the first recovery notification.
+     * @property reason Exact bounded-reassembly recovery reason.
+     */
+    class VideoRecoveryRequired internal constructor(
+        generation: Long,
+        eventSeq: Long,
+        val reason: QuicVideoRecoveryReason,
+    ) : QuicTransportEvent(generation, eventSeq) {
+        override fun clear() = Unit
+
+        override val ownedByteCount: Int
+            get() = 0
     }
 
     /**

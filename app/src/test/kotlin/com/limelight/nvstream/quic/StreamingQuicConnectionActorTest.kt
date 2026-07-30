@@ -1,10 +1,12 @@
 package com.limelight.nvstream.quic
 
+import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
 import com.limelight.nvstream.quic.transport.QuicNativeStatus
 import com.limelight.nvstream.quic.transport.QuicTransport
 import com.limelight.nvstream.quic.transport.QuicTransportConfig
 import com.limelight.nvstream.quic.transport.QuicTransportEvent
 import com.limelight.nvstream.quic.transport.QuicTransportListener
+import com.limelight.nvstream.quic.transport.QuicVideoRecoveryReason
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Arrays
@@ -302,6 +304,7 @@ class StreamingQuicConnectionActorTest {
                     response.mediaEpoch,
                     1_000,
                     960,
+                    DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
                 )
             assertNull(fixture.actor.sendSessionReadyRequest(wrongReady))
             assertEquals(0, fixture.controlCodec.sessionReadyRequestCalls.get())
@@ -313,10 +316,30 @@ class StreamingQuicConnectionActorTest {
                     response.mediaEpoch,
                     1_000,
                     960,
+                    DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
                 )
+            val sendCountAtVideoConfiguration = AtomicInteger(-1)
+            fixture.transport.configureVideoAction = {
+                sendCountAtVideoConfiguration.set(fixture.transport.sends.size)
+            }
             assertEquals(4L, fixture.actor.sendSessionReadyRequest(ready))
             assertNull(fixture.actor.sendSessionReadyRequest(ready))
             assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+            assertEquals(1, fixture.transport.videoConfigureCalls.get())
+            assertEquals(2, sendCountAtVideoConfiguration.get())
+            val configuredVideo = requireNotNull(fixture.transport.configuredVideo.get())
+            assertEquals(response.sessionWireId, configuredVideo.sessionWireId)
+            assertEquals(response.mediaEpoch, configuredVideo.mediaEpoch)
+            assertEquals(ready.completeDatagram, configuredVideo.completeDatagram)
+            assertEquals(ready.videoShard, configuredVideo.videoShard)
+            assertEquals(
+                ready.maximumVideoAccessUnitBytes,
+                configuredVideo.maximumVideoAccessUnitBytes,
+            )
+            assertEquals(
+                response.video.codecConfigurationGeneration,
+                configuredVideo.codecConfigurationGeneration,
+            )
             assertEquals(1, fixture.controlCodec.sessionReadyRequestCalls.get())
             assertTrue(fixture.controlCodec.sessionReadyRequests.single() === ready)
 
@@ -330,6 +353,434 @@ class StreamingQuicConnectionActorTest {
             assertNull(fixture.actor.sendSessionReadyRequest(ready))
             assertEquals(2, fixture.controlData.size)
             assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies normal recovery calls coalesce both the wire request and its promised decoder IDR,
+     * while proven fresh damage replaces only the answered promise.
+     */
+    @Test
+    fun requestIdrCoalescesPendingAndAwaitingUntilFreshDamage() {
+        val fixture = Fixture()
+        try {
+            val ready = fixture.becomeDirectStreaming()
+
+            assertEquals(5L, fixture.actor.requestIdr())
+            assertEquals(5L, fixture.actor.requestIdr())
+            assertTrue(waitUntil { fixture.controlCodec.requestIdrRequestCalls.get() == 1 })
+            assertEquals(listOf(5L), fixture.controlCodec.requestIdrCorrelations)
+            val request = fixture.controlCodec.requestIdrRequests.single()
+            assertTrue(request.matches(ready))
+            assertEquals(0L, request.highestCompleteVideoFrame)
+            assertEquals(QuicVideoRepair.IDR, request.preferredRepair)
+
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0332, 5, byteArrayOf(1)),
+            )
+            assertTrue(waitUntil { fixture.requestIdrSuccesses.size == 1 })
+            assertEquals(QuicVideoRepair.IDR, fixture.requestIdrSuccesses.single().response.selectedRepair)
+
+            assertEquals(5L, fixture.actor.requestIdr())
+            assertEquals(5L, fixture.actor.requestIdr())
+            assertEquals(1, fixture.controlCodec.requestIdrRequestCalls.get())
+            assertEquals(6L, fixture.actor.requestFreshIdr())
+            assertTrue(waitUntil { fixture.controlCodec.requestIdrRequestCalls.get() == 2 })
+            assertEquals(listOf(5L, 6L), fixture.controlCodec.requestIdrCorrelations)
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies fresh damage during an unanswered wire request queues one reissue and allocates its
+     * new correlation only after the old success is consumed.
+     */
+    @Test
+    fun freshRecoveryDuringPendingQueuesExactlyOneReissue() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+
+            assertEquals(5L, fixture.actor.requestIdr())
+            assertTrue(waitUntil { fixture.controlCodec.requestIdrRequestCalls.get() == 1 })
+            assertEquals(5L, fixture.actor.requestFreshIdr())
+            assertEquals(5L, fixture.actor.requestFreshIdr())
+            assertEquals(5L, fixture.actor.requestIdr())
+            assertEquals(1, fixture.controlCodec.requestIdrRequestCalls.get())
+
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0332, 5, byteArrayOf(1)),
+            )
+
+            assertTrue(waitUntil { fixture.controlCodec.requestIdrRequestCalls.get() == 2 })
+            assertEquals(listOf(5L, 6L), fixture.controlCodec.requestIdrCorrelations)
+            assertEquals(6L, fixture.actor.requestIdr())
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a new loss reported after a decoder-submitted IDR cannot be swallowed by the old
+     * response that is still in flight.
+     */
+    @Test
+    fun freshRecoveryAfterSubmittedIdrSurvivesOldResponseRace() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+
+            assertEquals(5L, fixture.actor.requestIdr())
+            assertTrue(waitUntil { fixture.controlCodec.requestIdrRequestCalls.get() == 1 })
+            assertTrue(fixture.actor.confirmVideoRecovery(41))
+            assertEquals(5L, fixture.actor.requestFreshIdr())
+
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0332, 5, byteArrayOf(1)),
+            )
+
+            assertTrue(waitUntil { fixture.controlCodec.requestIdrRequestCalls.get() == 2 })
+            assertEquals(listOf(5L, 6L), fixture.controlCodec.requestIdrCorrelations)
+            assertEquals(6L, fixture.actor.requestIdr())
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a second native one-shot recovery notification is treated as proven fresh damage
+     * after the first Host promise has completed.
+     */
+    @Test
+    fun nativeRecoveryNotificationReissuesAnsweredRequest() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+            fixture.transport.emitVideoRecoveryRequired()
+            assertTrue(waitUntil { fixture.controlCodec.requestIdrRequestCalls.get() == 1 })
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0332, 5, byteArrayOf(1)),
+            )
+            assertTrue(waitUntil { fixture.requestIdrSuccesses.size == 1 })
+
+            fixture.transport.emitVideoRecoveryRequired(
+                QuicVideoRecoveryReason.CONFLICTING_SHARD,
+            )
+
+            assertTrue(waitUntil { fixture.controlCodec.requestIdrRequestCalls.get() == 2 })
+            assertEquals(listOf(5L, 6L), fixture.controlCodec.requestIdrCorrelations)
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies an explicit Host rejection clears every queued fresh-demand bit and publishes one
+     * typed failure without automatically retrying the rejected REQUEST_IDR.
+     */
+    @Test
+    fun requestIdrErrorClearsQueuedReissueWithoutRetry() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+            assertEquals(5L, fixture.actor.requestIdr())
+            assertTrue(waitUntil { fixture.controlCodec.requestIdrRequestCalls.get() == 1 })
+            assertEquals(5L, fixture.actor.requestFreshIdr())
+
+            fixture.emitNextDirectControlFrame(
+                controlFrame(
+                    messageType = 0x0332,
+                    flags = 3,
+                    correlationId = 5,
+                    payload = ByteArray(0),
+                    status = ProtocolV1FailureStatus.CONFLICT.wireValue,
+                ),
+            )
+
+            assertTrue(waitUntil { fixture.requestIdrFailures.size == 1 })
+            val failure = fixture.requestIdrFailures.single()
+            assertEquals(5L, failure.correlationId)
+            assertEquals(ProtocolV1FailureStatus.CONFLICT, failure.status)
+            assertEquals(1, fixture.controlCodec.requestIdrRequestCalls.get())
+            assertTrue(fixture.requestIdrSuccesses.isEmpty())
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a successful REQUEST_IDR response selecting unsupported reference invalidation is a
+     * protocol violation rather than a usable Host repair promise.
+     */
+    @Test
+    fun requestIdrRejectsUnsupportedSuccessfulRepairSelection() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+            fixture.controlCodec.requestIdrSelectedRepair =
+                QuicVideoRepair.REFERENCE_INVALIDATION
+            assertEquals(5L, fixture.actor.requestIdr())
+            assertTrue(waitUntil { fixture.controlCodec.requestIdrRequestCalls.get() == 1 })
+
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0332, 5, byteArrayOf(2)),
+            )
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertTrue(fixture.requestIdrSuccesses.isEmpty())
+            assertTrue(fixture.requestIdrFailures.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies complete Video access units are held until SESSION_READY succeeds, published in
+     * order with independent ownership, and then published directly while Streaming.
+     */
+    @Test
+    fun videoAccessUnitsCrossTheActorOnlyAfterSessionReadySuccess() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val response = startSessionResponse(correlationId = 3)
+            fixture.controlCodec.startSessionResponse = response
+            assertEquals(3L, fixture.actor.sendStartSessionRequest(startSessionRequest()))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            val startFrame = controlResponseFrame(0x0320, 3, byteArrayOf(9))
+            fixture.transport.emitData(122, startFrame)
+            assertTrue(waitUntil { fixture.startSessionSuccesses.size == 1 })
+
+            val ready =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId,
+                    response.mediaEpoch,
+                    1_000,
+                    960,
+                    DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
+                )
+            assertEquals(4L, fixture.actor.sendSessionReadyRequest(ready))
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+
+            val deferred = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+            fixture.transport.emitVideoAccessUnit(
+                deferred,
+                keyFrame = true,
+                frameId = 41,
+                codecConfigurationGeneration = response.video.codecConfigurationGeneration,
+            )
+            Arrays.fill(deferred, 0x7f.toByte())
+            val pendingBarrier = java.util.concurrent.CountDownLatch(1)
+            actorExecutor(fixture.actor).execute { pendingBarrier.countDown() }
+            assertTrue(pendingBarrier.await(5, TimeUnit.SECONDS))
+            assertTrue(fixture.videoAccessUnits.isEmpty())
+
+            val readyFrame = controlResponseFrame(0x0321, 4, ByteArray(0))
+            fixture.transport.emitData(122L + startFrame.size, readyFrame)
+            assertTrue(waitUntil { fixture.videoAccessUnits.size == 1 })
+            assertArrayEquals(
+                byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3),
+                fixture.videoAccessUnitBytes[0],
+            )
+            assertTrue(fixture.videoAccessUnits[0].keyFrame)
+            assertEquals(41L, fixture.videoAccessUnits[0].frameId)
+            assertEquals(
+                response.video.codecConfigurationGeneration,
+                fixture.videoAccessUnits[0].codecConfigurationGeneration,
+            )
+
+            fixture.transport.emitVideoAccessUnit(
+                byteArrayOf(0, 0, 1, 0x41, 4, 5),
+                keyFrame = false,
+                frameId = 42,
+                codecConfigurationGeneration = response.video.codecConfigurationGeneration,
+            )
+            assertTrue(waitUntil { fixture.videoAccessUnits.size == 2 })
+            assertArrayEquals(
+                byteArrayOf(0, 0, 1, 0x41, 4, 5),
+                fixture.videoAccessUnitBytes[1],
+            )
+            assertFalse(fixture.videoAccessUnits[1].keyFrame)
+            assertEquals(42L, fixture.videoAccessUnits[1].frameId)
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies READY_PENDING retains only a bounded latest IDR chain, drops legal burst excess
+     * without terminating, and publishes SESSION_READY success before the retained Video events.
+     */
+    @Test
+    fun readyPendingVideoBurstDropsExcessAndLatestIdrReplacesOlderChain() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val response = startSessionResponse(correlationId = 3)
+            fixture.controlCodec.startSessionResponse = response
+            assertEquals(3L, fixture.actor.sendStartSessionRequest(startSessionRequest()))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            val startFrame = controlResponseFrame(0x0320, 3, byteArrayOf(9))
+            fixture.transport.emitData(122, startFrame)
+            assertTrue(waitUntil { fixture.startSessionSuccesses.size == 1 })
+
+            val ready =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId,
+                    response.mediaEpoch,
+                    1_000,
+                    960,
+                    64 * 1024,
+                )
+            assertEquals(4L, fixture.actor.sendSessionReadyRequest(ready))
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+
+            for (frameId in 1L..6L) {
+                fixture.transport.emitVideoAccessUnit(
+                    ByteArray(8) { frameId.toByte() },
+                    keyFrame = frameId == 1L,
+                    frameId = frameId,
+                    codecConfigurationGeneration =
+                        response.video.codecConfigurationGeneration,
+                )
+            }
+            val firstBarrier = java.util.concurrent.CountDownLatch(1)
+            actorExecutor(fixture.actor).execute { firstBarrier.countDown() }
+            assertTrue(firstBarrier.await(5, TimeUnit.SECONDS))
+            assertTrue(fixture.videoAccessUnits.isEmpty())
+            assertTrue(
+                fixture.transport.emittedVideoByteReferences
+                    .subList(0, 4)
+                    .all { bytes -> bytes.any { it != 0.toByte() } },
+            )
+            assertTrue(
+                fixture.transport.emittedVideoByteReferences
+                    .subList(4, 6)
+                    .all { bytes -> bytes.all { it == 0.toByte() } },
+            )
+
+            fixture.transport.emitVideoAccessUnit(
+                ByteArray(64 * 1024) { 7 },
+                keyFrame = true,
+                frameId = 7,
+                codecConfigurationGeneration =
+                    response.video.codecConfigurationGeneration,
+            )
+            fixture.transport.emitVideoAccessUnit(
+                ByteArray(64 * 1024) { 8 },
+                keyFrame = false,
+                frameId = 8,
+                codecConfigurationGeneration =
+                    response.video.codecConfigurationGeneration,
+            )
+            fixture.transport.emitVideoAccessUnit(
+                ByteArray(64 * 1024) { 9 },
+                keyFrame = false,
+                frameId = 9,
+                codecConfigurationGeneration =
+                    response.video.codecConfigurationGeneration,
+            )
+            fixture.transport.emitVideoAccessUnit(
+                ByteArray(8) { 10 },
+                keyFrame = false,
+                frameId = 10,
+                codecConfigurationGeneration =
+                    response.video.codecConfigurationGeneration,
+            )
+            val replacementBarrier = java.util.concurrent.CountDownLatch(1)
+            actorExecutor(fixture.actor).execute { replacementBarrier.countDown() }
+            assertTrue(replacementBarrier.await(5, TimeUnit.SECONDS))
+            assertTrue(
+                fixture.transport.emittedVideoByteReferences
+                    .subList(0, 6)
+                    .all { bytes -> bytes.all { it == 0.toByte() } },
+            )
+            assertTrue(
+                fixture.transport.emittedVideoByteReferences
+                    .subList(6, 9)
+                    .all { bytes -> bytes.any { it != 0.toByte() } },
+            )
+            assertTrue(
+                fixture.transport.emittedVideoByteReferences[9]
+                    .all { it == 0.toByte() },
+            )
+            assertNull(fixture.failed.get())
+
+            val readyFrame = controlResponseFrame(0x0321, 4, ByteArray(0))
+            fixture.transport.emitData(122L + startFrame.size, readyFrame)
+            assertTrue(waitUntil { fixture.videoAccessUnits.size == 3 })
+            assertEquals(
+                listOf(7L, 8L, 9L),
+                fixture.videoAccessUnits.map { it.frameId },
+            )
+            val readyIndex =
+                fixture.events.indexOf(fixture.sessionReadySuccesses.single())
+            val firstVideoIndex =
+                fixture.events.indexOf(fixture.videoAccessUnits.first())
+            assertTrue(readyIndex in 0 until firstVideoIndex)
+            assertTrue(
+                fixture.transport.emittedVideoByteReferences
+                    .all { bytes -> bytes.all { it == 0.toByte() } },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a native receiver rejection prevents SESSION_READY from reaching the wire and
+     * fail-closes the actor.
+     */
+    @Test
+    fun sessionReadyFailsClosedWhenVideoReceiverCannotBeConfigured() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val response = startSessionResponse(correlationId = 3)
+            fixture.controlCodec.startSessionResponse = response
+            assertEquals(3L, fixture.actor.sendStartSessionRequest(startSessionRequest()))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            fixture.transport.emitData(
+                122,
+                controlResponseFrame(0x0320, 3, byteArrayOf(9)),
+            )
+            assertTrue(waitUntil { fixture.startSessionSuccesses.size == 1 })
+
+            fixture.transport.acceptVideoConfiguration.set(false)
+            val ready =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId,
+                    response.mediaEpoch,
+                    1_000,
+                    960,
+                    DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
+                )
+            assertEquals(4L, fixture.actor.sendSessionReadyRequest(ready))
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(1, fixture.transport.videoConfigureCalls.get())
+            assertEquals(2, fixture.transport.sends.size)
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
         } finally {
             fixture.close()
         }
@@ -420,9 +871,25 @@ class StreamingQuicConnectionActorTest {
                     response.mediaEpoch,
                     1_000,
                     960,
+                    DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
                 )
             assertEquals(5L, fixture.actor.sendSessionReadyRequest(ready))
             assertTrue(waitUntil { fixture.transport.sends.size == 4 })
+            fixture.transport.emitVideoAccessUnit(
+                byteArrayOf(0, 0, 0, 1, 0x65),
+                keyFrame = true,
+                frameId = 77,
+                codecConfigurationGeneration =
+                    response.video.codecConfigurationGeneration,
+            )
+            val pendingVideoBarrier = java.util.concurrent.CountDownLatch(1)
+            actorExecutor(fixture.actor).execute {
+                pendingVideoBarrier.countDown()
+            }
+            assertTrue(pendingVideoBarrier.await(5, TimeUnit.SECONDS))
+            val pendingVideoBytes =
+                fixture.transport.emittedVideoByteReferences.last()
+            assertTrue(pendingVideoBytes.any { it != 0.toByte() })
             val readyError =
                 controlFrame(
                     messageType = 0x0321,
@@ -437,13 +904,36 @@ class StreamingQuicConnectionActorTest {
             )
 
             assertTrue(waitUntil { fixture.sessionReadyFailures.size == 1 })
+            assertTrue(pendingVideoBytes.all { it == 0.toByte() })
             assertEquals(
                 ProtocolV1FailureStatus.CONFLICT,
                 fixture.sessionReadyFailures.single().status,
             )
             assertTrue(fixture.sessionReadyFailures.single().request === ready)
             assertNull(fixture.actor.sendStartSessionRequest(request))
-            assertEquals(6L, fixture.actor.sendSessionReadyRequest(ready))
+            val changedSelection =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId,
+                    response.mediaEpoch,
+                    1_000,
+                    944,
+                    DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
+                )
+            assertNull(fixture.actor.sendSessionReadyRequest(changedSelection))
+            val exactRetry =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId,
+                    response.mediaEpoch,
+                    ready.completeDatagram,
+                    ready.videoShard,
+                    ready.maximumVideoAccessUnitBytes,
+                )
+            assertEquals(6L, fixture.actor.sendSessionReadyRequest(exactRetry))
+            assertTrue(waitUntil { fixture.transport.sends.size == 5 })
+            assertEquals(1, fixture.transport.videoConfigureCalls.get())
+            assertTrue(fixture.controlCodec.sessionReadyRequests.last() === exactRetry)
             assertNull(fixture.failed.get())
         } finally {
             fixture.close()
@@ -475,6 +965,7 @@ class StreamingQuicConnectionActorTest {
                     response.mediaEpoch,
                     1_000,
                     960,
+                    DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
                 )
             assertEquals(4L, fixture.actor.sendSessionReadyRequest(ready))
             assertTrue(waitUntil { fixture.transport.sends.size == 3 })
@@ -1328,6 +1819,12 @@ class StreamingQuicConnectionActorTest {
 
             fixture.becomeReady()
             assertFalse(fixture.actor.sendPingResponse(0, byteArrayOf()))
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0332,
+                    ByteArray(0),
+                ),
+            )
             fixture.transport.emitData(
                 122,
                 pingRequestFrame(Long.MIN_VALUE, ByteArray(0)),
@@ -2302,6 +2799,13 @@ class StreamingQuicConnectionActorTest {
             CopyOnWriteArrayList<StreamingConnectionEvent.SessionReadySucceeded>()
         val sessionReadyFailures =
             CopyOnWriteArrayList<StreamingConnectionEvent.SessionReadyRequestFailed>()
+        val requestIdrSuccesses =
+            CopyOnWriteArrayList<StreamingConnectionEvent.RequestIdrSucceeded>()
+        val requestIdrFailures =
+            CopyOnWriteArrayList<StreamingConnectionEvent.RequestIdrRequestFailed>()
+        val videoAccessUnits =
+            CopyOnWriteArrayList<StreamingConnectionEvent.VideoAccessUnit>()
+        val videoAccessUnitBytes = CopyOnWriteArrayList<ByteArray>()
         val hostPingRequests = CopyOnWriteArrayList<StreamingConnectionEvent.HostPingRequest>()
         val events = CopyOnWriteArrayList<StreamingConnectionEvent>()
         val actorFatalFailure = AtomicReference<Throwable?>()
@@ -2313,6 +2817,7 @@ class StreamingQuicConnectionActorTest {
         val readyAction = AtomicReference<(() -> Unit)?>(null)
         val readyActionCompleted =
             AtomicReference<java.util.concurrent.CountDownLatch?>(null)
+        var nextDirectControlOffset = 122L
         val actor =
             StreamingQuicConnectionActor(
                 "host.example",
@@ -2340,6 +2845,14 @@ class StreamingQuicConnectionActorTest {
                             sessionReadySuccesses.add(it)
                         is StreamingConnectionEvent.SessionReadyRequestFailed ->
                             sessionReadyFailures.add(it)
+                        is StreamingConnectionEvent.RequestIdrSucceeded ->
+                            requestIdrSuccesses.add(it)
+                        is StreamingConnectionEvent.RequestIdrRequestFailed ->
+                            requestIdrFailures.add(it)
+                        is StreamingConnectionEvent.VideoAccessUnit -> {
+                            videoAccessUnitBytes.add(it.copyAccessUnit())
+                            videoAccessUnits.add(it)
+                        }
                         is StreamingConnectionEvent.HostPingRequest -> hostPingRequests.add(it)
                         is StreamingConnectionEvent.Closed -> closed.set(it)
                         is StreamingConnectionEvent.Failed -> failed.set(it)
@@ -2408,6 +2921,38 @@ class StreamingQuicConnectionActorTest {
             }
         }
 
+        fun becomeDirectStreaming(): SessionReadyRequest {
+            becomeReady()
+            val response = startSessionResponse(correlationId = 3)
+            controlCodec.startSessionResponse = response
+            assertEquals(3L, actor.sendStartSessionRequest(startSessionRequest()))
+            assertTrue(waitUntil { transport.sends.size == 2 })
+            val startFrame = controlResponseFrame(0x0320, 3, byteArrayOf(9))
+            emitNextDirectControlFrame(startFrame)
+            assertTrue(waitUntil { startSessionSuccesses.size == 1 })
+            val readyRequest =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId,
+                    response.mediaEpoch,
+                    1_000,
+                    960,
+                    DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
+                )
+            assertEquals(4L, actor.sendSessionReadyRequest(readyRequest))
+            assertTrue(waitUntil { transport.sends.size == 3 })
+            emitNextDirectControlFrame(
+                controlResponseFrame(0x0321, 4, ByteArray(0)),
+            )
+            assertTrue(waitUntil { sessionReadySuccesses.size == 1 })
+            return readyRequest
+        }
+
+        fun emitNextDirectControlFrame(frame: ByteArray) {
+            transport.emitData(nextDirectControlOffset, frame)
+            nextDirectControlOffset += frame.size
+        }
+
         fun setReadyAction(action: () -> Unit) {
             check(ready.get() == null) {
                 "READY action must be installed before admission completes"
@@ -2435,14 +2980,19 @@ class StreamingQuicConnectionActorTest {
         val started = AtomicBoolean(false)
         val closeCalls = AtomicInteger()
         val promoteCalls = AtomicInteger()
+        val videoConfigureCalls = AtomicInteger()
+        val configuredVideo = AtomicReference<H264VideoReceiveConfig?>()
+        val emittedVideoByteReferences = CopyOnWriteArrayList<ByteArray>()
         val lastSend = AtomicReference<ByteArray?>()
         val sends = CopyOnWriteArrayList<Send>()
         val lastCloseCode = AtomicReference<Long?>()
         var startAction: (() -> Unit)? = null
         var sendAction: (() -> Unit)? = null
+        var configureVideoAction: (() -> Unit)? = null
         var sendFailure: Throwable? = null
         var closeFailure: Throwable? = null
         val acceptSends = AtomicBoolean(true)
+        val acceptVideoConfiguration = AtomicBoolean(true)
 
         override fun start(config: QuicTransportConfig): Boolean {
             assertEquals("host.example", config.host)
@@ -2470,6 +3020,13 @@ class StreamingQuicConnectionActorTest {
         override fun promote(): Boolean {
             promoteCalls.incrementAndGet()
             return true
+        }
+
+        override fun configureH264VideoReceiver(config: H264VideoReceiveConfig): Boolean {
+            configureVideoAction?.invoke()
+            videoConfigureCalls.incrementAndGet()
+            configuredVideo.set(config)
+            return acceptVideoConfiguration.get()
         }
 
         override fun close(appCode: Long) {
@@ -2521,6 +3078,43 @@ class StreamingQuicConnectionActorTest {
                     bytes,
                     fin,
                     early,
+                ),
+            )
+        }
+
+        fun emitVideoAccessUnit(
+            bytes: ByteArray,
+            keyFrame: Boolean,
+            frameId: Long,
+            codecConfigurationGeneration: Long,
+        ) {
+            val ownedBytes = bytes.clone()
+            emittedVideoByteReferences.add(ownedBytes)
+            val event =
+                QuicTransportEvent.VideoAccessUnit(
+                    generation,
+                    9_000 + frameId,
+                    ownedBytes,
+                    keyFrame,
+                    frameId,
+                    codecConfigurationGeneration,
+                )
+            try {
+                listener.onEvent(event)
+            } finally {
+                event.clear()
+            }
+        }
+
+        fun emitVideoRecoveryRequired(
+            reason: QuicVideoRecoveryReason =
+                QuicVideoRecoveryReason.REASSEMBLY_WINDOW_EXHAUSTED,
+        ) {
+            listener.onEvent(
+                QuicTransportEvent.VideoRecoveryRequired(
+                    generation,
+                    9_999,
+                    reason,
                 ),
             )
         }
@@ -2668,11 +3262,14 @@ class StreamingQuicConnectionActorTest {
         val appListMaximumEntries = CopyOnWriteArrayList<Int>()
         val startSessionRequests = CopyOnWriteArrayList<StartSessionRequest>()
         val sessionReadyRequests = CopyOnWriteArrayList<SessionReadyRequest>()
+        val requestIdrRequests = CopyOnWriteArrayList<RequestIdrRequest>()
+        val requestIdrCorrelations = CopyOnWriteArrayList<Long>()
         val requestCalls = AtomicInteger()
         val pingCalls = AtomicInteger()
         val appListRequestCalls = AtomicInteger()
         val startSessionRequestCalls = AtomicInteger()
         val sessionReadyRequestCalls = AtomicInteger()
+        val requestIdrRequestCalls = AtomicInteger()
         var requestFrameSizeOverride: Int? = null
         var pingFrameSizeOverride: Int? = null
         var requestAction: ((Long) -> Unit)? = null
@@ -2681,6 +3278,7 @@ class StreamingQuicConnectionActorTest {
         var appListPage: AppListPage? = null
         var displayCatalogSnapshot: DisplayCatalogSnapshot? = null
         var startSessionResponse: StartSessionResponse? = null
+        var requestIdrSelectedRepair = QuicVideoRepair.IDR
 
         override fun encodeRequest(
             messageType: Int,
@@ -2759,6 +3357,19 @@ class StreamingQuicConnectionActorTest {
             }
         }
 
+        override fun encodeRequestIdrRequest(
+            correlationId: Long,
+            request: RequestIdrRequest,
+        ): ByteArray {
+            requestIdrRequestCalls.incrementAndGet()
+            require(correlationId >= 3)
+            requestIdrRequests.add(request)
+            requestIdrCorrelations.add(correlationId)
+            return ByteArray(24).also {
+                encodedReferences.add(it)
+            }
+        }
+
         override fun decodeHostInfoResponse(responseFrame: ByteArray): HostInfoResponse {
             require(responseFrame.size >= 24)
             return requireNotNull(hostInfoResponse) {
@@ -2790,6 +3401,21 @@ class StreamingQuicConnectionActorTest {
                 "Fake START_SESSION response is unavailable"
             }
         }
+
+        override fun decodeRequestIdrResponse(
+            responseFrame: ByteArray,
+        ): RequestIdrResponse {
+            require(responseFrame.size >= 24)
+            val correlationId =
+                ByteBuffer
+                    .wrap(responseFrame)
+                    .order(ByteOrder.BIG_ENDIAN)
+                    .getLong(16)
+            return RequestIdrResponse(
+                correlationId,
+                requestIdrSelectedRepair,
+            )
+        }
     }
 
     /**
@@ -2798,6 +3424,8 @@ class StreamingQuicConnectionActorTest {
     private class TestVirtualMachineError : VirtualMachineError()
 
     private companion object {
+        const val DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES = 8 * 1024 * 1024
+
         fun startSessionRequest(): StartSessionRequest =
             StartSessionRequest(
                 ByteArray(16) { (it + 1).toByte() },

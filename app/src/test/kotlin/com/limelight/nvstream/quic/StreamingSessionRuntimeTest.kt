@@ -1,5 +1,6 @@
 package com.limelight.nvstream.quic
 
+import com.limelight.nvstream.quic.transport.VideoReceiveLimits
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -15,6 +16,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -143,6 +145,52 @@ class StreamingSessionRuntimeTest {
         } finally {
             runtime.close()
             drain(callbacks)
+        }
+    }
+
+    /**
+     * Verifies a complete Video access unit is independently owned during its serialized callback
+     * and overwritten immediately after the listener returns.
+     */
+    @Test
+    fun deliveredVideoAccessUnitIsClearedAfterListenerReturns() {
+        val observedBytes = AtomicReference<ByteArray>()
+        val retainedEvent = AtomicReference<StreamingSessionEvent.VideoAccessUnit>()
+        val factory = FakeStreamingActorFactory()
+        val runtime = runtime(MutableBindingLookup(testBinding()), factory)
+        try {
+            startedHandle(
+                runtime.startStreamingSession(request()) { event ->
+                    if (event is StreamingSessionEvent.VideoAccessUnit) {
+                        retainedEvent.set(event)
+                        observedBytes.set(event.copyAccessUnit())
+                    }
+                },
+            )
+            val actor = factory.actors.single()
+            actor.ready(admissionResponse())
+            val accessUnit = byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3)
+            actor.videoAccessUnit(
+                accessUnit,
+                keyFrame = true,
+                frameId = 41,
+                codecConfigurationGeneration = 7,
+            )
+            assertArrayEquals(ByteArray(accessUnit.size), accessUnit)
+
+            assertArrayEquals(
+                byteArrayOf(0, 0, 0, 1, 0x65, 1, 2, 3),
+                observedBytes.get(),
+            )
+            val delivered = retainedEvent.get()
+            assertEquals(HOST_ID_TEXT, delivered.hostId)
+            assertEquals(41L, delivered.generation)
+            assertTrue(delivered.keyFrame)
+            assertEquals(41L, delivered.frameId)
+            assertEquals(7L, delivered.codecConfigurationGeneration)
+            assertArrayEquals(ByteArray(8), delivered.copyAccessUnit())
+        } finally {
+            runtime.close()
         }
     }
 
@@ -313,6 +361,18 @@ class StreamingSessionRuntimeTest {
             val request = startSessionRequest()
             val response = startSessionResponse()
             val readyRequest = sessionReadyRequest()
+            val readySessionId = readyRequest.copySessionId()
+            val idrRequest =
+                try {
+                    RequestIdrRequest(
+                        readySessionId,
+                        0,
+                        QuicVideoRepair.IDR,
+                    )
+                } finally {
+                    readySessionId.fill(0)
+                }
+            val idrResponse = RequestIdrResponse(7, QuicVideoRepair.IDR)
 
             actor.startSessionSucceeded(request, response)
             actor.startSessionFailure(request, 4, ProtocolV1FailureStatus.CONFLICT)
@@ -322,8 +382,14 @@ class StreamingSessionRuntimeTest {
                 6,
                 ProtocolV1FailureStatus.UNSUPPORTED_CONFIG,
             )
+            actor.requestIdrSucceeded(idrRequest, idrResponse)
+            actor.requestIdrFailure(
+                idrRequest,
+                8,
+                ProtocolV1FailureStatus.CONFLICT,
+            )
 
-            assertEquals(6, events.size)
+            assertEquals(8, events.size)
             val started = events[2] as StreamingSessionEvent.StartSessionSucceeded
             assertEquals(HOST_ID_TEXT, started.hostId)
             assertEquals(41L, started.generation)
@@ -340,6 +406,13 @@ class StreamingSessionRuntimeTest {
             assertSame(readyRequest, readyFailed.request)
             assertEquals(6L, readyFailed.correlationId)
             assertEquals(ProtocolV1FailureStatus.UNSUPPORTED_CONFIG, readyFailed.status)
+            val idrSucceeded = events[6] as StreamingSessionEvent.RequestIdrSucceeded
+            assertSame(idrRequest, idrSucceeded.request)
+            assertSame(idrResponse, idrSucceeded.response)
+            val idrFailed = events[7] as StreamingSessionEvent.RequestIdrRequestFailed
+            assertSame(idrRequest, idrFailed.request)
+            assertEquals(8L, idrFailed.correlationId)
+            assertEquals(ProtocolV1FailureStatus.CONFLICT, idrFailed.status)
 
             actor.startSessionSucceeded(request, response, generation = 42)
             actor.startSessionFailure(
@@ -355,7 +428,14 @@ class StreamingSessionRuntimeTest {
                 ProtocolV1FailureStatus.INVALID_STATE,
                 generation = 42,
             )
-            assertEquals(6, events.size)
+            actor.requestIdrSucceeded(idrRequest, idrResponse, generation = 42)
+            actor.requestIdrFailure(
+                idrRequest,
+                10,
+                ProtocolV1FailureStatus.CONFLICT,
+                generation = 42,
+            )
+            assertEquals(8, events.size)
         } finally {
             runtime.close()
         }
@@ -377,6 +457,9 @@ class StreamingSessionRuntimeTest {
             assertNull(handle.sendGetDisplayListRequest())
             assertNull(handle.sendStartSessionRequest(startSessionRequest()))
             assertNull(handle.sendSessionReadyRequest(sessionReadyRequest()))
+            assertNull(handle.requestIdr())
+            assertNull(handle.requestFreshIdr())
+            assertFalse(handle.confirmVideoRecovery(1))
             assertFalse(handle.sendPingResponse(3, byteArrayOf()))
             assertFalse(handle.finishControlStream())
             assertEquals(0, actor.controlRequestCalls.get())
@@ -392,6 +475,9 @@ class StreamingSessionRuntimeTest {
             val sessionReadyRequest = sessionReadyRequest()
             assertEquals(3L, handle.sendStartSessionRequest(startSessionRequest))
             assertEquals(3L, handle.sendSessionReadyRequest(sessionReadyRequest))
+            assertEquals(3L, handle.requestIdr())
+            assertEquals(3L, handle.requestFreshIdr())
+            assertTrue(handle.confirmVideoRecovery(77))
             assertTrue(handle.sendPingResponse(2, pingToken))
             assertTrue(handle.finishControlStream())
             requestPayload.fill(0)
@@ -409,6 +495,9 @@ class StreamingSessionRuntimeTest {
             assertEquals(1, actor.displayCatalogRequestCalls.get())
             assertEquals(1, actor.startSessionRequestCalls.get())
             assertEquals(1, actor.sessionReadyRequestCalls.get())
+            assertEquals(2, actor.requestIdrCalls.get())
+            assertEquals(1, actor.confirmVideoRecoveryCalls.get())
+            assertEquals(77L, actor.lastConfirmedRecoveryFrameId.get())
             assertSame(startSessionRequest, actor.lastStartSessionRequest.get())
             assertSame(sessionReadyRequest, actor.lastSessionReadyRequest.get())
             assertEquals(1, actor.pingResponseCalls.get())
@@ -424,11 +513,108 @@ class StreamingSessionRuntimeTest {
             assertNull(handle.sendGetDisplayListRequest())
             assertNull(handle.sendStartSessionRequest(startSessionRequest()))
             assertNull(handle.sendSessionReadyRequest(sessionReadyRequest()))
+            assertNull(handle.requestIdr())
+            assertNull(handle.requestFreshIdr())
+            assertFalse(handle.confirmVideoRecovery(2))
             assertEquals(0, replacementActor.controlRequestCalls.get())
             assertEquals(3L, replacement.sendControlRequest(0x0200, byteArrayOf(3)))
             replacement.close()
         } finally {
             runtime.close()
+        }
+    }
+
+    /**
+     * Verifies SESSION_READY is rejected before the actor when its two-frame receive budget exceeds
+     * the runtime hard ceiling, and an accepted session cannot later change that byte selection.
+     */
+    @Test
+    fun sessionReadyVideoBudgetMustFitHardCeilingAndRemainImmutable() {
+        val factory = FakeStreamingActorFactory()
+        val runtime = runtime(MutableBindingLookup(testBinding()), factory)
+        try {
+            val handle = startedHandle(runtime.startStreamingSession(request()))
+            val actor = factory.actors.single()
+            actor.ready(admissionResponse())
+
+            assertNull(
+                handle.sendSessionReadyRequest(
+                    sessionReadyRequest(VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES),
+                ),
+            )
+            assertEquals(0, actor.sessionReadyRequestCalls.get())
+
+            assertEquals(
+                3L,
+                handle.sendSessionReadyRequest(
+                    sessionReadyRequest(VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES),
+                ),
+            )
+            assertNull(handle.sendSessionReadyRequest(sessionReadyRequest()))
+            assertEquals(1, actor.sessionReadyRequestCalls.get())
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
+     * Verifies the runtime mailbox adopts the exact SESSION_READY two-frame-plus-Control budget
+     * instead of retaining the larger production hard ceiling.
+     */
+    @Test
+    fun selectedSessionReadyCapShrinksRuntimeMailboxBudget() {
+        val callbacks = ArrayDeque<Runnable>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor { callbacks.addLast(it) },
+            )
+        try {
+            val handle = startedHandle(runtime.startStreamingSession(request()))
+            val actor = factory.actors.single()
+            drain(callbacks)
+            actor.ready(admissionResponse())
+            drain(callbacks)
+            assertEquals(
+                3L,
+                handle.sendSessionReadyRequest(
+                    sessionReadyRequest(VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES),
+                ),
+            )
+
+            actor.control(
+                122,
+                ByteArray(VideoReceiveLimits.CONTROL_CALLBACK_HEADROOM_BYTES),
+                false,
+            )
+            actor.videoAccessUnit(
+                ByteArray(VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES),
+                true,
+                41,
+                7,
+            )
+            actor.videoAccessUnit(
+                ByteArray(VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES),
+                false,
+                42,
+                7,
+            )
+            assertEquals(0, actor.resourceLimitCloseCalls.get())
+
+            actor.control(125, byteArrayOf(1), false)
+
+            assertEquals(1, actor.resourceLimitCloseCalls.get())
+            assertEquals(StreamingSessionState.FAILED, handle.snapshot.state)
+            assertEquals(
+                StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
+                handle.snapshot.failure,
+            )
+            drain(callbacks)
+        } finally {
+            runtime.close()
+            drain(callbacks)
         }
     }
 
@@ -904,6 +1090,68 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
+     * Verifies the production byte budget admits the native two-frame publication plus one maximum
+     * Control callback and releases its immutable charges after decoder ownership transfer.
+     */
+    @Test
+    fun twoMaximumVideosAndControlCanBeDeliveredAndBudgetReused() {
+        val callbacks = ArrayDeque<Runnable>()
+        val events = ArrayList<StreamingSessionEvent>()
+        val consumedVideoFrames = AtomicInteger()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor { callbacks.addLast(it) },
+            )
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request()) { event ->
+                        events.add(event)
+                        if (event is StreamingSessionEvent.VideoAccessUnit) {
+                            val owned = event.takeAccessUnit()
+                            owned.fill(0)
+                            consumedVideoFrames.incrementAndGet()
+                        }
+                    },
+                )
+            val actor = factory.actors.single()
+            drain(callbacks)
+            actor.ready(admissionResponse())
+            drain(callbacks)
+            assertEquals(3L, handle.sendSessionReadyRequest(sessionReadyRequest()))
+
+            fun emitMaximumBurst(firstFrameId: Long) {
+                val control =
+                    ByteArray(VideoReceiveLimits.CONTROL_CALLBACK_HEADROOM_BYTES) { 1 }
+                val first =
+                    ByteArray(VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES) { 2 }
+                val second =
+                    ByteArray(VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES) { 3 }
+                actor.control(122, control, false)
+                actor.videoAccessUnit(first, true, firstFrameId, 7)
+                actor.videoAccessUnit(second, false, firstFrameId + 1, 7)
+                assertEquals(1, callbacks.size)
+                drain(callbacks)
+                assertArrayEquals(ByteArray(first.size), first)
+                assertArrayEquals(ByteArray(second.size), second)
+            }
+
+            emitMaximumBurst(41)
+            emitMaximumBurst(43)
+
+            assertEquals(4, consumedVideoFrames.get())
+            assertEquals(0, actor.closeCalls.get())
+            assertEquals(StreamingSessionState.READY, handle.snapshot.state)
+        } finally {
+            runtime.close()
+            drain(callbacks)
+        }
+    }
+
+    /**
      * Verifies an absent or mismatched durable binding fails closed without constructing an actor
      * and releases the Host reservation for a later valid attempt.
      */
@@ -1213,6 +1461,8 @@ class StreamingSessionRuntimeTest {
         val displayCatalogRequestCalls = AtomicInteger()
         val startSessionRequestCalls = AtomicInteger()
         val sessionReadyRequestCalls = AtomicInteger()
+        val requestIdrCalls = AtomicInteger()
+        val confirmVideoRecoveryCalls = AtomicInteger()
         val pingResponseCalls = AtomicInteger()
         val finishCalls = AtomicInteger()
         val lastRequestPayload = AtomicReference<ByteArray?>()
@@ -1220,6 +1470,7 @@ class StreamingSessionRuntimeTest {
         val lastAppListMaximumEntries = AtomicInteger(-1)
         val lastStartSessionRequest = AtomicReference<StartSessionRequest?>()
         val lastSessionReadyRequest = AtomicReference<SessionReadyRequest?>()
+        val lastConfirmedRecoveryFrameId = AtomicLong()
         val lastPingToken = AtomicReference<ByteArray?>()
         val requestResult = AtomicReference<Long?>(3L)
         val pingResult = AtomicBoolean(true)
@@ -1269,6 +1520,22 @@ class StreamingSessionRuntimeTest {
             sessionReadyRequestCalls.incrementAndGet()
             lastSessionReadyRequest.set(request)
             return requestResult.get()
+        }
+
+        override fun requestIdr(): Long? {
+            requestIdrCalls.incrementAndGet()
+            return requestResult.get()
+        }
+
+        override fun requestFreshIdr(): Long? {
+            requestIdrCalls.incrementAndGet()
+            return requestResult.get()
+        }
+
+        override fun confirmVideoRecovery(frameId: Long): Boolean {
+            confirmVideoRecoveryCalls.incrementAndGet()
+            lastConfirmedRecoveryFrameId.set(frameId)
+            return true
         }
 
         override fun sendPingResponse(
@@ -1459,6 +1726,57 @@ class StreamingSessionRuntimeTest {
                 ),
             )
         }
+
+        fun requestIdrSucceeded(
+            request: RequestIdrRequest,
+            response: RequestIdrResponse,
+            generation: Long = 41,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.RequestIdrSucceeded(
+                    generation,
+                    request,
+                    response,
+                ),
+            )
+        }
+
+        fun requestIdrFailure(
+            request: RequestIdrRequest,
+            correlationId: Long,
+            status: ProtocolV1FailureStatus,
+            generation: Long = 41,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.RequestIdrRequestFailed(
+                    generation,
+                    request,
+                    correlationId,
+                    status,
+                ),
+            )
+        }
+
+        fun videoAccessUnit(
+            accessUnit: ByteArray,
+            keyFrame: Boolean,
+            frameId: Long,
+            codecConfigurationGeneration: Long,
+        ) {
+            val event =
+                StreamingConnectionEvent.VideoAccessUnit(
+                    41,
+                    accessUnit,
+                    keyFrame,
+                    frameId,
+                    codecConfigurationGeneration,
+                )
+            try {
+                listener.onEvent(event)
+            } finally {
+                event.clearForDiscard()
+            }
+        }
     }
 
     private class RejectingCallbackExecutor(
@@ -1611,7 +1929,10 @@ class StreamingSessionRuntimeTest {
                 ),
             )
 
-        fun sessionReadyRequest(): SessionReadyRequest {
+        fun sessionReadyRequest(
+            maximumVideoAccessUnitBytes: Int =
+                VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+        ): SessionReadyRequest {
             val response = startSessionResponse()
             return SessionReadyRequest(
                 response.copySessionId(),
@@ -1619,6 +1940,7 @@ class StreamingSessionRuntimeTest {
                 response.mediaEpoch,
                 1_000,
                 960,
+                maximumVideoAccessUnitBytes,
             )
         }
 

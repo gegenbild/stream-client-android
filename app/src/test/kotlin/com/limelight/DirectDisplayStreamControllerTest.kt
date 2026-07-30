@@ -8,6 +8,9 @@ import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.nvstream.quic.QuicVideoChroma
 import com.limelight.nvstream.quic.QuicVideoCodec
 import com.limelight.nvstream.quic.QuicVideoDynamicRange
+import com.limelight.nvstream.quic.QuicVideoRepair
+import com.limelight.nvstream.quic.RequestIdrRequest
+import com.limelight.nvstream.quic.RequestIdrResponse
 import com.limelight.nvstream.quic.SessionReadyRequest
 import com.limelight.nvstream.quic.StartSessionRequest
 import com.limelight.nvstream.quic.StartSessionResponse
@@ -18,6 +21,9 @@ import com.limelight.nvstream.quic.StreamingSessionListener
 import com.limelight.nvstream.quic.StreamingSessionSnapshot
 import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
+import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
+import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderLimits
+import com.limelight.nvstream.quic.video.DirectDisplayVideoSubmitResult
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,6 +31,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.Closeable
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -36,10 +43,12 @@ class DirectDisplayStreamControllerTest {
      */
     @Test
     fun exactFreshScreenCompletesTypedSessionNegotiation() {
-        val handle = FakeHandle()
+        val operations = ArrayList<String>()
+        val handle = FakeHandle(operations)
         val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer(operations = operations)
         val models = ArrayList<DirectDisplayStreamModel>()
-        val controller = controller(gateway, models)
+        val controller = controller(gateway, models, videoConsumer)
         try {
             assertTrue(controller.start())
             assertEquals(DirectDisplayStreamState.CONNECTING, models.last().state)
@@ -69,20 +78,34 @@ class DirectDisplayStreamControllerTest {
             assertEquals(DirectDisplayStreamState.NEGOTIATING_SESSION, models.last().state)
             assertEquals("Chosen screen", models.last().screenLabel)
 
-            gateway.emitStartSucceeded(startRequest, response(handle.startCorrelation))
+            val startResponse = response(handle.startCorrelation)
+            gateway.emitStartSucceeded(startRequest, startResponse)
+            assertTrue(videoConsumer.configuredVideo === startResponse.video)
+            assertEquals(listOf("configure"), operations)
+            assertEquals(
+                DirectDisplayStreamState.INITIALIZING_DECODER,
+                models.last().state,
+            )
+            assertEquals(0, handle.readyRequests.get())
+
+            controller.onVideoConfigurationReady(startResponse.video)
             val readyRequest = requireNotNull(handle.readyRequest)
-            assertTrue(readyRequest.matches(response(handle.startCorrelation)))
+            assertTrue(readyRequest.matches(startResponse))
+            assertEquals(listOf("configure", "session-ready"), operations)
             assertEquals(
                 DirectDisplayStreamState.CONFIRMING_SESSION,
                 models.last().state,
             )
 
             gateway.emitReadySucceeded(handle.readyCorrelation)
-            assertEquals(DirectDisplayStreamState.STREAMING, models.last().state)
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, models.last().state)
             assertNotNull(models.last().acceptedVideo)
             assertTrue(models.last().sessionReady === readyRequest)
             assertEquals(0, handle.closeCalls.get())
             assertFalse(controller.start())
+
+            controller.onFirstFrameRendered(FRAME_ID)
+            assertEquals(DirectDisplayStreamState.STREAMING, models.last().state)
         } finally {
             controller.close()
         }
@@ -185,14 +208,579 @@ class DirectDisplayStreamControllerTest {
         try {
             assertTrue(controller.start())
 
-            assertEquals(DirectDisplayStreamState.STREAMING, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamState.INITIALIZING_DECODER,
+                controller.model.state,
+            )
+            assertEquals(0, handle.readyRequests.get())
+            controller.onVideoConfigurationReady(
+                requireNotNull(controller.model.acceptedVideo),
+            )
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
             assertEquals(1, handle.displayRequests.get())
             assertEquals(1, handle.startRequests.get())
             assertEquals(1, handle.readyRequests.get())
             assertEquals(0, handle.closeCalls.get())
+
+            controller.onFirstFrameRendered(FRAME_ID)
+            assertEquals(DirectDisplayStreamState.STREAMING, controller.model.state)
         } finally {
             controller.close()
         }
+    }
+
+    /**
+     * Verifies one current-generation access unit reaches the consumer unchanged and successful
+     * queueing alone cannot claim that a frame reached the Surface.
+     */
+    @Test
+    fun videoAccessUnitPreservesGenerationAndWaitsForRenderedFrame() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer()
+        val controller = controller(gateway, videoConsumer = videoConsumer)
+        try {
+            val startResponse = negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
+
+            val expectedAccessUnit = byteArrayOf(0, 0, 0, 1, 0x65, 0x11)
+            val accessUnit = expectedAccessUnit.clone()
+            gateway.emitVideoAccessUnit(
+                accessUnit,
+                frameId = FRAME_ID,
+                keyFrame = true,
+                codecConfigurationGeneration =
+                    startResponse.video.codecConfigurationGeneration,
+            )
+
+            assertEquals(1, videoConsumer.submitCalls.get())
+            assertArrayEquals(ByteArray(accessUnit.size), accessUnit)
+            assertArrayEquals(expectedAccessUnit, videoConsumer.submittedAccessUnit)
+            assertEquals(FRAME_ID, videoConsumer.submittedFrameId)
+            assertTrue(videoConsumer.submittedKeyFrame)
+            assertEquals(
+                startResponse.video.codecConfigurationGeneration,
+                videoConsumer.submittedCodecConfigurationGeneration,
+            )
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
+
+            controller.onFirstFrameRendered(FRAME_ID)
+            assertEquals(DirectDisplayStreamState.STREAMING, controller.model.state)
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies a missing first presentation requests one fresh IDR and then fails closed instead
+     * of waiting forever.
+     */
+    @Test
+    fun firstFrameWatchdogRecoversOnceThenFailsClosed() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val scheduler = FakeTimeoutScheduler()
+        val controller = controller(gateway, timeoutScheduler = scheduler)
+        try {
+            negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+
+            assertEquals(1, scheduler.activeTaskCount)
+            assertEquals(2_000L, scheduler.runNext())
+            assertEquals(1, handle.requestFreshIdrCalls.get())
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
+            assertEquals(1, scheduler.activeTaskCount)
+
+            assertEquals(6_000L, scheduler.runNext())
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamFailure.VIDEO_START_TIMEOUT,
+                controller.model.failure,
+            )
+            assertEquals(1, handle.closeCalls.get())
+            assertEquals(0, scheduler.activeTaskCount)
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies actual Surface presentation cancels both timeout stages and stale actions cannot
+     * affect the streaming attempt.
+     */
+    @Test
+    fun renderedFirstFrameCancelsWatchdog() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val scheduler = FakeTimeoutScheduler()
+        val controller = controller(gateway, timeoutScheduler = scheduler)
+        try {
+            negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            assertEquals(1, scheduler.activeTaskCount)
+
+            controller.onFirstFrameRendered(FRAME_ID)
+
+            assertEquals(DirectDisplayStreamState.STREAMING, controller.model.state)
+            assertEquals(0, scheduler.activeTaskCount)
+            assertNull(scheduler.runNextOrNull())
+            assertEquals(0, handle.requestFreshIdrCalls.get())
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies decoded output released to Surface is sufficient after recovery even when Android
+     * omits the stronger actual-render callback.
+     */
+    @Test
+    fun releasedSurfaceFrameCancelsTerminalWatchdogWithoutRenderCallback() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val scheduler = FakeTimeoutScheduler()
+        val controller = controller(gateway, timeoutScheduler = scheduler)
+        try {
+            negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            scheduler.runNext()
+            assertEquals(1, handle.requestFreshIdrCalls.get())
+            assertEquals(1, scheduler.activeTaskCount)
+
+            controller.onFirstFrameReleasedToSurface(FRAME_ID)
+
+            assertEquals(DirectDisplayStreamState.STREAMING, controller.model.state)
+            assertEquals(0, scheduler.activeTaskCount)
+            assertNull(scheduler.runNextOrNull())
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies a cancelled timeout that races stop cannot mutate or recover the stale attempt.
+     */
+    @Test
+    fun staleCancelledWatchdogActionCannotCrossStopBoundary() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val scheduler = FakeTimeoutScheduler()
+        val controller = controller(gateway, timeoutScheduler = scheduler)
+        try {
+            negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            controller.stop()
+
+            assertEquals(2_000L, scheduler.forceRunOldest())
+            assertEquals(DirectDisplayStreamState.STOPPED, controller.model.state)
+            assertEquals(0, handle.requestFreshIdrCalls.get())
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies local timeout scheduling failure tears down the waiting stream immediately.
+     */
+    @Test
+    fun firstFrameWatchdogSchedulingFailureClosesStream() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val scheduler = FakeTimeoutScheduler(rejectScheduleNumber = 1)
+        val controller = controller(gateway, timeoutScheduler = scheduler)
+        try {
+            negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamFailure.VIDEO_PIPELINE_FAILED,
+                controller.model.failure,
+            )
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies inability to arm the terminal stage after an accepted fresh-IDR request fails closed.
+     */
+    @Test
+    fun firstFrameTerminalWatchdogSchedulingFailureClosesStream() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val scheduler = FakeTimeoutScheduler(rejectScheduleNumber = 2)
+        val controller = controller(gateway, timeoutScheduler = scheduler)
+        try {
+            negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+
+            scheduler.runNext()
+
+            assertEquals(1, handle.requestFreshIdrCalls.get())
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamFailure.VIDEO_PIPELINE_FAILED,
+                controller.model.failure,
+            )
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies failure to queue the watchdog's mandatory fresh-IDR request closes the attempt.
+     */
+    @Test
+    fun firstFrameWatchdogFreshIdrQueueFailureClosesStream() {
+        val handle = FakeHandle()
+        handle.requestIdrCorrelation = null
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val scheduler = FakeTimeoutScheduler()
+        val controller = controller(gateway, timeoutScheduler = scheduler)
+        try {
+            negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+
+            scheduler.runNext()
+
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamFailure.LOCAL_REQUEST_REJECTED,
+                controller.model.failure,
+            )
+            assertEquals(1, handle.requestFreshIdrCalls.get())
+            assertEquals(1, handle.closeCalls.get())
+            assertEquals(0, scheduler.activeTaskCount)
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies an exception while queuing watchdog recovery is contained and fails closed.
+     */
+    @Test
+    fun firstFrameWatchdogFreshIdrExceptionClosesStream() {
+        val handle = FakeHandle()
+        handle.requestFreshIdrFailure = IllegalStateException("closed")
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val scheduler = FakeTimeoutScheduler()
+        val controller = controller(gateway, timeoutScheduler = scheduler)
+        try {
+            negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+
+            scheduler.runNext()
+
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamFailure.LOCAL_REQUEST_REJECTED,
+                controller.model.failure,
+            )
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies predicted-frame decoder drops use normal coalescing and a decoder-submitted key
+     * frame confirms recovery without treating the ordinary no-outstanding case as failure.
+     */
+    @Test
+    fun predictedDropsRequestCoalescedRecoveryAndKeySubmissionConfirmsBestEffort() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer =
+            FakeVideoConsumer(
+                submitResult = DirectDisplayVideoSubmitResult.AWAITING_KEY_FRAME,
+            )
+        val controller = controller(gateway, videoConsumer = videoConsumer)
+        try {
+            val startResponse = negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+
+            repeat(2) { index ->
+                gateway.emitVideoAccessUnit(
+                    byteArrayOf(0, 0, 0, 1, 0x41, index.toByte()),
+                    frameId = FRAME_ID + index,
+                    keyFrame = false,
+                    codecConfigurationGeneration =
+                        startResponse.video.codecConfigurationGeneration,
+                )
+            }
+
+            assertEquals(2, handle.requestIdrCalls.get())
+            assertEquals(0, handle.requestFreshIdrCalls.get())
+            controller.onKeyFrameSubmitted(FRAME_ID + 2)
+            assertEquals(1, handle.confirmVideoRecoveryCalls.get())
+            assertEquals(FRAME_ID + 2, handle.confirmedRecoveryFrameId)
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies rejection of a received key frame proves the prior Host promise insufficient and
+     * therefore selects the fresh-IDR API.
+     */
+    @Test
+    fun rejectedKeyFrameRequestsFreshIdr() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer =
+            FakeVideoConsumer(
+                submitResult = DirectDisplayVideoSubmitResult.OVERFLOW,
+            )
+        val controller = controller(gateway, videoConsumer = videoConsumer)
+        try {
+            val startResponse = negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+
+            gateway.emitVideoAccessUnit(
+                byteArrayOf(0, 0, 0, 1, 0x65),
+                frameId = FRAME_ID,
+                keyFrame = true,
+                codecConfigurationGeneration =
+                    startResponse.video.codecConfigurationGeneration,
+            )
+
+            assertEquals(0, handle.requestIdrCalls.get())
+            assertEquals(1, handle.requestFreshIdrCalls.get())
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies a legal Host REQUEST_IDR rejection is terminal while a successful typed response
+     * remains a no-op until decoder confirmation.
+     */
+    @Test
+    fun requestIdrTypedResultIsValidatedAndFailureCloses() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val controller = controller(gateway)
+        try {
+            negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            val ready = requireNotNull(handle.readyRequest)
+            val sessionId = ready.copySessionId()
+            val request =
+                try {
+                    RequestIdrRequest(
+                        sessionId,
+                        0,
+                        QuicVideoRepair.IDR,
+                    )
+                } finally {
+                    sessionId.fill(0)
+                }
+            gateway.emitRequestIdrSucceeded(
+                request,
+                RequestIdrResponse(44, QuicVideoRepair.IDR),
+            )
+            assertEquals(0, handle.closeCalls.get())
+
+            gateway.emitRequestIdrFailed(
+                request,
+                45,
+                ProtocolV1FailureStatus.CONFLICT,
+            )
+
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(DirectDisplayStreamFailure.VIDEO_PIPELINE_FAILED, controller.model.failure)
+            assertEquals(ProtocolV1FailureStatus.CONFLICT, controller.model.protocolStatus)
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies every rejected decoder configuration prevents SESSION_READY and fails with the
+     * decoder-specific category.
+     */
+    @Test
+    fun decoderConfigurationFailureClosesBeforeSessionReady() {
+        val failures =
+            listOf(
+                DirectDisplayVideoConfigureResult.UNSUPPORTED,
+                DirectDisplayVideoConfigureResult.CONFLICT,
+                DirectDisplayVideoConfigureResult.CLOSED,
+            )
+        for (configureResult in failures) {
+            val handle = FakeHandle()
+            val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+            val videoConsumer = FakeVideoConsumer(configureResult = configureResult)
+            val controller = controller(gateway, videoConsumer = videoConsumer)
+            try {
+                negotiateThroughStartResponse(gateway, handle, controller)
+
+                assertEquals(1, videoConsumer.configureCalls.get())
+                assertEquals(0, handle.readyRequests.get())
+                assertNull(handle.readyRequest)
+                assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+                assertEquals(
+                    DirectDisplayStreamFailure.VIDEO_DECODER_FAILED,
+                    controller.model.failure,
+                )
+                assertEquals(1, handle.closeCalls.get())
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
+    /**
+     * Verifies a backend-ready callback racing configure return is reconciled exactly once.
+     */
+    @Test
+    fun synchronousDecoderReadyWaitsForConfigureAdmission() {
+        val operations = ArrayList<String>()
+        val handle = FakeHandle(operations)
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer(operations = operations)
+        val controller = controller(gateway, videoConsumer = videoConsumer)
+        videoConsumer.onConfigure = controller::onVideoConfigurationReady
+        try {
+            val startResponse = negotiateThroughStartResponse(gateway, handle, controller)
+
+            assertTrue(videoConsumer.configuredVideo === startResponse.video)
+            assertEquals(listOf("configure", "session-ready"), operations)
+            assertEquals(1, handle.readyRequests.get())
+            assertEquals(
+                DirectDisplayStreamState.CONFIRMING_SESSION,
+                controller.model.state,
+            )
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies decoder readiness is bound to the exact accepted configuration instance.
+     */
+    @Test
+    fun differentDecoderReadyConfigurationFailsClosed() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val controller = controller(gateway)
+        try {
+            controller.start()
+            gateway.emitState(StreamingSessionState.READY)
+            gateway.emitCatalog(
+                DisplayCatalogSnapshot(
+                    handle.displayCorrelation,
+                    CATALOG_REVISION,
+                    listOf(display(DISPLAY_ID, "Exact", primary = false)),
+                ),
+            )
+            val request = requireNotNull(handle.startRequest)
+            val accepted = response(handle.startCorrelation)
+            gateway.emitStartSucceeded(request, accepted)
+            val equalButDifferent = response(handle.startCorrelation).video
+
+            controller.onVideoConfigurationReady(equalButDifferent)
+
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamFailure.PROTOCOL_FAILED,
+                controller.model.failure,
+            )
+            assertEquals(0, handle.readyRequests.get())
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies every terminal access-unit rejection closes the session with the pipeline-specific
+     * category.
+     */
+    @Test
+    fun videoSubmissionFailureClosesWithPipelineCategory() {
+        val failures =
+            listOf(
+                DirectDisplayVideoSubmitResult.NOT_CONFIGURED,
+                DirectDisplayVideoSubmitResult.INVALID_ACCESS_UNIT,
+                DirectDisplayVideoSubmitResult.ACCESS_UNIT_TOO_LARGE,
+                DirectDisplayVideoSubmitResult.GENERATION_MISMATCH,
+                DirectDisplayVideoSubmitResult.CLOSED,
+            )
+        for (submitResult in failures) {
+            val handle = FakeHandle()
+            val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+            val videoConsumer = FakeVideoConsumer(submitResult = submitResult)
+            val controller = controller(gateway, videoConsumer = videoConsumer)
+            try {
+                val startResponse = negotiateThroughStartResponse(gateway, handle, controller)
+                gateway.emitReadySucceeded(handle.readyCorrelation)
+                gateway.emitVideoAccessUnit(
+                    byteArrayOf(0, 0, 0, 1, 0x41),
+                    frameId = FRAME_ID,
+                    keyFrame = false,
+                    codecConfigurationGeneration =
+                        startResponse.video.codecConfigurationGeneration,
+                )
+
+                assertEquals(1, videoConsumer.submitCalls.get())
+                assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+                assertEquals(
+                    DirectDisplayStreamFailure.VIDEO_PIPELINE_FAILED,
+                    controller.model.failure,
+                )
+                assertEquals(1, handle.closeCalls.get())
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
+    /**
+     * Verifies bounded decoder backpressure drops Video without releasing the selected Host.
+     */
+    @Test
+    fun videoSubmissionOverflowRemainsRecoverable() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer =
+            FakeVideoConsumer(
+                submitResult = DirectDisplayVideoSubmitResult.OVERFLOW,
+            )
+        val controller = controller(gateway, videoConsumer = videoConsumer)
+        try {
+            val startResponse = negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            gateway.emitVideoAccessUnit(
+                byteArrayOf(0, 0, 0, 1, 0x41),
+                frameId = FRAME_ID,
+                keyFrame = false,
+                codecConfigurationGeneration =
+                    startResponse.video.codecConfigurationGeneration,
+            )
+
+            assertEquals(1, videoConsumer.submitCalls.get())
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
+            assertNull(controller.model.failure)
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+        assertEquals(1, handle.closeCalls.get())
     }
 
     /**
@@ -329,12 +917,13 @@ class DirectDisplayStreamControllerTest {
      * @param gateway Fake event source.
      * @param handle Recording handle.
      * @param controller Controller under test.
+     * @return Exact successful Host proposal.
      */
     private fun negotiateThroughStartResponse(
         gateway: FakeGateway,
         handle: FakeHandle,
         controller: DirectDisplayStreamController,
-    ) {
+    ): StartSessionResponse {
         controller.start()
         gateway.emitState(StreamingSessionState.READY)
         gateway.emitCatalog(
@@ -345,7 +934,12 @@ class DirectDisplayStreamControllerTest {
             ),
         )
         val request = requireNotNull(handle.startRequest)
-        gateway.emitStartSucceeded(request, response(handle.startCorrelation))
+        val startResponse = response(handle.startCorrelation)
+        gateway.emitStartSucceeded(request, startResponse)
+        if (controller.model.state == DirectDisplayStreamState.INITIALIZING_DECODER) {
+            controller.onVideoConfigurationReady(startResponse.video)
+        }
+        return startResponse
     }
 
     /**
@@ -353,11 +947,14 @@ class DirectDisplayStreamControllerTest {
      *
      * @param gateway Fake runtime boundary.
      * @param models Optional state collector.
+     * @param videoConsumer Recording or policy-selected decoder boundary.
      * @return Controller under test.
      */
     private fun controller(
         gateway: FakeGateway,
         models: MutableList<DirectDisplayStreamModel> = ArrayList(),
+        videoConsumer: DirectDisplayVideoConsumer = FakeVideoConsumer(),
+        timeoutScheduler: DirectDisplayStreamTimeoutScheduler = FakeTimeoutScheduler(),
     ): DirectDisplayStreamController =
         DirectDisplayStreamController(
             gateway,
@@ -367,6 +964,8 @@ class DirectDisplayStreamControllerTest {
                 CATALOG_REVISION,
             ),
             VIDEO_PREFERENCES,
+            videoConsumer,
+            timeoutScheduler,
             models::add,
         )
 
@@ -507,12 +1106,70 @@ class DirectDisplayStreamControllerTest {
                 ),
             )
         }
+
+        fun emitRequestIdrSucceeded(
+            request: RequestIdrRequest,
+            response: RequestIdrResponse,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.RequestIdrSucceeded(
+                    HOST_ID_TEXT,
+                    GENERATION,
+                    request,
+                    response,
+                ),
+            )
+        }
+
+        fun emitRequestIdrFailed(
+            request: RequestIdrRequest,
+            correlationId: Long,
+            status: ProtocolV1FailureStatus,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.RequestIdrRequestFailed(
+                    HOST_ID_TEXT,
+                    GENERATION,
+                    request,
+                    correlationId,
+                    status,
+                ),
+            )
+        }
+
+        /**
+         * Emit one complete native-reassembled Video access unit.
+         *
+         * @param accessUnit Exact independently owned Annex-B bytes.
+         * @param frameId Nonzero protocol frame identifier.
+         * @param keyFrame Whether the access unit is independently decodable.
+         * @param codecConfigurationGeneration Exact active configuration generation.
+         */
+        fun emitVideoAccessUnit(
+            accessUnit: ByteArray,
+            frameId: Long,
+            keyFrame: Boolean,
+            codecConfigurationGeneration: Long,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.VideoAccessUnit(
+                    HOST_ID_TEXT,
+                    GENERATION,
+                    accessUnit,
+                    keyFrame,
+                    frameId,
+                    codecConfigurationGeneration,
+                ),
+            )
+        }
     }
 
     /**
      * Recording typed handle.
      */
-    private class FakeHandle : StreamingSessionHandle {
+    private class FakeHandle(
+        private val operations: MutableList<String>? = null,
+    ) : StreamingSessionHandle {
         override val snapshot =
             StreamingSessionSnapshot(
                 HOST_ID_TEXT,
@@ -527,12 +1184,18 @@ class DirectDisplayStreamControllerTest {
         val displayRequests = AtomicInteger()
         val startRequests = AtomicInteger()
         val readyRequests = AtomicInteger()
+        val requestIdrCalls = AtomicInteger()
+        val requestFreshIdrCalls = AtomicInteger()
+        val confirmVideoRecoveryCalls = AtomicInteger()
         val closeCalls = AtomicInteger()
         var startRequest: StartSessionRequest? = null
         var readyRequest: SessionReadyRequest? = null
         var onDisplayRequest: (() -> Unit)? = null
         var onStartRequest: ((StartSessionRequest) -> Unit)? = null
         var onReadyRequest: (() -> Unit)? = null
+        var requestIdrCorrelation: Long? = 44L
+        var requestFreshIdrFailure: RuntimeException? = null
+        var confirmedRecoveryFrameId = 0L
 
         override fun sendControlRequest(
             messageType: Int,
@@ -558,10 +1221,28 @@ class DirectDisplayStreamControllerTest {
         }
 
         override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? {
+            operations?.add("session-ready")
             readyRequests.incrementAndGet()
             readyRequest = request
             onReadyRequest?.invoke()
             return readyCorrelation
+        }
+
+        override fun requestIdr(): Long? {
+            requestIdrCalls.incrementAndGet()
+            return requestIdrCorrelation
+        }
+
+        override fun requestFreshIdr(): Long? {
+            requestFreshIdrCalls.incrementAndGet()
+            requestFreshIdrFailure?.let { throw it }
+            return requestIdrCorrelation
+        }
+
+        override fun confirmVideoRecovery(frameId: Long): Boolean {
+            confirmVideoRecoveryCalls.incrementAndGet()
+            confirmedRecoveryFrameId = frameId
+            return false
         }
 
         override fun sendPingResponse(
@@ -576,12 +1257,138 @@ class DirectDisplayStreamControllerTest {
         }
     }
 
+    /**
+     * Recording decoder boundary with explicit configure and submission dispositions.
+     *
+     * @param configureResult Result returned for every configuration.
+     * @param submitResult Result returned for every access unit.
+     * @param operations Optional ordering trace shared with the Control handle.
+     */
+    private class FakeVideoConsumer(
+        private val configureResult: DirectDisplayVideoConfigureResult =
+            DirectDisplayVideoConfigureResult.ACCEPTED,
+        private val submitResult: DirectDisplayVideoSubmitResult =
+            DirectDisplayVideoSubmitResult.ACCEPTED,
+        private val operations: MutableList<String>? = null,
+        override val maximumAccessUnitBytes: Int =
+            DirectDisplayVideoDecoderLimits.DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
+    ) : DirectDisplayVideoConsumer {
+        val configureCalls = AtomicInteger()
+        val submitCalls = AtomicInteger()
+        var configuredVideo: AcceptedVideoConfiguration? = null
+        var submittedAccessUnit = ByteArray(0)
+        var submittedFrameId = 0L
+        var submittedKeyFrame = false
+        var submittedCodecConfigurationGeneration = 0L
+        var onConfigure: ((AcceptedVideoConfiguration) -> Unit)? = null
+
+        override fun configure(
+            configuration: AcceptedVideoConfiguration,
+        ): DirectDisplayVideoConfigureResult {
+            operations?.add("configure")
+            configureCalls.incrementAndGet()
+            configuredVideo = configuration
+            onConfigure?.invoke(configuration)
+            return configureResult
+        }
+
+        override fun submitAccessUnit(
+            accessUnit: ByteArray,
+            frameId: Long,
+            keyFrame: Boolean,
+            codecConfigurationGeneration: Long,
+        ): DirectDisplayVideoSubmitResult {
+            submitCalls.incrementAndGet()
+            submittedAccessUnit = accessUnit.clone()
+            submittedFrameId = frameId
+            submittedKeyFrame = keyFrame
+            submittedCodecConfigurationGeneration = codecConfigurationGeneration
+            accessUnit.fill(0)
+            return submitResult
+        }
+    }
+
+    /**
+     * Deterministic non-inline timeout scheduler.
+     */
+    private class FakeTimeoutScheduler(
+        private val rejectScheduleNumber: Int? = null,
+    ) : DirectDisplayStreamTimeoutScheduler {
+        private val tasks = ArrayList<ScheduledTask>()
+        private var scheduleCalls = 0
+
+        /** Number of scheduled actions that remain eligible to run. */
+        val activeTaskCount: Int
+            get() = tasks.count { !it.cancelled && !it.ran }
+
+        override fun schedule(
+            delayMillis: Long,
+            action: () -> Unit,
+        ): Closeable? {
+            require(delayMillis > 0L)
+            scheduleCalls++
+            if (scheduleCalls == rejectScheduleNumber) {
+                return null
+            }
+            val task = ScheduledTask(delayMillis, action)
+            tasks.add(task)
+            return Closeable {
+                task.cancelled = true
+            }
+        }
+
+        /**
+         * Run the oldest active action.
+         *
+         * @return Its configured delay.
+         */
+        fun runNext(): Long = checkNotNull(runNextOrNull())
+
+        /**
+         * Run the oldest active action when present.
+         *
+         * @return Its configured delay, or `null` when every action is cancelled or consumed.
+         */
+        fun runNextOrNull(): Long? {
+            val task = tasks.firstOrNull { !it.cancelled && !it.ran } ?: return null
+            task.ran = true
+            task.action()
+            return task.delayMillis
+        }
+
+        /**
+         * Invoke the oldest scheduled action even when cancellation already won.
+         *
+         * @return Its configured delay.
+         */
+        fun forceRunOldest(): Long {
+            val task = tasks.first { !it.ran }
+            task.ran = true
+            task.action()
+            return task.delayMillis
+        }
+
+        /**
+         * One deterministic scheduled action.
+         *
+         * @property delayMillis Configured positive delay.
+         * @property action Deferred non-inline action.
+         */
+        private data class ScheduledTask(
+            val delayMillis: Long,
+            val action: () -> Unit,
+            var cancelled: Boolean = false,
+            var ran: Boolean = false,
+        )
+    }
+
     private companion object {
         val HOST_ID = ByteArray(16) { (it + 1).toByte() }
         const val HOST_ID_TEXT = "01020304-0506-0708-090a-0b0c0d0e0f10"
         val DISPLAY_ID = displayId(1)
         const val CATALOG_REVISION = 9L
         const val GENERATION = 17L
+        const val FRAME_ID = 73L
         val VIDEO_PREFERENCES =
             DirectDisplayVideoPreferences(
                 1920,

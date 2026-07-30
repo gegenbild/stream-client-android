@@ -1017,6 +1017,14 @@ class QuicSecurityRuntime private constructor(
                             request: SessionReadyRequest,
                         ): Long? = actor.sendSessionReadyRequest(request)
 
+                        override fun requestIdr(): Long? = actor.requestIdr()
+
+                        override fun requestFreshIdr(): Long? =
+                            actor.requestFreshIdr()
+
+                        override fun confirmVideoRecovery(frameId: Long): Boolean =
+                            actor.confirmVideoRecovery(frameId)
+
                         override fun sendPingResponse(
                             correlationId: Long,
                             token: ByteArray,

@@ -146,6 +146,7 @@ class DirectSessionMessagesTest {
                 proposal.mediaEpoch,
                 1_000,
                 960,
+                DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
             )
         sessionId.fill(0)
 
@@ -157,6 +158,7 @@ class DirectSessionMessagesTest {
                 proposal.mediaEpoch,
                 1_000,
                 960,
+                DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
             ).matches(proposal),
         )
         assertFalse(
@@ -166,6 +168,7 @@ class DirectSessionMessagesTest {
                 proposal.mediaEpoch,
                 1_216,
                 1_152,
+                DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
             ).matches(proposal),
         )
         assertFalse(ready.toString().contains("sessionId"))
@@ -182,17 +185,76 @@ class DirectSessionMessagesTest {
     fun readyRejectsInvalidStandalonePacketLimits() {
         val sessionId = ByteArray(16).also { it[0] = 1 }
         assertIllegalArgument {
-            SessionReadyRequest(sessionId, 1, 1, 551, 512)
+            SessionReadyRequest(
+                sessionId,
+                1,
+                1,
+                551,
+                512,
+                DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
+            )
         }
         assertIllegalArgument {
-            SessionReadyRequest(sessionId, 1, 1, 600, 513)
+            SessionReadyRequest(
+                sessionId,
+                1,
+                1,
+                600,
+                513,
+                DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
+            )
         }
         assertIllegalArgument {
-            SessionReadyRequest(sessionId, 1, 1, 552, 528)
+            SessionReadyRequest(
+                sessionId,
+                1,
+                1,
+                552,
+                528,
+                DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
+            )
         }
+        assertIllegalArgument {
+            SessionReadyRequest(
+                sessionId,
+                1,
+                1,
+                552,
+                512,
+                SessionReadyRequest.MINIMUM_VIDEO_ACCESS_UNIT_BYTES - 1,
+            )
+        }
+        assertIllegalArgument {
+            SessionReadyRequest(
+                sessionId,
+                1,
+                1,
+                552,
+                512,
+                SessionReadyRequest.MAXIMUM_VIDEO_ACCESS_UNIT_BYTES + 1,
+            )
+        }
+        SessionReadyRequest(
+            sessionId,
+            1,
+            1,
+            552,
+            512,
+            SessionReadyRequest.MINIMUM_VIDEO_ACCESS_UNIT_BYTES,
+        )
+        SessionReadyRequest(
+            sessionId,
+            1,
+            1,
+            552,
+            512,
+            SessionReadyRequest.MAXIMUM_VIDEO_ACCESS_UNIT_BYTES,
+        )
     }
 
     private companion object {
+        const val DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES = 8 * 1024 * 1024
+
         fun startRequest(
             displayId: ByteArray = ByteArray(16) { (it + 1).toByte() },
             width: Int = 1_920,

@@ -8,6 +8,7 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -55,6 +56,14 @@ internal interface NativeQuicBindings {
     fun promote(handle: Long): Boolean
 
     /**
+     * Install one exact initial-profile H.264 receive context.
+     */
+    fun configureH264VideoReceiver(
+        handle: Long,
+        config: H264VideoReceiveConfig,
+    ): Boolean
+
+    /**
      * Request native connection shutdown.
      */
     fun close(
@@ -71,15 +80,18 @@ internal interface NativeQuicBindings {
 /**
  * Kotlin-first, instance-owned JNI adapter for one QUIC connection.
  *
- * <p>Every JNI callback is reduced to validation, defensive copying, immediate clearing of JNI
- * array arguments, and submission to one bounded single-thread executor. The native connection
- * assigns a single event sequence across every callback type before entering the JVM. A non-fatal
- * listener failure invalidates the generation and closes and releases the native transport exactly
- * once from the event thread without waiting for executor termination.
+ * <p>Every JNI callback is reduced to validation and submission to one bounded single-thread
+ * executor. Small security and Control arrays are defensively copied and immediately cleared;
+ * accepted Video arrays transfer directly to the bounded event owner and are cleared after their
+ * final consumer or discard path. The native connection assigns a single event sequence across
+ * every callback type before entering the JVM. A non-fatal listener failure invalidates the
+ * generation and closes and releases the native transport exactly once from the event thread
+ * without waiting for executor termination.
  *
  * @param listener Serialized event consumer.
  * @param eventQueueCapacity Maximum queued events in addition to the currently running callback.
- * @param eventByteBudget Maximum byte-array payload retained by running and queued callbacks.
+ * @param eventByteBudget Initial byte-array payload retained by running and queued callbacks. Video
+ * receiver configuration raises it, when necessary, to the shared two-frame negotiated bound.
  */
 class NativeQuicTransport internal constructor(
     listener: QuicTransportListener,
@@ -108,8 +120,12 @@ class NativeQuicTransport internal constructor(
     private val executor: ThreadPoolExecutor
     private val activeGeneration = AtomicLong(INVALID_GENERATION)
     private val closeStarted = AtomicBoolean(false)
+    private val terminalDeliveryClaimed = AtomicBoolean(false)
     private val startAttempted = AtomicBoolean(false)
+    private val promotionSucceeded = AtomicBoolean(false)
+    private val maximumVideoAccessUnitBytes = AtomicInteger(0)
     private val nativeCallLock = Any()
+    private val listenerDeliveryLock = Any()
     private val callbackByteBudget: OutstandingByteBudget
     private val outboundSendBudget =
         InFlightSendBudget(
@@ -153,6 +169,9 @@ class NativeQuicTransport internal constructor(
                 { closeStarted.get() },
                 callbackByteBudget,
                 outboundSendBudget::complete,
+                maximumVideoAccessUnitBytes::get,
+                listenerDeliveryLock,
+                { terminalDeliveryClaimed.compareAndSet(false, true) },
             )
 
         var createdHandle = 0L
@@ -242,10 +261,40 @@ class NativeQuicTransport internal constructor(
 
     override fun promote(): Boolean =
         synchronized(nativeCallLock) {
-            if (!startAttempted.get() || !isGenerationActive(generation)) {
+            if (
+                !startAttempted.get() ||
+                promotionSucceeded.get() ||
+                !isGenerationActive(generation)
+            ) {
                 false
             } else {
-                bindings.promote(handle) && isGenerationActive(generation)
+                val accepted = bindings.promote(handle)
+                if (accepted) {
+                    promotionSucceeded.set(true)
+                }
+                accepted && isGenerationActive(generation)
+            }
+        }
+
+    override fun configureH264VideoReceiver(config: H264VideoReceiveConfig): Boolean =
+        synchronized(nativeCallLock) {
+            if (!promotionSucceeded.get() || !isGenerationActive(generation)) {
+                false
+            } else {
+                callbackByteBudget.raiseMaximum(
+                    VideoReceiveLimits.requiredPipelineBytes(
+                        config.maximumVideoAccessUnitBytes,
+                    ).toLong(),
+                )
+                maximumVideoAccessUnitBytes.set(config.maximumVideoAccessUnitBytes)
+                val accepted = bindings.configureH264VideoReceiver(handle, config)
+                if (!accepted) {
+                    maximumVideoAccessUnitBytes.compareAndSet(
+                        config.maximumVideoAccessUnitBytes,
+                        0,
+                    )
+                }
+                accepted && isGenerationActive(generation)
             }
         }
 
@@ -260,27 +309,8 @@ class NativeQuicTransport internal constructor(
         if (!closeStarted.compareAndSet(false, true)) {
             return
         }
-
-        activeGeneration.compareAndSet(generation, INVALID_GENERATION)
-        callbackProxy.invalidate()
-        outboundSendBudget.clear()
-        executor.shutdown()
-        discardQueuedEvents()
-
-        var firstFailure: Throwable? = null
-        try {
-            bindings.close(handle, appCode)
-        } catch (failure: Throwable) {
-            firstFailure = failure
-        }
-        try {
-            bindings.release(handle)
-        } catch (failure: Throwable) {
-            firstFailure?.addSuppressed(failure) ?: run {
-                firstFailure = failure
-            }
-        }
-        firstFailure?.let { throw it }
+        prepareOwnerClose()
+        finishNativeClose(appCode)?.let { throw it }
     }
 
     /**
@@ -305,14 +335,24 @@ class NativeQuicTransport internal constructor(
      * Fail-close after native supplies a malformed or out-of-sequence callback.
      */
     private fun failClosedAfterProtocolCallbackFailure() {
-        failClosedAfterCallbackFailure(PROTOCOL_FAILURE_APP_CODE, null)
+        failClosedAfterCallbackFailure(
+            QuicNativeStatus.PROTOCOL_FAILURE,
+            PROTOCOL_FAILURE_APP_CODE,
+            null,
+            false,
+        )
     }
 
     /**
      * Fail-close after the bounded Java callback pipeline cannot retain an event.
      */
     private fun failClosedAfterResourceCallbackFailure() {
-        failClosedAfterCallbackFailure(RESOURCE_LIMIT_APP_CODE, null)
+        failClosedAfterCallbackFailure(
+            QuicNativeStatus.TRANSPORT_FAILURE,
+            RESOURCE_LIMIT_APP_CODE,
+            null,
+            false,
+        )
     }
 
     /**
@@ -323,8 +363,16 @@ class NativeQuicTransport internal constructor(
      *
      * @param listenerFailure Original non-fatal listener exception.
      */
-    private fun failClosedAfterListenerFailure(listenerFailure: Throwable) {
-        failClosedAfterCallbackFailure(RESOURCE_LIMIT_APP_CODE, listenerFailure)
+    private fun failClosedAfterListenerFailure(
+        listenerFailure: Throwable,
+        terminalAlreadyDelivered: Boolean,
+    ) {
+        failClosedAfterCallbackFailure(
+            QuicNativeStatus.TRANSPORT_FAILURE,
+            RESOURCE_LIMIT_APP_CODE,
+            listenerFailure,
+            terminalAlreadyDelivered,
+        )
     }
 
     /**
@@ -336,21 +384,94 @@ class NativeQuicTransport internal constructor(
      * `nativeStart` is still returning. The native registry lease and public-call rundown make that
      * close/start overlap safe.
      *
+     * @param status Stable synthetic terminal status.
      * @param appCode Exact protocol-v1 close code.
      * @param primaryFailure Optional original application failure.
+     * @param terminalAlreadyDelivered Whether the failing callback itself was native terminal.
      */
     private fun failClosedAfterCallbackFailure(
+        status: Int,
         appCode: Long,
         primaryFailure: Throwable?,
+        terminalAlreadyDelivered: Boolean,
     ) {
-        try {
-            close(appCode)
-        } catch (closeFailure: Throwable) {
-            if (closeFailure is VirtualMachineError || closeFailure is ThreadDeath) {
-                throw closeFailure
-            }
-            primaryFailure?.addSuppressed(closeFailure)
+        if (!closeStarted.compareAndSet(false, true)) {
+            return
         }
+        val terminal =
+            if (
+                terminalAlreadyDelivered ||
+                !terminalDeliveryClaimed.compareAndSet(false, true)
+            ) {
+                null
+            } else {
+                callbackProxy.claimInternalTerminal(status, appCode)
+            }
+        prepareOwnerClose()
+
+        var fatalFailure: Throwable? = null
+        try {
+            if (terminal != null) {
+                synchronized(listenerDeliveryLock) {
+                    listener.onEvent(terminal)
+                }
+            }
+        } catch (deliveryFailure: Throwable) {
+            if (deliveryFailure is VirtualMachineError || deliveryFailure is ThreadDeath) {
+                fatalFailure = deliveryFailure
+            } else {
+                primaryFailure?.addSuppressed(deliveryFailure)
+            }
+        } finally {
+            terminal?.clear()
+        }
+
+        val closeFailure = finishNativeClose(appCode)
+        if (closeFailure != null) {
+            if (closeFailure is VirtualMachineError || closeFailure is ThreadDeath) {
+                fatalFailure?.addSuppressed(closeFailure) ?: run {
+                    fatalFailure = closeFailure
+                }
+            } else {
+                primaryFailure?.addSuppressed(closeFailure)
+            }
+        }
+        fatalFailure?.let { throw it }
+    }
+
+    /**
+     * Invalidate callback admission and overwrite every queued owner before native shutdown.
+     */
+    private fun prepareOwnerClose() {
+        activeGeneration.compareAndSet(generation, INVALID_GENERATION)
+        callbackProxy.invalidate()
+        outboundSendBudget.clear()
+        maximumVideoAccessUnitBytes.set(0)
+        executor.shutdown()
+        discardQueuedEvents()
+    }
+
+    /**
+     * Request native shutdown and release the Java registry lease exactly once.
+     *
+     * @param appCode Exact protocol-v1 close code.
+     * @return First native failure with any second failure suppressed, or `null`.
+     */
+    private fun finishNativeClose(appCode: Long): Throwable? {
+        var firstFailure: Throwable? = null
+        try {
+            bindings.close(handle, appCode)
+        } catch (failure: Throwable) {
+            firstFailure = failure
+        }
+        try {
+            bindings.release(handle)
+        } catch (failure: Throwable) {
+            firstFailure?.addSuppressed(failure) ?: run {
+                firstFailure = failure
+            }
+        }
+        return firstFailure
     }
 
     /**
@@ -381,10 +502,13 @@ class NativeQuicTransport internal constructor(
         private val isGenerationActive: (Long) -> Boolean,
         private val onProtocolFailure: () -> Unit,
         private val onResourceFailure: () -> Unit,
-        private val onListenerFailure: (Throwable) -> Unit,
+        private val onListenerFailure: (Throwable, Boolean) -> Unit,
         private val isOwnerCloseStarted: () -> Boolean,
         private val byteBudget: OutstandingByteBudget,
         private val onSendComplete: (Long) -> Boolean,
+        private val maximumVideoAccessUnitBytes: () -> Int,
+        private val listenerDeliveryLock: Any,
+        private val claimTerminalDelivery: () -> Boolean,
     ) {
         private val admissionLock = Any()
         private var nextEventSeq = FIRST_EVENT_SEQUENCE
@@ -513,6 +637,96 @@ class NativeQuicTransport internal constructor(
         }
 
         /**
+         * Submit one complete native-reassembled H.264 Annex-B access unit.
+         *
+         * @param accessUnit Nonempty access-unit bytes; ownership transfers to this method.
+         * @param keyFrame Whether the complete frame is independently decodable.
+         * @param frameId Nonzero protocol frame identifier.
+         * @param codecConfigurationGeneration Exact nonzero active configuration generation.
+         * @param eventSeq Native-assigned connection event sequence.
+         * @return Whether the bounded Kotlin dispatcher accepted the event.
+         */
+        @Suppress("unused")
+        fun onVideoAccessUnit(
+            accessUnit: ByteArray,
+            keyFrame: Boolean,
+            frameId: Long,
+            codecConfigurationGeneration: Long,
+            eventSeq: Long,
+        ): Boolean {
+            var malformed = false
+            var transferred = false
+            try {
+                val configuredMaximum = maximumVideoAccessUnitBytes()
+                if (
+                    accessUnit.isEmpty() ||
+                    configuredMaximum == 0 ||
+                    accessUnit.size > configuredMaximum ||
+                    frameId !in 1..MAX_VIDEO_FRAME_ID ||
+                    codecConfigurationGeneration !in 1..UNSIGNED_INT_MAX
+                ) {
+                    malformed = true
+                    return false
+                }
+                if (isOwnerCloseStarted()) {
+                    return true
+                }
+                val accepted =
+                    submit(
+                        QuicTransportEvent.VideoAccessUnit(
+                            generation,
+                            eventSeq,
+                            accessUnit,
+                            keyFrame,
+                            frameId,
+                            codecConfigurationGeneration,
+                        ),
+                    )
+                transferred = accepted
+                return accepted
+            } finally {
+                if (!transferred) {
+                    Arrays.fill(accessUnit, 0.toByte())
+                }
+                if (malformed) {
+                    onProtocolFailure()
+                }
+            }
+        }
+
+        /**
+         * Submit a one-shot native Video reassembly recovery notification.
+         *
+         * @param reason Stable native [QuicVideoRecoveryReason] value.
+         * @param eventSeq Native-assigned connection event sequence.
+         * @return Whether the bounded Kotlin dispatcher accepted the event.
+         */
+        @Suppress("unused")
+        fun onVideoRecoveryRequired(
+            reason: Int,
+            eventSeq: Long,
+        ): Boolean {
+            val resolvedReason = QuicVideoRecoveryReason.fromNativeValue(reason)
+            if (
+                resolvedReason == null ||
+                maximumVideoAccessUnitBytes() == 0
+            ) {
+                onProtocolFailure()
+                return false
+            }
+            if (isOwnerCloseStarted()) {
+                return true
+            }
+            return submit(
+                QuicTransportEvent.VideoRecoveryRequired(
+                    generation,
+                    eventSeq,
+                    resolvedReason,
+                ),
+            )
+        }
+
+        /**
          * Submit completion of one reliable-stream send.
          *
          * @param tag Opaque caller tag.
@@ -623,6 +837,8 @@ class NativeQuicTransport internal constructor(
                         isGenerationActive,
                         onListenerFailure,
                         byteBudget,
+                        listenerDeliveryLock,
+                        claimTerminalDelivery,
                     )
                 try {
                     executor.execute(delivery)
@@ -650,6 +866,27 @@ class NativeQuicTransport internal constructor(
                 return true
             }
         }
+
+        /**
+         * Stop callback admission and allocate the sole synthetic terminal sequence.
+         *
+         * @param status Stable failure status selected by the Kotlin owner.
+         * @param appCode Exact protocol-v1 close code.
+         * @return Sole synthetic terminal event for direct serialized delivery.
+         */
+        internal fun claimInternalTerminal(
+            status: Int,
+            appCode: Long,
+        ): QuicTransportEvent.Closed =
+            synchronized(admissionLock) {
+                accepting = false
+                QuicTransportEvent.Closed(
+                    generation,
+                    nextEventSeq++,
+                    status,
+                    appCode,
+                )
+            }
     }
 
     /**
@@ -661,27 +898,40 @@ class NativeQuicTransport internal constructor(
         private val generation: Long,
         private val listener: QuicTransportListener,
         private val isGenerationActive: (Long) -> Boolean,
-        private val onListenerFailure: (Throwable) -> Unit,
+        private val onListenerFailure: (Throwable, Boolean) -> Unit,
         private val byteBudget: OutstandingByteBudget,
+        private val listenerDeliveryLock: Any,
+        private val claimTerminalDelivery: () -> Boolean,
     ) : Runnable {
         private val consumed = AtomicBoolean(false)
+        private val reservedByteCount = event.ownedByteCount
 
         override fun run() {
             if (!consumed.compareAndSet(false, true)) {
                 return
             }
             try {
-                if (isGenerationActive(generation)) {
-                    listener.onEvent(event)
+                synchronized(listenerDeliveryLock) {
+                    if (isGenerationActive(generation)) {
+                        if (
+                            event !is QuicTransportEvent.Closed ||
+                            claimTerminalDelivery()
+                        ) {
+                            listener.onEvent(event)
+                        }
+                    }
                 }
             } catch (failure: Throwable) {
                 if (failure is VirtualMachineError || failure is ThreadDeath) {
                     throw failure
                 }
-                onListenerFailure(failure)
+                onListenerFailure(
+                    failure,
+                    event is QuicTransportEvent.Closed,
+                )
             } finally {
                 event.clear()
-                byteBudget.release(event.ownedByteCount)
+                byteBudget.release(reservedByteCount)
             }
         }
 
@@ -691,7 +941,7 @@ class NativeQuicTransport internal constructor(
         fun discard() {
             if (consumed.compareAndSet(false, true)) {
                 event.clear()
-                byteBudget.release(event.ownedByteCount)
+                byteBudget.release(reservedByteCount)
             }
         }
     }
@@ -699,11 +949,19 @@ class NativeQuicTransport internal constructor(
     private companion object {
         const val DEFAULT_EVENT_QUEUE_CAPACITY = 64
         const val MAX_EVENT_QUEUE_CAPACITY = 1024
-        const val DEFAULT_EVENT_BYTE_BUDGET = 512 * 1024
+        val DEFAULT_EVENT_BYTE_BUDGET =
+            VideoReceiveLimits.requiredPipelineBytes(
+                VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+            )
         const val MIN_EVENT_BYTE_BUDGET = 64
-        const val MAX_EVENT_BYTE_BUDGET = 4 * 1024 * 1024
+        val MAX_EVENT_BYTE_BUDGET =
+            VideoReceiveLimits.requiredPipelineBytes(
+                VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
+            )
         const val MAX_STREAM_CALLBACK_BYTES = 64 * 1024
         const val MAX_STREAM_SEND_BYTES = MAX_STREAM_CALLBACK_BYTES + 24
+        const val MAX_VIDEO_FRAME_ID = 0x7fff_ffffL
+        const val UNSIGNED_INT_MAX = 0xffff_ffffL
         const val MAX_IN_FLIGHT_SEND_COUNT = 32
         const val MAX_IN_FLIGHT_SEND_BYTES = 512 * 1024
         const val SHA256_BYTES = 32
@@ -767,6 +1025,17 @@ class NativeQuicTransport internal constructor(
         private external fun nativePromote(handle: Long): Boolean
 
         @JvmStatic
+        private external fun nativeConfigureH264VideoReceiver(
+            handle: Long,
+            sessionWireId: Long,
+            mediaEpoch: Long,
+            completeDatagram: Int,
+            videoShard: Int,
+            codecConfigurationGeneration: Long,
+            maximumVideoAccessUnitBytes: Int,
+        ): Boolean
+
+        @JvmStatic
         private external fun nativeClose(
             handle: Long,
             appCode: Long,
@@ -812,6 +1081,20 @@ class NativeQuicTransport internal constructor(
 
             override fun promote(handle: Long): Boolean = nativePromote(handle)
 
+            override fun configureH264VideoReceiver(
+                handle: Long,
+                config: H264VideoReceiveConfig,
+            ): Boolean =
+                nativeConfigureH264VideoReceiver(
+                    handle,
+                    config.sessionWireId,
+                    config.mediaEpoch,
+                    config.completeDatagram,
+                    config.videoShard,
+                    config.codecConfigurationGeneration,
+                    config.maximumVideoAccessUnitBytes,
+                )
+
             override fun close(
                 handle: Long,
                 appCode: Long,
@@ -832,9 +1115,30 @@ class NativeQuicTransport internal constructor(
  * @param maximumBytes Maximum outstanding payload bytes.
  */
 internal class OutstandingByteBudget(
-    private val maximumBytes: Long,
+    maximumBytes: Long,
 ) {
+    private val maximumBytes = AtomicLong(maximumBytes)
     private val outstandingBytes = AtomicLong(0)
+
+    /**
+     * Raise the immutable lifetime ceiling before a larger negotiated receiver becomes active.
+     *
+     * @param requestedMaximumBytes New positive ceiling.
+     */
+    fun raiseMaximum(requestedMaximumBytes: Long) {
+        require(requestedMaximumBytes > 0) {
+            "requestedMaximumBytes must be positive"
+        }
+        while (true) {
+            val current = maximumBytes.get()
+            if (requestedMaximumBytes <= current) {
+                return
+            }
+            if (maximumBytes.compareAndSet(current, requestedMaximumBytes)) {
+                return
+            }
+        }
+    }
 
     /**
      * Reserve bytes before an event becomes visible to the executor.
@@ -849,7 +1153,8 @@ internal class OutstandingByteBudget(
         val requested = byteCount.toLong()
         while (true) {
             val current = outstandingBytes.get()
-            if (requested > maximumBytes - current) {
+            val maximum = maximumBytes.get()
+            if (requested > maximum - current) {
                 return false
             }
             if (outstandingBytes.compareAndSet(current, current + requested)) {

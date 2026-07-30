@@ -1,6 +1,7 @@
 package com.limelight.nvstream.quic
 
 import com.limelight.nvstream.jni.ProtocolV1Bridge
+import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
 import com.limelight.nvstream.quic.transport.NativeQuicTransport
 import com.limelight.nvstream.quic.transport.QuicNativeStatus
 import com.limelight.nvstream.quic.transport.QuicTransport
@@ -8,8 +9,10 @@ import com.limelight.nvstream.quic.transport.QuicTransportConfig
 import com.limelight.nvstream.quic.transport.QuicTransportEvent
 import com.limelight.nvstream.quic.transport.QuicTransportListener
 import com.limelight.nvstream.quic.transport.QuicTransportProfile
+import com.limelight.nvstream.quic.transport.VideoReceiveLimits
 import java.io.Closeable
 import java.security.MessageDigest
+import java.util.ArrayDeque
 import java.util.Arrays
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executor
@@ -326,6 +329,22 @@ interface StreamingControlCodec {
         )
 
     /**
+     * Encode one strict REQUEST_IDR request.
+     *
+     * @param correlationId Client correlation ID greater than reserved IDs 1 and 2.
+     * @param request Immutable validated Video-repair request.
+     * @return Newly owned, preface-free REQUEST_IDR request frame.
+     */
+    fun encodeRequestIdrRequest(
+        correlationId: Long,
+        request: RequestIdrRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyRequestIdrRequest(
+            correlationId,
+            request,
+        )
+
+    /**
      * Decode one complete successful GET_HOST_INFO response.
      *
      * @param responseFrame Exact preface-free response envelope and payload.
@@ -357,6 +376,15 @@ interface StreamingControlCodec {
      */
     fun decodeStartSessionResponse(responseFrame: ByteArray): StartSessionResponse =
         ProtocolV1Bridge.decodePostReadyStartSessionResponse(responseFrame)
+
+    /**
+     * Decode one complete successful REQUEST_IDR response.
+     *
+     * @param responseFrame Exact preface-free response envelope and payload.
+     * @return Strict immutable Host repair selection.
+     */
+    fun decodeRequestIdrResponse(responseFrame: ByteArray): RequestIdrResponse =
+        ProtocolV1Bridge.decodePostReadyRequestIdrResponse(responseFrame)
 }
 
 /**
@@ -477,6 +505,9 @@ enum class StreamingConnectionFailure {
 
     /** The bounded application callback mailbox could not retain another event. */
     CALLBACK_MAILBOX_OVERFLOW,
+
+    /** Complete Video access units exceeded a bounded actor or runtime ownership budget. */
+    MEDIA_PIPELINE_OVERFLOW,
 }
 
 /**
@@ -649,6 +680,95 @@ sealed class StreamingConnectionEvent {
     ) : StreamingConnectionEvent()
 
     /**
+     * One successful coalesced REQUEST_IDR response.
+     *
+     * @property generation Process-local transport generation.
+     * @property request Exact active-session repair request.
+     * @property response Strict Host repair selection.
+     */
+    class RequestIdrSucceeded(
+        val generation: Long,
+        val request: RequestIdrRequest,
+        val response: RequestIdrResponse,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * One canonical empty non-success response to REQUEST_IDR.
+     *
+     * @property generation Process-local transport generation.
+     * @property request Exact active-session repair request.
+     * @property correlationId Exact failed Client request correlation.
+     * @property status Defined protocol-v1 failure status.
+     */
+    class RequestIdrRequestFailed(
+        val generation: Long,
+        val request: RequestIdrRequest,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * One complete native-reassembled H.264 Annex-B access unit.
+     *
+     * <p>The bytes are privately retained and are overwritten if an owning runtime discards the
+     * event. Media may be published only after the correlated SESSION_READY success.
+     *
+     * @property generation Process-local transport generation.
+     * @property keyFrame Whether the complete frame is independently decodable.
+     * @property frameId Nonzero Stream-Session-wide encoder-submission identifier.
+     * @property codecConfigurationGeneration Exact active codec configuration generation.
+     * @constructor Adopt one in-module, independently owned complete access unit.
+     * @param accessUnit Nonempty H.264 Annex-B bytes.
+     */
+    class VideoAccessUnit internal constructor(
+        val generation: Long,
+        accessUnit: ByteArray,
+        val keyFrame: Boolean,
+        val frameId: Long,
+        val codecConfigurationGeneration: Long,
+    ) : StreamingConnectionEvent() {
+        private var retainedAccessUnit = accessUnit
+
+        /** Number of privately retained Annex-B bytes. */
+        val size: Int
+            get() =
+                synchronized(this) {
+                    retainedAccessUnit.size
+                }
+
+        /**
+         * Copy the complete H.264 Annex-B access unit.
+         *
+         * @return Independently owned access-unit bytes.
+         */
+        fun copyAccessUnit(): ByteArray =
+            synchronized(this) {
+                retainedAccessUnit.clone()
+            }
+
+        /**
+         * Transfer the sole access-unit owner to the in-module session runtime.
+         *
+         * @return Original access-unit array, or empty after a prior transfer.
+         */
+        internal fun takeAccessUnit(): ByteArray =
+            synchronized(this) {
+                val owned = retainedAccessUnit
+                retainedAccessUnit = ByteArray(0)
+                owned
+            }
+
+        /**
+         * Overwrite retained bytes when this event cannot be published.
+         */
+        internal fun clearForDiscard() {
+            synchronized(this) {
+                Arrays.fill(retainedAccessUnit, 0.toByte())
+            }
+        }
+    }
+
+    /**
      * One canonical Host-initiated PING request in the Host correlation namespace.
      *
      * @property generation Process-local transport generation.
@@ -784,6 +904,23 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     }
 
     /**
+     * Coalesced decoder-repair transaction state.
+     */
+    private enum class VideoRecoveryState {
+        /** No repair transaction or decoder refresh is outstanding. */
+        IDLE,
+
+        /** One REQUEST_IDR response is outstanding. */
+        REQUEST_PENDING,
+
+        /** An IDR was accepted locally before its REQUEST_IDR response arrived. */
+        REQUEST_PENDING_IDR_ACCEPTED,
+
+        /** REQUEST_IDR succeeded and the decoder has not yet accepted its IDR. */
+        AWAITING_IDR,
+    }
+
+    /**
      * Winner of the single terminal lifecycle race, guarded by [terminalPublicationLock].
      */
     private enum class TerminalClaim {
@@ -820,6 +957,40 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             val status: Int,
         ) : OwnedTransportEvent()
 
+        class VideoAccessUnit(
+            bytes: ByteArray,
+            val keyFrame: Boolean,
+            val frameId: Long,
+            val codecConfigurationGeneration: Long,
+        ) : OwnedTransportEvent() {
+            private var retainedBytes = bytes
+
+            /** Exact original reservation released after actor processing. */
+            val reservedByteCount = bytes.size
+
+            /** Current owned byte count before transfer. */
+            val size: Int
+                get() = retainedBytes.size
+
+            /**
+             * Transfer the sole byte owner into a published connection event.
+             *
+             * @return Original access-unit array, or empty after a prior transfer.
+             */
+            fun takeBytes(): ByteArray {
+                val owned = retainedBytes
+                retainedBytes = ByteArray(0)
+                return owned
+            }
+
+            /** Overwrite any bytes not transferred to the next owner. */
+            fun clearBytes() {
+                Arrays.fill(retainedBytes, 0.toByte())
+            }
+        }
+
+        data object VideoRecoveryRequired : OwnedTransportEvent()
+
         class Closed(
             val status: Int,
             val appCode: Long,
@@ -832,6 +1003,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                     Arrays.fill(peerSpki, 0.toByte())
                 }
                 is Data -> Arrays.fill(bytes, 0.toByte())
+                is VideoAccessUnit -> clearBytes()
+                is VideoRecoveryRequired,
                 is SendComplete,
                 is Closed,
                 -> Unit
@@ -898,6 +1071,15 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         ) : PendingResponse(ProtocolV1Bridge.MESSAGE_SESSION_READY)
 
         /**
+         * Strict REQUEST_IDR response expected for this correlation.
+         *
+         * @property request Exact coalesced repair request.
+         */
+        class RequestIdr(
+            val request: RequestIdrRequest,
+        ) : PendingResponse(ProtocolV1Bridge.MESSAGE_REQUEST_IDR)
+
+        /**
          * Response whose schema is not yet exposed as a typed actor event.
          *
          * @property expectedMessageType Exact envelope message type.
@@ -913,6 +1095,9 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     private val startRequested = AtomicBoolean(false)
     private val closeRequested = AtomicBoolean(false)
     private val requestedCloseCode = AtomicLong(NORMAL_CLOSE_CODE)
+    private val pendingOwnedVideoBytes = AtomicLong(0)
+    private val maximumPendingOwnedVideoBytes = AtomicLong(0)
+    private val maximumAcceptedVideoAccessUnitBytes = AtomicLong(0)
     private val terminalPublicationLock = Any()
     private val transport: QuicTransport
     private var state = State.NEW
@@ -945,6 +1130,14 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     private var outboundApiCallInProgress = false
     private var directSessionState = DirectSessionState.IDLE
     private var acceptedStartSession: StartSessionResponse? = null
+    private var configuredSessionReadyRequest: SessionReadyRequest? = null
+    private var videoRecoveryState = VideoRecoveryState.IDLE
+    private var videoRecoveryCorrelationId: Long? = null
+    private var videoRecoveryReissueRequested = false
+    private val deferredVideoAccessUnits =
+        ArrayDeque<StreamingConnectionEvent.VideoAccessUnit>()
+    private var deferredVideoBytes = 0
+    private var maximumDeferredVideoBytes = 0
 
     init {
         require(actorQueueCapacity in 1..MAX_ACTOR_QUEUE_CAPACITY) {
@@ -1004,8 +1197,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
      * submission, terminal state, negotiated-limit rejection, and bounded-ledger exhaustion
      * return `null`.
      *
-     * START_SESSION, SESSION_READY, and STOP_SESSION are reserved for typed stateful APIs;
-     * STOP_SESSION remains unavailable until its typed transition is implemented.
+     * START_SESSION, SESSION_READY, REQUEST_IDR, and STOP_SESSION are reserved for typed stateful
+     * APIs; STOP_SESSION remains unavailable until its typed transition is implemented.
      *
      * @param messageType Supported post-READY Client request message type.
      * @param payload Complete canonical request payload. It is copied before this method returns.
@@ -1019,6 +1212,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             messageType == ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST ||
             messageType == ProtocolV1Bridge.MESSAGE_START_SESSION ||
             messageType == ProtocolV1Bridge.MESSAGE_SESSION_READY ||
+            messageType == ProtocolV1Bridge.MESSAGE_REQUEST_IDR ||
             messageType == ProtocolV1Bridge.MESSAGE_STOP_SESSION
         ) {
             return null
@@ -1207,7 +1401,9 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
      * Queue one strict SESSION_READY request for the accepted Host proposal.
      *
      * <p>The identifiers must match the preceding successful START_SESSION response and both
-     * selected packet limits may only be lowered.
+     * selected packet limits may only be lowered. Once native Media receive state is installed, a
+     * Host error may be retried only with the exact same wire selection; changing any value
+     * requires a new transport connection.
      *
      * @param request Immutable validated Client readiness selection.
      * @return Newly allocated correlation ID, or `null` on mismatch, state, lifecycle, or budget
@@ -1223,7 +1419,10 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                     !canAcceptOutboundLocked() ||
                     directSessionState != DirectSessionState.STARTING ||
                     proposal == null ||
-                    !request.matches(proposal)
+                    !request.matches(proposal) ||
+                    configuredSessionReadyRequest?.let {
+                        !it.hasSameWireSelection(request)
+                    } == true
                 ) {
                     return null
                 }
@@ -1270,6 +1469,183 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             encoded?.let { Arrays.fill(it, 0.toByte()) }
         }
         return correlationId
+    }
+
+    /**
+     * Queue or join one coalesced IDR repair request for the active direct-display session.
+     *
+     * <p>The request deliberately claims no decoder anchor and therefore sends
+     * `highestCompleteVideoFrame = 0`. Calls made while the response or its promised IDR is
+     * pending or awaiting decoder confirmation return the existing correlation without consuming
+     * another Control send.
+     *
+     * @return New or already-outstanding correlation ID, or `null` on state, lifecycle, codec, or
+     * bounded-send rejection.
+     */
+    fun requestIdr(): Long? = requestIdr(reissueIfAwaiting = false)
+
+    /**
+     * Request a new IDR after independently proving that the preceding promise is insufficient.
+     *
+     * <p>Native loss after a completed key frame and decoder rejection of a received key frame are
+     * fresh recovery demands. If the prior response is still pending after its key frame was
+     * submitted, this queues exactly one reissue for response completion.
+     *
+     * @return New, queued, or already-pending correlation ID, or `null` on rejection.
+     */
+    fun requestFreshIdr(): Long? = requestIdr(reissueIfAwaiting = true)
+
+    /**
+     * Queue or join one IDR repair request with explicit awaiting-promise replacement policy.
+     *
+     * @param reissueIfAwaiting Whether proven fresh damage may replace an answered request.
+     * @return New, queued, or already-pending correlation ID, or `null` on rejection.
+     */
+    private fun requestIdr(reissueIfAwaiting: Boolean): Long? {
+        var encoded: ByteArray? = null
+        var correlationId: Long? = null
+        try {
+            synchronized(terminalPublicationLock) {
+                videoRecoveryCorrelationId?.let { existing ->
+                    if (videoRecoveryState == VideoRecoveryState.REQUEST_PENDING) {
+                        if (reissueIfAwaiting) {
+                            videoRecoveryReissueRequested = true
+                        }
+                        return existing
+                    }
+                    if (
+                        videoRecoveryState ==
+                        VideoRecoveryState.REQUEST_PENDING_IDR_ACCEPTED
+                    ) {
+                        if (reissueIfAwaiting) {
+                            videoRecoveryReissueRequested = true
+                        }
+                        return existing
+                    }
+                    if (
+                        videoRecoveryState ==
+                        VideoRecoveryState.AWAITING_IDR &&
+                        !reissueIfAwaiting
+                    ) {
+                        return existing
+                    }
+                }
+                val proposal = acceptedStartSession
+                if (outboundApiCallInProgress ||
+                    !canAcceptOutboundLocked() ||
+                    (
+                        directSessionState != DirectSessionState.READY_PENDING &&
+                            directSessionState != DirectSessionState.STREAMING
+                    ) ||
+                    proposal == null ||
+                    proposal.video.codec != QuicVideoCodec.H264 ||
+                    (
+                        videoRecoveryState != VideoRecoveryState.IDLE &&
+                            videoRecoveryState != VideoRecoveryState.AWAITING_IDR
+                    )
+                ) {
+                    return null
+                }
+                outboundApiCallInProgress = true
+                try {
+                    val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
+                    val sessionId = proposal.copySessionId()
+                    val request =
+                        try {
+                            RequestIdrRequest(
+                                sessionId,
+                                highestCompleteVideoFrame = 0,
+                                preferredRepair = QuicVideoRepair.IDR,
+                            )
+                        } finally {
+                            Arrays.fill(sessionId, 0.toByte())
+                        }
+                    val frame =
+                        try {
+                            controlCodec.encodeRequestIdrRequest(
+                                allocatedCorrelationId,
+                                request,
+                            )
+                        } catch (_: IllegalArgumentException) {
+                            return null
+                        } catch (_: IllegalStateException) {
+                            return null
+                        }
+                    encoded = frame
+                    val expectedResponse = PendingResponse.RequestIdr(request)
+                    if (!canAcceptOutboundLocked() ||
+                        !reserveOutboundLocked(
+                            frame,
+                            allocatedCorrelationId,
+                            expectedResponse,
+                            fin = false,
+                        )
+                    ) {
+                        return null
+                    }
+                    videoRecoveryState = VideoRecoveryState.REQUEST_PENDING
+                    videoRecoveryCorrelationId = allocatedCorrelationId
+                    videoRecoveryReissueRequested = false
+                    correlationId = allocatedCorrelationId
+                    val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
+                    if (!submitActor { submitOutboundOnActor(tag) }) {
+                        discardOutboundLocked(tag)
+                        videoRecoveryState = VideoRecoveryState.IDLE
+                        videoRecoveryCorrelationId = null
+                        videoRecoveryReissueRequested = false
+                        correlationId = null
+                    } else {
+                        encoded = null
+                    }
+                } finally {
+                    outboundApiCallInProgress = false
+                }
+            }
+        } finally {
+            encoded?.let { Arrays.fill(it, 0.toByte()) }
+        }
+        return correlationId
+    }
+
+    /**
+     * Confirm that the decoder accepted an independently decodable repair frame.
+     *
+     * <p>A key frame may beat its reliable REQUEST_IDR success response. That race remains
+     * coalesced until the response is consumed, then returns directly to idle.
+     *
+     * @param frameId Positive protocol-v1 frame identifier accepted by the decoder.
+     * @return Whether an outstanding repair transaction consumed this confirmation.
+     */
+    fun confirmVideoRecovery(frameId: Long): Boolean {
+        if (frameId !in 1..RequestIdrRequest.MAXIMUM_VIDEO_FRAME_ID) {
+            return false
+        }
+        synchronized(terminalPublicationLock) {
+            if (terminalClaim != TerminalClaim.NONE ||
+                closeRequested.get() ||
+                directSessionState != DirectSessionState.STREAMING
+            ) {
+                return false
+            }
+            return when (videoRecoveryState) {
+                VideoRecoveryState.REQUEST_PENDING -> {
+                    videoRecoveryState =
+                        VideoRecoveryState.REQUEST_PENDING_IDR_ACCEPTED
+                    true
+                }
+
+                VideoRecoveryState.REQUEST_PENDING_IDR_ACCEPTED -> true
+
+                VideoRecoveryState.AWAITING_IDR -> {
+                    videoRecoveryState = VideoRecoveryState.IDLE
+                    videoRecoveryCorrelationId = null
+                    videoRecoveryReissueRequested = false
+                    true
+                }
+
+                VideoRecoveryState.IDLE -> false
+            }
+        }
     }
 
     /**
@@ -1578,6 +1954,34 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                     OwnedTransportEvent.SendComplete(event.tag, event.status)
                 is QuicTransportEvent.Closed ->
                     OwnedTransportEvent.Closed(event.status, event.appCode)
+                is QuicTransportEvent.VideoRecoveryRequired ->
+                    OwnedTransportEvent.VideoRecoveryRequired
+                is QuicTransportEvent.VideoAccessUnit -> {
+                    val byteCount = event.ownedByteCount
+                    if (!tryReserveOwnedVideoBytes(byteCount)) {
+                        if (!submitActor {
+                                fail(
+                                    StreamingConnectionFailure.MEDIA_PIPELINE_OVERFLOW,
+                                    null,
+                                )
+                            }
+                        ) {
+                            cancelOutsideActor()
+                        }
+                        return
+                    }
+                    try {
+                        OwnedTransportEvent.VideoAccessUnit(
+                            event.takeAccessUnit(),
+                            event.keyFrame,
+                            event.frameId,
+                            event.codecConfigurationGeneration,
+                        )
+                    } catch (failure: Throwable) {
+                        releaseOwnedVideoBytes(byteCount)
+                        throw failure
+                    }
+                }
             }
         if (!submitActor {
                 try {
@@ -1588,9 +1992,15 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                     }
                 } finally {
                     owned.clear()
+                    if (owned is OwnedTransportEvent.VideoAccessUnit) {
+                        releaseOwnedVideoBytes(owned.reservedByteCount)
+                    }
                 }
             }) {
             owned.clear()
+            if (owned is OwnedTransportEvent.VideoAccessUnit) {
+                releaseOwnedVideoBytes(owned.reservedByteCount)
+            }
             cancelOutsideActor()
         }
     }
@@ -1599,8 +2009,169 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         when (event) {
             is OwnedTransportEvent.Handshake -> handleHandshake(event)
             is OwnedTransportEvent.Data -> handleData(event)
+            is OwnedTransportEvent.VideoAccessUnit -> handleVideoAccessUnit(event)
+            is OwnedTransportEvent.VideoRecoveryRequired ->
+                handleVideoRecoveryRequired()
             is OwnedTransportEvent.SendComplete -> handleSendComplete(event)
             is OwnedTransportEvent.Closed -> handleNativeClosed(event)
+        }
+    }
+
+    /**
+     * Handle one native bounded-reassembly recovery notification on the actor thread.
+     *
+     * <p>Native notifications and application pipeline recovery share the same coalescing state.
+     * A local bounded-send rejection cannot be recovered by another native notification, so it
+     * fails closed.
+     */
+    private fun handleVideoRecoveryRequired() {
+        if (requestFreshIdr() == null) {
+            fail(StreamingConnectionFailure.MEDIA_PIPELINE_OVERFLOW, null)
+        }
+    }
+
+    /**
+     * Retain one complete Video event until the actor task releases its owned copy.
+     *
+     * @param byteCount Positive complete access-unit size.
+     * @return Whether the per-connection actor transfer budget accepted the bytes.
+     */
+    private fun tryReserveOwnedVideoBytes(byteCount: Int): Boolean {
+        val maximumAccessUnitBytes =
+            maximumAcceptedVideoAccessUnitBytes.get()
+        val maximumPipelineBytes =
+            maximumPendingOwnedVideoBytes.get()
+        if (
+            byteCount <= 0 ||
+            byteCount.toLong() > maximumAccessUnitBytes ||
+            byteCount.toLong() > maximumPipelineBytes
+        ) {
+            return false
+        }
+        while (true) {
+            val current = pendingOwnedVideoBytes.get()
+            if (byteCount.toLong() > maximumPipelineBytes - current) {
+                return false
+            }
+            if (pendingOwnedVideoBytes.compareAndSet(current, current + byteCount)) {
+                return true
+            }
+        }
+    }
+
+    /**
+     * Release one actor-transfer Video reservation.
+     *
+     * @param byteCount Exact previously reserved byte count.
+     */
+    private fun releaseOwnedVideoBytes(byteCount: Int) {
+        val remaining = pendingOwnedVideoBytes.addAndGet(-byteCount.toLong())
+        check(remaining >= 0) {
+            "Streaming actor Video byte budget underflow"
+        }
+    }
+
+    /**
+     * Validate and publish or briefly defer one complete H.264 access unit.
+     *
+     * <p>Network ordering may deliver DATAGRAMs after the Host has accepted SESSION_READY but
+     * before its reliable success response reaches this actor. A bounded pre-success queue
+     * preserves that first IDR and is released only after the correlated success is published.
+     *
+     * @param event Actor-owned complete access unit.
+     */
+    private fun handleVideoAccessUnit(event: OwnedTransportEvent.VideoAccessUnit) {
+        val proposal = acceptedStartSession
+        if (
+            state != State.READY ||
+            proposal == null ||
+            event.codecConfigurationGeneration !=
+            proposal.video.codecConfigurationGeneration ||
+            (
+                directSessionState != DirectSessionState.READY_PENDING &&
+                    directSessionState != DirectSessionState.STREAMING
+            )
+        ) {
+            fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+            return
+        }
+        val published =
+            StreamingConnectionEvent.VideoAccessUnit(
+                transport.generation,
+                event.takeBytes(),
+                event.keyFrame,
+                event.frameId,
+                event.codecConfigurationGeneration,
+            )
+        if (directSessionState == DirectSessionState.READY_PENDING) {
+            val publishedBytes = published.size
+            if (
+                maximumDeferredVideoBytes <= 0 ||
+                publishedBytes > maximumDeferredVideoBytes
+            ) {
+                published.clearForDiscard()
+                fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+                return
+            }
+            if (published.keyFrame) {
+                clearDeferredVideoLocked()
+                deferredVideoAccessUnits.addLast(published)
+                deferredVideoBytes = publishedBytes
+                return
+            }
+            if (
+                deferredVideoAccessUnits.firstOrNull()?.keyFrame != true ||
+                deferredVideoAccessUnits.size >= MAXIMUM_DEFERRED_VIDEO_EVENTS ||
+                publishedBytes > maximumDeferredVideoBytes - deferredVideoBytes
+            ) {
+                published.clearForDiscard()
+                return
+            }
+            deferredVideoAccessUnits.addLast(published)
+            deferredVideoBytes += publishedBytes
+            return
+        }
+
+        val accepted = publishIfOpen(published)
+        published.clearForDiscard()
+        if (!accepted) {
+            fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+        }
+    }
+
+    /**
+     * Publish every pre-success access unit after SESSION_READY success.
+     *
+     * @return Whether every deferred event reached the still-open listener.
+     */
+    private fun publishDeferredVideoAccessUnits(): Boolean {
+        while (deferredVideoAccessUnits.isNotEmpty()) {
+            val event = deferredVideoAccessUnits.removeFirst()
+            deferredVideoBytes -= event.size
+            val accepted = publishIfOpen(event)
+            event.clearForDiscard()
+            if (!accepted) {
+                clearDeferredVideoLocked()
+                return false
+            }
+        }
+        check(deferredVideoBytes == 0) {
+            "Deferred Video byte accounting did not drain to zero"
+        }
+        return true
+    }
+
+    /**
+     * Overwrite and discard every pre-success Video event.
+     */
+    private fun clearDeferredVideoLocked() {
+        while (deferredVideoAccessUnits.isNotEmpty()) {
+            val event = deferredVideoAccessUnits.removeFirst()
+            deferredVideoBytes -= event.size
+            event.clearForDiscard()
+        }
+        check(deferredVideoBytes == 0) {
+            "Deferred Video byte budget underflow"
         }
     }
 
@@ -2013,7 +2584,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 expectedResponse is PendingResponse.AppList ||
                     expectedResponse === PendingResponse.DisplayCatalog ||
                     expectedResponse is PendingResponse.StartSession ||
-                    expectedResponse is PendingResponse.SessionReady,
+                    expectedResponse is PendingResponse.SessionReady ||
+                    expectedResponse is PendingResponse.RequestIdr,
             ) {
                 "Only typed requests expose non-success responses"
             }
@@ -2031,6 +2603,17 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                         status == ProtocolV1FailureStatus.CONFLICT,
                 ) {
                     "SESSION_READY response status is not legal for this request"
+                }
+            }
+            if (expectedResponse is PendingResponse.RequestIdr) {
+                check(
+                    status == ProtocolV1FailureStatus.INVALID_STATE ||
+                        status == ProtocolV1FailureStatus.INVALID_MESSAGE ||
+                        status == ProtocolV1FailureStatus.UNSUPPORTED_MESSAGE ||
+                        status == ProtocolV1FailureStatus.PERMISSION_DENIED ||
+                        status == ProtocolV1FailureStatus.CONFLICT,
+                ) {
+                    "REQUEST_IDR response status is not legal for this request"
                 }
             }
             synchronized(terminalPublicationLock) {
@@ -2052,7 +2635,28 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                         check(directSessionState == DirectSessionState.READY_PENDING) {
                             "SESSION_READY error arrived outside its pending state"
                         }
+                        clearDeferredVideoLocked()
                         directSessionState = DirectSessionState.STARTING
+                    }
+
+                    is PendingResponse.RequestIdr -> {
+                        check(
+                            videoRecoveryState ==
+                                VideoRecoveryState.REQUEST_PENDING ||
+                                videoRecoveryState ==
+                                VideoRecoveryState.REQUEST_PENDING_IDR_ACCEPTED,
+                        ) {
+                            "REQUEST_IDR error arrived outside its pending state"
+                        }
+                        check(
+                            videoRecoveryCorrelationId ==
+                                envelope.correlationId,
+                        ) {
+                            "REQUEST_IDR error correlation changed"
+                        }
+                        videoRecoveryState = VideoRecoveryState.IDLE
+                        videoRecoveryCorrelationId = null
+                        videoRecoveryReissueRequested = false
                     }
 
                     else -> Unit
@@ -2084,6 +2688,14 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
 
                     is PendingResponse.SessionReady ->
                         StreamingConnectionEvent.SessionReadyRequestFailed(
+                            transport.generation,
+                            expectedResponse.request,
+                            envelope.correlationId,
+                            status,
+                        )
+
+                    is PendingResponse.RequestIdr ->
+                        StreamingConnectionEvent.RequestIdrRequestFailed(
                             transport.generation,
                             expectedResponse.request,
                             envelope.correlationId,
@@ -2161,6 +2773,79 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 ),
             ) {
                 "SESSION_READY success lost its open actor"
+            }
+            if (!publishDeferredVideoAccessUnits()) {
+                fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+            }
+            return
+        }
+
+        if (expectedResponse is PendingResponse.RequestIdr) {
+            val response = controlCodec.decodeRequestIdrResponse(frame)
+            check(response.correlationId == envelope.correlationId) {
+                "REQUEST_IDR decoders disagree about correlation"
+            }
+            check(
+                response.selectedRepair == QuicVideoRepair.IDR &&
+                    expectedResponse.request.preferredRepair ==
+                    QuicVideoRepair.IDR,
+            ) {
+                "REQUEST_IDR Host selected an unsupported repair"
+            }
+            val reissueAfterResponse =
+                synchronized(terminalPublicationLock) {
+                    check(
+                        pendingResponses.remove(envelope.correlationId) ===
+                            expectedResponse,
+                    ) {
+                        "REQUEST_IDR correlation ownership changed"
+                    }
+                    check(
+                        videoRecoveryCorrelationId ==
+                            envelope.correlationId,
+                    ) {
+                        "REQUEST_IDR state correlation changed"
+                    }
+                    when (videoRecoveryState) {
+                        VideoRecoveryState.REQUEST_PENDING -> {
+                            if (videoRecoveryReissueRequested) {
+                                videoRecoveryState = VideoRecoveryState.IDLE
+                                videoRecoveryCorrelationId = null
+                                videoRecoveryReissueRequested = false
+                                true
+                            } else {
+                                videoRecoveryState =
+                                    VideoRecoveryState.AWAITING_IDR
+                                false
+                            }
+                        }
+
+                        VideoRecoveryState.REQUEST_PENDING_IDR_ACCEPTED -> {
+                            val reissue = videoRecoveryReissueRequested
+                            videoRecoveryState = VideoRecoveryState.IDLE
+                            videoRecoveryCorrelationId = null
+                            videoRecoveryReissueRequested = false
+                            reissue
+                        }
+
+                        VideoRecoveryState.IDLE,
+                        VideoRecoveryState.AWAITING_IDR,
+                        -> error("REQUEST_IDR success arrived outside its pending state")
+                    }
+                }
+            check(
+                publishIfOpen(
+                    StreamingConnectionEvent.RequestIdrSucceeded(
+                        transport.generation,
+                        expectedResponse.request,
+                        response,
+                    ),
+                ),
+            ) {
+                "REQUEST_IDR success lost its open actor"
+            }
+            if (reissueAfterResponse && requestIdr() == null) {
+                fail(StreamingConnectionFailure.MEDIA_PIPELINE_OVERFLOW, null)
             }
             return
         }
@@ -2500,14 +3185,29 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                     rejected = true
                 }
             } else {
-                val accepted =
+                val receiverAccepted =
                     try {
-                        transport.sendStream0(pending.bytes, pending.fin, pending.tag)
+                        configureVideoReceiverIfRequiredLocked(pending)
                     } catch (failure: Throwable) {
                         submissionFailure = failure
                         false
                     }
-                if (accepted) {
+                val sendAccepted =
+                    if (!receiverAccepted) {
+                        false
+                    } else {
+                        try {
+                            transport.sendStream0(
+                                pending.bytes,
+                                pending.fin,
+                                pending.tag,
+                            )
+                        } catch (failure: Throwable) {
+                            submissionFailure = failure
+                            false
+                        }
+                    }
+                if (sendAccepted) {
                     if (pending.fin) {
                         localFinSubmitted = true
                     }
@@ -2543,6 +3243,60 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 }
             }
         }
+    }
+
+    /**
+     * Install the exact H.264 receive context before the first SESSION_READY write.
+     *
+     * <p>A legal retry may use a new immutable request object, but every wire-selected identifier
+     * and packet limit must remain exactly equal because the native receiver is configured only
+     * once for the Stream Session.
+     *
+     * @param pending Actor-owned outbound write.
+     * @return Whether no receiver was needed or the exact receiver is active.
+     */
+    private fun configureVideoReceiverIfRequiredLocked(
+        pending: PendingOutboundSend,
+    ): Boolean {
+        val ready = pending.expectedResponse as? PendingResponse.SessionReady ?: return true
+        val alreadyConfigured = configuredSessionReadyRequest
+        if (alreadyConfigured != null) {
+            return alreadyConfigured.hasSameWireSelection(ready.request)
+        }
+        val proposal = acceptedStartSession ?: return false
+        if (
+            directSessionState != DirectSessionState.READY_PENDING ||
+            !ready.request.matches(proposal) ||
+            proposal.video.codec != QuicVideoCodec.H264
+        ) {
+            return false
+        }
+        val config =
+            H264VideoReceiveConfig(
+                ready.request.sessionWireId,
+                ready.request.mediaEpoch,
+                ready.request.completeDatagram,
+                ready.request.videoShard,
+                proposal.video.codecConfigurationGeneration,
+                ready.request.maximumVideoAccessUnitBytes,
+            )
+        val maximumPipelineBytes =
+            VideoReceiveLimits.requiredPipelineBytes(
+                ready.request.maximumVideoAccessUnitBytes,
+            )
+        maximumAcceptedVideoAccessUnitBytes.set(
+            ready.request.maximumVideoAccessUnitBytes.toLong(),
+        )
+        maximumPendingOwnedVideoBytes.set(maximumPipelineBytes.toLong())
+        maximumDeferredVideoBytes = maximumPipelineBytes
+        if (!transport.configureH264VideoReceiver(config)) {
+            maximumAcceptedVideoAccessUnitBytes.set(0)
+            maximumPendingOwnedVideoBytes.set(0)
+            maximumDeferredVideoBytes = 0
+            return false
+        }
+        configuredSessionReadyRequest = ready.request
+        return true
     }
 
     /**
@@ -2587,8 +3341,16 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         pendingOutboundBytes = 0
         outboundApiReady = false
         negotiatedMaximumControlPayload = 0
+        clearDeferredVideoLocked()
+        configuredSessionReadyRequest = null
+        maximumAcceptedVideoAccessUnitBytes.set(0)
+        maximumPendingOwnedVideoBytes.set(0)
+        maximumDeferredVideoBytes = 0
         acceptedStartSession = null
         directSessionState = DirectSessionState.IDLE
+        videoRecoveryState = VideoRecoveryState.IDLE
+        videoRecoveryCorrelationId = null
+        videoRecoveryReissueRequested = false
     }
 
     private fun handleSendComplete(event: OwnedTransportEvent.SendComplete) {
@@ -3056,7 +3818,9 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             StreamingConnectionFailure.CONNECTION_TIMED_OUT,
             StreamingConnectionFailure.ADMISSION_TIMED_OUT,
             -> IDLE_TIMEOUT_CODE
-            StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW -> RESOURCE_LIMIT_CODE
+            StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
+            StreamingConnectionFailure.MEDIA_PIPELINE_OVERFLOW,
+            -> RESOURCE_LIMIT_CODE
             StreamingConnectionFailure.START_FAILED,
             StreamingConnectionFailure.TRANSPORT_CLOSED,
             -> NORMAL_CLOSE_CODE
@@ -3097,6 +3861,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         const val MAX_PENDING_RESPONSES = 8
         const val MAX_PENDING_HOST_PINGS = 8
         const val MAX_PENDING_OUTBOUND_BYTES = 256 * 1024
+        const val MAXIMUM_DEFERRED_VIDEO_EVENTS = 4
         const val CONTROL_MESSAGE_ENVELOPE_BYTES = 24
         const val CONTROL_TLV_HEADER_BYTES = 8
         const val PING_TOKEN_FIELD_ID = 1

@@ -1,5 +1,6 @@
 package com.limelight.nvstream.quic
 
+import com.limelight.nvstream.quic.transport.VideoReceiveLimits
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -292,6 +293,105 @@ sealed class StreamingSessionEvent {
     ) : StreamingSessionEvent()
 
     /**
+     * Strict successful REQUEST_IDR response for one current READY generation.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property request Exact active-session repair request.
+     * @property response Strict Host repair selection.
+     */
+    class RequestIdrSucceeded(
+        val hostId: String,
+        val generation: Long,
+        val request: RequestIdrRequest,
+        val response: RequestIdrResponse,
+    ) : StreamingSessionEvent()
+
+    /**
+     * Canonical empty non-success response to one REQUEST_IDR request.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property request Exact active-session repair request.
+     * @property correlationId Exact failed Client request correlation.
+     * @property status Defined protocol-v1 failure status.
+     */
+    class RequestIdrRequestFailed(
+        val hostId: String,
+        val generation: Long,
+        val request: RequestIdrRequest,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingSessionEvent()
+
+    /**
+     * One complete native-reassembled H.264 Annex-B access unit.
+     *
+     * <p>The bytes are privately retained until the serialized listener returns. The in-module
+     * decoder transfers their sole ownership immediately into its bounded queue; external callers
+     * may instead copy them during the callback and must not retain this event.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property keyFrame Whether the complete frame is independently decodable.
+     * @property frameId Nonzero Stream-Session-wide encoder-submission identifier.
+     * @property codecConfigurationGeneration Exact active codec configuration generation.
+     * @constructor Adopt one in-module, independently owned complete access unit.
+     * @param accessUnit Nonempty H.264 Annex-B bytes.
+     */
+    class VideoAccessUnit internal constructor(
+        val hostId: String,
+        val generation: Long,
+        accessUnit: ByteArray,
+        val keyFrame: Boolean,
+        val frameId: Long,
+        val codecConfigurationGeneration: Long,
+    ) : StreamingSessionEvent() {
+        private var retainedAccessUnit = accessUnit
+
+        /** Exact immutable byte-budget charge retained across an ownership transfer. */
+        internal val reservedByteCount = accessUnit.size
+
+        /** Number of privately retained Annex-B bytes. */
+        val size: Int
+            get() =
+                synchronized(this) {
+                    retainedAccessUnit.size
+                }
+
+        /**
+         * Copy the complete H.264 Annex-B access unit.
+         *
+         * @return Independently owned access-unit bytes.
+         */
+        fun copyAccessUnit(): ByteArray =
+            synchronized(this) {
+                retainedAccessUnit.clone()
+            }
+
+        /**
+         * Transfer the sole access-unit owner to an in-module decoder consumer.
+         *
+         * @return Original access-unit array, or empty after a prior transfer.
+         */
+        internal fun takeAccessUnit(): ByteArray =
+            synchronized(this) {
+                val owned = retainedAccessUnit
+                retainedAccessUnit = ByteArray(0)
+                owned
+            }
+
+        /**
+         * Overwrite payload bytes when the runtime discards this event.
+         */
+        internal fun clearForDiscard() {
+            synchronized(this) {
+                Arrays.fill(retainedAccessUnit, 0.toByte())
+            }
+        }
+    }
+
+    /**
      * Canonical Host-initiated PING request awaiting an application echo response.
      *
      * @property hostId Canonical cryptographic Host UUID text.
@@ -394,6 +494,30 @@ interface StreamingSessionHandle : Closeable {
      * @return Newly allocated correlation ID, or `null` on stale/lifecycle/state/budget rejection.
      */
     fun sendSessionReadyRequest(request: SessionReadyRequest): Long?
+
+    /**
+     * Queue or join the coalesced IDR request for the exact current direct-display session.
+     *
+     * @return New or already-outstanding correlation ID, or `null` on stale, lifecycle, state, or
+     * bounded-send rejection.
+     */
+    fun requestIdr(): Long?
+
+    /**
+     * Queue one fresh IDR after independently proving a prior promise insufficient.
+     *
+     * @return New or queued correlation ID, or `null` on stale, lifecycle, state, or bounded-send
+     * rejection.
+     */
+    fun requestFreshIdr(): Long?
+
+    /**
+     * Confirm successful decoder submission of an independently decodable repair frame.
+     *
+     * @param frameId Positive protocol-v1 frame identifier submitted to the decoder.
+     * @return Whether the exact current session consumed this confirmation.
+     */
+    fun confirmVideoRecovery(frameId: Long): Boolean
 
     /**
      * Queue one successful response to a peer PING request.
@@ -508,6 +632,28 @@ internal interface StreamingSessionActor : Closeable {
     fun sendSessionReadyRequest(request: SessionReadyRequest): Long?
 
     /**
+     * Queue or join one coalesced IDR request.
+     *
+     * @return New or already-outstanding correlation ID, or `null` on rejection.
+     */
+    fun requestIdr(): Long?
+
+    /**
+     * Queue one fresh IDR after proven new loss or rejected key-frame input.
+     *
+     * @return New or queued correlation ID, or `null` on rejection.
+     */
+    fun requestFreshIdr(): Long?
+
+    /**
+     * Confirm successful decoder submission of one repair frame.
+     *
+     * @param frameId Positive protocol-v1 frame identifier.
+     * @return Whether an outstanding recovery consumed the confirmation.
+     */
+    fun confirmVideoRecovery(frameId: Long): Boolean
+
+    /**
      * Queue one canonical PING response and synchronously copy [token].
      *
      * @param correlationId Peer request correlation ID.
@@ -591,7 +737,8 @@ internal fun interface HostSecurityBindingLookup {
  * @param callbackExecutor Sanitized state and control-data callback executor.
  * @param maximumSessions Maximum simultaneous starting, ready, or closing sessions.
  * @param maximumPendingCallbackEvents Per-session queued and executing callback-event budget.
- * @param maximumPendingControlBytes Per-session queued and executing Control payload-byte budget.
+ * @param maximumPendingControlBytes Per-session hard ceiling for queued and executing Control plus
+ * Video payload bytes. SESSION_READY selects the active budget from its access-unit ceiling.
  */
 internal class StreamingSessionRuntime(
     private val bindingLookup: HostSecurityBindingLookup,
@@ -616,6 +763,7 @@ internal class StreamingSessionRuntime(
     private class Session(
         val key: String,
         val listener: StreamingSessionListener,
+        initialMaximumPendingPayloadBytes: Int,
     ) {
         @Volatile
         var snapshot =
@@ -628,9 +776,12 @@ internal class StreamingSessionRuntime(
             )
         var actor: StreamingSessionActor? = null
         val callbackQueue = ArrayDeque<StreamingSessionEvent>()
+        val sessionReadySendLock = Any()
         var callbackDrainScheduled = false
         var pendingCallbackEvents = 0
         var pendingControlBytes = 0
+        var maximumPendingPayloadBytes = initialMaximumPendingPayloadBytes
+        var selectedVideoPipelineBytes: Int? = null
         var acceptingCallbacks = true
     }
 
@@ -658,6 +809,13 @@ internal class StreamingSessionRuntime(
 
         override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? =
             sendSessionReadyRequestFromHandle(session, request)
+
+        override fun requestIdr(): Long? = requestIdrFromHandle(session)
+
+        override fun requestFreshIdr(): Long? = requestFreshIdrFromHandle(session)
+
+        override fun confirmVideoRecovery(frameId: Long): Boolean =
+            confirmVideoRecoveryFromHandle(session, frameId)
 
         override fun sendPingResponse(
             correlationId: Long,
@@ -704,7 +862,12 @@ internal class StreamingSessionRuntime(
         }
         val hostId = request.hostId
         val key = formatHostId(hostId)
-        val session = Session(key, listener)
+        val session =
+            Session(
+                key,
+                listener,
+                maximumPendingControlBytes,
+            )
         synchronized(this) {
             check(!closed.get()) {
                 "Streaming session runtime is closed"
@@ -1042,6 +1205,51 @@ internal class StreamingSessionRuntime(
                         )
                     }
 
+                    is StreamingConnectionEvent.RequestIdrSucceeded -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.RequestIdrSucceeded(
+                            session.key,
+                            event.generation,
+                            event.request,
+                            event.response,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.RequestIdrRequestFailed -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.RequestIdrRequestFailed(
+                            session.key,
+                            event.generation,
+                            event.request,
+                            event.correlationId,
+                            event.status,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.VideoAccessUnit -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.VideoAccessUnit(
+                            session.key,
+                            event.generation,
+                            event.takeAccessUnit(),
+                            event.keyFrame,
+                            event.frameId,
+                            event.codecConfigurationGeneration,
+                        )
+                    }
+
                     is StreamingConnectionEvent.HostPingRequest -> {
                         if (session.snapshot.state != StreamingSessionState.READY ||
                             session.snapshot.generation != event.generation
@@ -1252,6 +1460,10 @@ internal class StreamingSessionRuntime(
     /**
      * Route one strict SESSION_READY request only through the exact current READY session.
      *
+     * <p>The request is rejected locally before transmission when its two-frame plus Control
+     * headroom exceeds this runtime's decoder-aligned hard ceiling. A successful first submission
+     * makes that exact derived budget immutable for the session.
+     *
      * @param session Session captured by the public handle.
      * @param request Immutable exact session identifiers and Client packet limits.
      * @return Actor-allocated correlation ID, or `null` on stale/lifecycle/state rejection.
@@ -1260,6 +1472,58 @@ internal class StreamingSessionRuntime(
         session: Session,
         request: SessionReadyRequest,
     ): Long? {
+        val selectedPipelineBytes =
+            VideoReceiveLimits.requiredPipelineBytes(
+                request.maximumVideoAccessUnitBytes,
+            )
+        if (selectedPipelineBytes > maximumPendingControlBytes) {
+            return null
+        }
+        return synchronized(session.sessionReadySendLock) {
+            val actor =
+                synchronized(this) {
+                    if (sessions[session.key] !== session ||
+                        session.snapshot.state != StreamingSessionState.READY
+                    ) {
+                        null
+                    } else {
+                        session.actor
+                    }
+                } ?: return@synchronized null
+            val previousMaximum =
+                synchronized(session) {
+                    if (!session.acceptingCallbacks ||
+                        session.pendingControlBytes > selectedPipelineBytes ||
+                        session.selectedVideoPipelineBytes?.let {
+                            it != selectedPipelineBytes
+                        } == true
+                    ) {
+                        null
+                    } else {
+                        session.maximumPendingPayloadBytes.also {
+                            session.maximumPendingPayloadBytes = selectedPipelineBytes
+                        }
+                    }
+                } ?: return@synchronized null
+            val correlationId = actor.sendSessionReadyRequest(request)
+            synchronized(session) {
+                if (correlationId == null) {
+                    session.maximumPendingPayloadBytes = previousMaximum
+                } else {
+                    session.selectedVideoPipelineBytes = selectedPipelineBytes
+                }
+            }
+            correlationId
+        }
+    }
+
+    /**
+     * Route one coalesced IDR request through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @return Actor correlation ID, or `null` on stale, state, lifecycle, or budget rejection.
+     */
+    private fun requestIdrFromHandle(session: Session): Long? {
         val actor =
             synchronized(this) {
                 if (sessions[session.key] !== session ||
@@ -1270,7 +1534,51 @@ internal class StreamingSessionRuntime(
                     session.actor
                 }
             } ?: return null
-        return actor.sendSessionReadyRequest(request)
+        return actor.requestIdr()
+    }
+
+    /**
+     * Route one proven-fresh IDR request through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @return Actor correlation ID, or `null` on stale, state, lifecycle, or budget rejection.
+     */
+    private fun requestFreshIdrFromHandle(session: Session): Long? {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return null
+        return actor.requestFreshIdr()
+    }
+
+    /**
+     * Route decoder-confirmed repair through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @param frameId Positive protocol-v1 frame identifier accepted by the decoder.
+     * @return Whether the current actor consumed the confirmation.
+     */
+    private fun confirmVideoRecoveryFromHandle(
+        session: Session,
+        frameId: Long,
+    ): Boolean {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return false
+        return actor.confirmVideoRecovery(frameId)
     }
 
     /**
@@ -1440,7 +1748,8 @@ internal class StreamingSessionRuntime(
                     val payloadBytes = callbackPayloadBytes(event)
                     if (session.pendingCallbackEvents >= maximumPendingCallbackEvents ||
                         payloadBytes >
-                        maximumPendingControlBytes - session.pendingControlBytes
+                        session.maximumPendingPayloadBytes -
+                            session.pendingControlBytes
                     ) {
                         MailboxEnqueueResult.OVERFLOW
                     } else {
@@ -1466,10 +1775,10 @@ internal class StreamingSessionRuntime(
                 }
             }
             MailboxEnqueueResult.OVERFLOW -> {
-                clearDiscardedCallback(event)
+                clearUndeliveredCallback(event)
                 failCallbackMailbox(session)
             }
-            MailboxEnqueueResult.TERMINAL -> clearDiscardedCallback(event)
+            MailboxEnqueueResult.TERMINAL -> clearUndeliveredCallback(event)
         }
     }
 
@@ -1668,6 +1977,7 @@ internal class StreamingSessionRuntime(
                 }
             } finally {
                 synchronized(session) {
+                    clearDeliveredCallback(event)
                     releaseCallbackBudget(session, event)
                     if (fatalFailure != null) {
                         clearQueuedCallbacks(session)
@@ -1687,8 +1997,22 @@ internal class StreamingSessionRuntime(
     private fun clearQueuedCallbacks(session: Session) {
         while (session.callbackQueue.isNotEmpty()) {
             val event = session.callbackQueue.removeFirst()
-            clearDiscardedCallback(event)
+            clearUndeliveredCallback(event)
             releaseCallbackBudget(session, event)
+        }
+    }
+
+    /**
+     * Overwrite ephemeral payload bytes after one callback reached the listener.
+     *
+     * <p>Delivered Control data preserves its established immutable-event lifetime. Delivered
+     * Video data is deliberately ephemeral and remains valid only during the listener call.
+     *
+     * @param event Delivered callback event.
+     */
+    private fun clearDeliveredCallback(event: StreamingSessionEvent) {
+        if (event is StreamingSessionEvent.VideoAccessUnit) {
+            event.clearForDiscard()
         }
     }
 
@@ -1697,9 +2021,11 @@ internal class StreamingSessionRuntime(
      *
      * @param event Undelivered callback event.
      */
-    private fun clearDiscardedCallback(event: StreamingSessionEvent) {
-        if (event is StreamingSessionEvent.ControlData) {
-            event.clearForDiscard()
+    private fun clearUndeliveredCallback(event: StreamingSessionEvent) {
+        when (event) {
+            is StreamingSessionEvent.ControlData -> event.clearForDiscard()
+            is StreamingSessionEvent.VideoAccessUnit -> event.clearForDiscard()
+            else -> Unit
         }
     }
 
@@ -1726,14 +2052,14 @@ internal class StreamingSessionRuntime(
     /**
      * Return the retained payload charged to the per-session byte budget.
      *
-     * @param event Candidate state or Control event.
-     * @return Retained Control byte count, or zero for a state transition.
+     * @param event Candidate state, Control, or Video event.
+     * @return Retained payload byte count, or zero for a payload-free event.
      */
     private fun callbackPayloadBytes(event: StreamingSessionEvent): Int =
-        if (event is StreamingSessionEvent.ControlData) {
-            event.size
-        } else {
-            0
+        when (event) {
+            is StreamingSessionEvent.ControlData -> event.size
+            is StreamingSessionEvent.VideoAccessUnit -> event.reservedByteCount
+            else -> 0
         }
 
     companion object {
@@ -1746,11 +2072,19 @@ internal class StreamingSessionRuntime(
         /** Hard validation ceiling for a test- or production-selected event budget. */
         const val MAXIMUM_PENDING_CALLBACK_EVENTS = 1_024
 
-        /** Default queued-plus-executing Control payload budget for one session. */
-        const val DEFAULT_MAXIMUM_PENDING_CONTROL_BYTES = 1024 * 1024
+        /**
+         * Production decoder-aligned hard ceiling for queued-plus-executing Control and Video.
+         */
+        val DEFAULT_MAXIMUM_PENDING_CONTROL_BYTES =
+            VideoReceiveLimits.requiredPipelineBytes(
+                VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+            )
 
         /** Hard validation ceiling for a test- or production-selected payload budget. */
-        const val MAXIMUM_PENDING_CONTROL_BYTES = 16 * 1024 * 1024
+        val MAXIMUM_PENDING_CONTROL_BYTES =
+            VideoReceiveLimits.requiredPipelineBytes(
+                VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
+            )
     }
 }
 

@@ -6,6 +6,8 @@ import com.limelight.nvstream.quic.DisplayCatalogSnapshot;
 import com.limelight.nvstream.quic.HostInfoResponse;
 import com.limelight.nvstream.quic.PairingAdmissionResponse;
 import com.limelight.nvstream.quic.QuicVideoCodec;
+import com.limelight.nvstream.quic.RequestIdrRequest;
+import com.limelight.nvstream.quic.RequestIdrResponse;
 import com.limelight.nvstream.quic.SessionReadyRequest;
 import com.limelight.nvstream.quic.StartSessionRequest;
 import com.limelight.nvstream.quic.StartSessionResponse;
@@ -518,7 +520,8 @@ public final class ProtocolV1Bridge {
                     request.getSessionWireId(),
                     request.getMediaEpoch(),
                     request.getCompleteDatagram(),
-                    request.getVideoShard());
+                    request.getVideoShard(),
+                    request.getMaximumVideoAccessUnitBytes());
             if (encoded == null) {
                 throw new IllegalStateException(
                         "Native protocol-v1 SESSION_READY encoder returned no result");
@@ -527,6 +530,59 @@ public final class ProtocolV1Bridge {
         } finally {
             Arrays.fill(sessionId, (byte) 0);
         }
+    }
+
+    /**
+     * Encode one strict post-READY REQUEST_IDR request.
+     *
+     * <p>The shared native session codec owns every TLV field and the complete preface-free
+     * Control envelope. Active-session ownership and request coalescing are enforced by the
+     * connection actor before this method is called.
+     *
+     * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
+     * @param request Immutable validated Video-repair request.
+     * @return One complete canonical REQUEST_IDR request frame.
+     * @throws IllegalArgumentException If either input or the shared session schema is invalid.
+     */
+    public static byte[] encodePostReadyRequestIdrRequest(
+            long correlationId,
+            RequestIdrRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        byte[] sessionId = request.copySessionId();
+        try {
+            byte[] encoded = nativeEncodePostReadyRequestIdrRequest(
+                    correlationId,
+                    sessionId,
+                    request.getHighestCompleteVideoFrame(),
+                    request.getPreferredRepair().getWireValue());
+            if (encoded == null) {
+                throw new IllegalStateException(
+                        "Native protocol-v1 REQUEST_IDR encoder returned no result");
+            }
+            return encoded;
+        } finally {
+            Arrays.fill(sessionId, (byte) 0);
+        }
+    }
+
+    /**
+     * Decode one strict successful post-READY REQUEST_IDR response.
+     *
+     * @param responseBytes Complete preface-free response frame.
+     * @return Immutable validated Host repair selection including the echoed correlation.
+     * @throws IllegalArgumentException If the frame, envelope, payload, or repair value is invalid.
+     */
+    public static RequestIdrResponse decodePostReadyRequestIdrResponse(
+            byte[] responseBytes) {
+        RequestIdrResponse decoded =
+                nativeDecodePostReadyRequestIdrResponse(responseBytes);
+        if (decoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 REQUEST_IDR decoder returned no result");
+        }
+        return decoded;
     }
 
     /**
@@ -717,7 +773,17 @@ public final class ProtocolV1Bridge {
             long sessionWireId,
             long mediaEpoch,
             int completeDatagram,
-            int videoShard);
+            int videoShard,
+            int maximumVideoAccessUnitBytes);
+
+    private static native byte[] nativeEncodePostReadyRequestIdrRequest(
+            long correlationId,
+            byte[] sessionId,
+            long highestCompleteVideoFrame,
+            int preferredRepair);
+
+    private static native RequestIdrResponse nativeDecodePostReadyRequestIdrResponse(
+            byte[] responseBytes);
 
     private static native byte[] nativeEncodePostReadyControlRequest(
             int messageType,

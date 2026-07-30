@@ -4,6 +4,23 @@ import java.security.MessageDigest
 import java.util.Collections
 
 /**
+ * Canonical protocol-v1 and production-selected complete Video access-unit limits.
+ *
+ * <p>Transport, runtime, negotiation, and decoder defaults alias these constants so the
+ * SESSION_READY claim cannot drift from the receiving pipeline.
+ */
+internal object ProtocolV1VideoAccessUnitLimits {
+    /** Smallest Client-selectable complete Video access-unit ceiling. */
+    const val MINIMUM_BYTES = 64 * 1024
+
+    /** Production Client-selected complete Video access-unit ceiling. */
+    const val DEFAULT_CLIENT_BYTES = 8 * 1024 * 1024
+
+    /** Largest Client-selectable complete Video access-unit ceiling. */
+    const val MAXIMUM_BYTES = 32 * 1024 * 1024
+}
+
+/**
  * Protocol-v1 Video codec registry used by direct-display session negotiation.
  *
  * @property wireValue Exact unsigned protocol registry value.
@@ -427,6 +444,7 @@ class StartSessionResponse(
  * @property mediaEpoch Initial Media Epoch, exactly one.
  * @property completeDatagram Client-selected complete-DATAGRAM limit.
  * @property videoShard Client-selected exact Video coding-shard size.
+ * @property maximumVideoAccessUnitBytes Client-owned complete Video access-unit ceiling.
  * @constructor Validate and defensively retain one standalone SESSION_READY request.
  * @param sessionId Exact nonzero 16-byte Stream Session UUID.
  */
@@ -436,6 +454,7 @@ class SessionReadyRequest(
     val mediaEpoch: Long,
     val completeDatagram: Int,
     val videoShard: Int,
+    val maximumVideoAccessUnitBytes: Int,
 ) {
     private val retainedSessionId = sessionId.clone()
 
@@ -453,6 +472,12 @@ class SessionReadyRequest(
             "mediaEpoch must be the initial epoch"
         }
         requireSessionPacketLimits(completeDatagram, videoShard)
+        require(
+            maximumVideoAccessUnitBytes in
+                MINIMUM_VIDEO_ACCESS_UNIT_BYTES..MAXIMUM_VIDEO_ACCESS_UNIT_BYTES,
+        ) {
+            "maximumVideoAccessUnitBytes is outside the protocol range"
+        }
     }
 
     /**
@@ -481,8 +506,157 @@ class SessionReadyRequest(
         }
     }
 
+    /**
+     * Compare every value that is serialized into SESSION_READY.
+     *
+     * <p>This supports an exact retry after a Host error without reconfiguring the native Media
+     * receiver. A request selecting different packet limits belongs to a new transport session.
+     *
+     * @param other Candidate retry request.
+     * @return Whether both requests encode the same Stream Session and packet selection.
+     */
+    internal fun hasSameWireSelection(other: SessionReadyRequest): Boolean =
+        MessageDigest.isEqual(retainedSessionId, other.retainedSessionId) &&
+            sessionWireId == other.sessionWireId &&
+            mediaEpoch == other.mediaEpoch &&
+            completeDatagram == other.completeDatagram &&
+            videoShard == other.videoShard &&
+            maximumVideoAccessUnitBytes == other.maximumVideoAccessUnitBytes
+
     override fun toString(): String =
-        "SessionReadyRequest(completeDatagram=$completeDatagram, videoShard=$videoShard)"
+        "SessionReadyRequest(completeDatagram=$completeDatagram, videoShard=$videoShard, " +
+            "maximumVideoAccessUnitBytes=$maximumVideoAccessUnitBytes)"
+
+    companion object {
+        /** Smallest protocol-v1 complete Video access-unit ceiling. */
+        const val MINIMUM_VIDEO_ACCESS_UNIT_BYTES =
+            ProtocolV1VideoAccessUnitLimits.MINIMUM_BYTES
+
+        /** Largest protocol-v1 complete Video access-unit ceiling. */
+        const val MAXIMUM_VIDEO_ACCESS_UNIT_BYTES =
+            ProtocolV1VideoAccessUnitLimits.MAXIMUM_BYTES
+    }
+}
+
+/**
+ * Protocol-v1 Video repair registry.
+ *
+ * @property wireValue Exact unsigned protocol registry value.
+ */
+enum class QuicVideoRepair(
+    val wireValue: Int,
+) {
+    /** Request one independently decodable refresh frame. */
+    IDR(1),
+
+    /** Request reference-frame invalidation recovery. */
+    REFERENCE_INVALIDATION(2),
+    ;
+
+    internal companion object {
+        /**
+         * Resolve one decoded protocol registry value.
+         *
+         * @param wireValue Candidate unsigned protocol value.
+         * @return Matching repair mode, or `null` when undefined.
+         */
+        fun fromWireValue(wireValue: Int): QuicVideoRepair? =
+            entries.firstOrNull { it.wireValue == wireValue }
+    }
+}
+
+/**
+ * Immutable REQUEST_IDR request for one active Stream Session.
+ *
+ * <p>The opaque session identifier is retained privately and never rendered by [toString].
+ *
+ * @property highestCompleteVideoFrame Zero when no decoder-accepted frame is claimed, otherwise
+ * the latest positive protocol-v1 Video frame identifier.
+ * @property preferredRepair Client-preferred repair operation.
+ * @constructor Validate and defensively retain one REQUEST_IDR request.
+ * @param sessionId Exact nonzero 16-byte Stream Session UUID.
+ */
+class RequestIdrRequest(
+    sessionId: ByteArray,
+    val highestCompleteVideoFrame: Long,
+    val preferredRepair: QuicVideoRepair,
+) {
+    private val retainedSessionId = sessionId.clone()
+
+    init {
+        require(
+            retainedSessionId.size == StartSessionResponse.SESSION_ID_BYTES &&
+                retainedSessionId.any { it != 0.toByte() },
+        ) {
+            "sessionId must be a nonzero ${StartSessionResponse.SESSION_ID_BYTES}-byte value"
+        }
+        require(highestCompleteVideoFrame in 0..MAXIMUM_VIDEO_FRAME_ID) {
+            "highestCompleteVideoFrame must be zero or a positive 31-bit value"
+        }
+    }
+
+    /**
+     * Copy the opaque Stream Session UUID.
+     *
+     * @return Independently owned exact 16-byte session ID.
+     */
+    fun copySessionId(): ByteArray = retainedSessionId.clone()
+
+    /**
+     * Test whether this repair names the exact ready Stream Session.
+     *
+     * @param ready Active immutable SESSION_READY selection.
+     * @return Whether both opaque session identifiers are equal.
+     */
+    internal fun matches(ready: SessionReadyRequest): Boolean {
+        val readySessionId = ready.copySessionId()
+        return try {
+            MessageDigest.isEqual(retainedSessionId, readySessionId)
+        } finally {
+            readySessionId.fill(0)
+        }
+    }
+
+    override fun toString(): String =
+        "RequestIdrRequest(highestCompleteVideoFrame=$highestCompleteVideoFrame, " +
+            "preferredRepair=$preferredRepair)"
+
+    companion object {
+        /** Largest positive protocol-v1 Video frame identifier. */
+        const val MAXIMUM_VIDEO_FRAME_ID = Int.MAX_VALUE.toLong()
+    }
+}
+
+/**
+ * Immutable successful REQUEST_IDR response.
+ *
+ * @property correlationId Echoed positive post-admission Client request correlation.
+ * @property selectedRepair Host-selected repair operation.
+ */
+class RequestIdrResponse(
+    val correlationId: Long,
+    val selectedRepair: QuicVideoRepair,
+) {
+    /**
+     * Construct a decoded response from one strict native registry value.
+     *
+     * @param selectedRepairWireValue Defined Video repair registry value.
+     */
+    internal constructor(
+        correlationId: Long,
+        selectedRepairWireValue: Int,
+    ) : this(
+        correlationId,
+        requireNotNull(QuicVideoRepair.fromWireValue(selectedRepairWireValue)) {
+            "selectedRepair is undefined"
+        },
+    )
+
+    init {
+        require(correlationId >= StartSessionResponse.FIRST_POST_READY_CORRELATION_ID) {
+            "correlationId must be greater than reserved IDs 1 and 2"
+        }
+    }
 }
 
 /**
