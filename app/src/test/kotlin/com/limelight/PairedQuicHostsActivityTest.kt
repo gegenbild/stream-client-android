@@ -10,6 +10,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -17,6 +18,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.Shadows.shadowOf
 
 /**
  * Exercises the paired QUIC Host Activity's explicit Display-selection boundary.
@@ -134,6 +136,37 @@ class PairedQuicHostsActivityTest {
             assertTrue((choices.getChildAt(0) as Button).text.contains("Desktop"))
             assertTrue((choices.getChildAt(0) as Button).text.startsWith("Screen 1:"))
             assertFalse((choices.getChildAt(0) as Button).text.contains("Selected"))
+
+            assertTrue(row.performClick())
+            assertNull(shadowOf(activity).nextStartedActivity)
+
+            var capturedHostId: String? = null
+            var capturedDisplayId = ByteArray(0)
+            activity.streamLaunchPreparer = { hostId, displayId ->
+                capturedHostId = hostId
+                capturedDisplayId = displayId.clone()
+                DirectDisplayLaunchTarget(hostId, displayId, 7)
+            }
+            assertTrue((choices.getChildAt(0) as Button).performClick())
+
+            assertEquals(
+                "01020304-0506-0708-090a-0b0c0d0e0f10",
+                capturedHostId,
+            )
+            assertEquals(1, capturedDisplayId.last().toInt())
+            val launched = shadowOf(activity).nextStartedActivity
+            assertEquals(
+                DirectDisplayStreamActivity::class.java.name,
+                launched.component?.className,
+            )
+            assertEquals(3, requireNotNull(launched.extras).keySet().size)
+            val launchTarget =
+                requireNotNull(
+                    DirectDisplayStreamActivity.decodeLaunchTarget(launched),
+                )
+            assertEquals(capturedHostId, launchTarget.hostId)
+            assertEquals(7L, launchTarget.catalogRevision)
+            assertEquals(1, launchTarget.copyDisplayId().last().toInt())
         } finally {
             controller.pause().stop().destroy()
             val application =
@@ -196,7 +229,6 @@ class PairedQuicHostsActivityTest {
                             displayCatalogCorrelationId = 42,
                             displayCatalogRevision = 7,
                             displays = displays,
-                            selectedDisplay = displays.last(),
                         ),
                     ),
                     loadFailed = false,
@@ -210,10 +242,10 @@ class PairedQuicHostsActivityTest {
             val choices =
                 row.findViewById<LinearLayout>(
                     R.id.paired_quic_host_display_choices,
-                )
+            )
             assertEquals(32, choices.childCount)
             assertFalse((choices.getChildAt(0) as Button).text.contains("Selected"))
-            assertTrue((choices.getChildAt(31) as Button).text.startsWith("Selected"))
+            assertFalse((choices.getChildAt(31) as Button).text.contains("Selected"))
         } finally {
             controller.pause().stop().destroy()
             val application =

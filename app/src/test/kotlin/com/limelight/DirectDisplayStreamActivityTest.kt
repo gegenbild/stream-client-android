@@ -1,0 +1,153 @@
+package com.limelight
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import androidx.test.core.app.ApplicationProvider
+import com.limelight.nvstream.quic.QuicDisplayTarget
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
+
+/**
+ * Exercises the internal direct-stream Activity's minimal exact-selection boundary.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33])
+class DirectDisplayStreamActivityTest {
+    /**
+     * Verifies the explicit Intent carries exactly Host ID, Display ID, and catalog revision.
+     */
+    @Test
+    fun intentCarriesOnlyCanonicalSelectionIdentity() {
+        assumeTrue(BuildConfig.QUIC_TRANSPORT)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val target =
+            DirectDisplayLaunchTarget(
+                HOST_ID_TEXT,
+                DISPLAY_ID,
+                CATALOG_REVISION,
+            )
+
+        val intent = DirectDisplayStreamActivity.createIntent(context, target)
+
+        assertEquals(
+            DirectDisplayStreamActivity::class.java.name,
+            intent.component?.className,
+        )
+        assertEquals(3, requireNotNull(intent.extras).keySet().size)
+        val decoded =
+            requireNotNull(
+                DirectDisplayStreamActivity.decodeLaunchTarget(intent),
+            )
+        assertEquals(HOST_ID_TEXT, decoded.hostId)
+        assertEquals(CATALOG_REVISION, decoded.catalogRevision)
+        assertArrayEquals(DISPLAY_ID, decoded.copyDisplayId())
+        assertArrayEquals(
+            DISPLAY_ID,
+            requireNotNull(
+                DirectDisplayStreamActivity.decodeLaunchTarget(intent),
+            ).copyDisplayId(),
+        )
+    }
+
+    /**
+     * Verifies missing or malformed fields fail without choosing any alternative screen.
+     */
+    @Test
+    fun malformedIntentNeverCreatesFallbackTarget() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertNull(
+            DirectDisplayStreamActivity.decodeLaunchTarget(
+                Intent(context, DirectDisplayStreamActivity::class.java),
+            ),
+        )
+
+        val zeroDisplayIntent =
+            DirectDisplayStreamActivity
+                .createIntent(
+                    context,
+                    DirectDisplayLaunchTarget(
+                        HOST_ID_TEXT,
+                        DISPLAY_ID,
+                        CATALOG_REVISION,
+                    ),
+                ).also {
+                    val displayKey =
+                        requireNotNull(it.extras)
+                            .keySet()
+                            .first { key -> it.getByteArrayExtra(key) != null }
+                    it.putExtra(
+                        displayKey,
+                        ByteArray(QuicDisplayTarget.DISPLAY_ID_BYTES),
+                    )
+                }
+        assertNull(
+            DirectDisplayStreamActivity.decodeLaunchTarget(zeroDisplayIntent),
+        )
+    }
+
+    /**
+     * Verifies an invalid Activity handoff informs the user and finishes immediately.
+     */
+    @Test
+    fun invalidHandoffFinishesWithVisibleMessage() {
+        assumeTrue(BuildConfig.QUIC_TRANSPORT)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    DirectDisplayStreamActivity::class.java,
+                    Intent(context, DirectDisplayStreamActivity::class.java),
+                ).create()
+        try {
+            val activity = controller.get()
+
+            assertTrue(activity.isFinishing)
+            assertEquals(
+                context.getString(R.string.direct_display_stream_invalid_selection),
+                ShadowToast.getTextOfLatestToast(),
+            )
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    /**
+     * Verifies the stream shell remains internal-only in the QUIC flavor.
+     */
+    @Test
+    fun manifestKeepsDirectStreamInternal() {
+        assumeTrue(BuildConfig.QUIC_TRANSPORT)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val info =
+            context.packageManager.getActivityInfo(
+                ComponentName(context, DirectDisplayStreamActivity::class.java),
+                0,
+            )
+
+        assertFalse(info.exported)
+        assertEquals(
+            context.getString(R.string.direct_display_stream_title),
+            info.loadLabel(context.packageManager).toString(),
+        )
+    }
+
+    private companion object {
+        const val HOST_ID_TEXT = "01020304-0506-0708-090a-0b0c0d0e0f10"
+        val DISPLAY_ID =
+            ByteArray(QuicDisplayTarget.DISPLAY_ID_BYTES).also {
+                it[0] = 1
+            }
+        const val CATALOG_REVISION = 9L
+    }
+}

@@ -6,6 +6,8 @@ import com.limelight.nvstream.quic.HostInfoResponse
 import com.limelight.nvstream.quic.HostSecurityBinding
 import com.limelight.nvstream.quic.PairedHostEndpoint
 import com.limelight.nvstream.quic.QuicDisplayTarget
+import com.limelight.nvstream.quic.SessionReadyRequest
+import com.limelight.nvstream.quic.StartSessionRequest
 import com.limelight.nvstream.quic.StreamingConnectionFailure
 import com.limelight.nvstream.quic.StreamingSessionEvent
 import com.limelight.nvstream.quic.StreamingSessionHandle
@@ -223,7 +225,7 @@ class PairedQuicHostsControllerTest {
 
     /**
      * Verifies authentication requests the Display Catalog, never defaults to a Desktop label,
-     * and selects only the exact opaque Display ID chosen by the user.
+     * and hands off only the exact opaque Display ID chosen by the user.
      */
     @Test
     fun authenticatedHostRequiresOpaqueDisplaySelection() {
@@ -243,7 +245,6 @@ class PairedQuicHostsControllerTest {
             assertEquals(1, handle.displayCatalogSendCalls.get())
             assertEquals(42L, host.displayCatalogCorrelationId)
             assertTrue(host.displays.isEmpty())
-            assertNull(host.selectedDisplay)
             assertEquals(0, handle.appListSendCalls.get())
 
             val first = display(1, "Desktop", primary = true)
@@ -260,26 +261,52 @@ class PairedQuicHostsControllerTest {
             assertEquals(PairedQuicDisplayCatalogState.COMPLETE, host.displayCatalogState)
             assertEquals(9L, host.displayCatalogRevision)
             assertEquals(2, host.displays.size)
-            assertNull(host.selectedDisplay)
-            assertFalse(controller.selectDisplay(HOST_ID_TEXT, "Desktop".toByteArray()))
-            assertNull(controller.model.hosts.single().selectedDisplay)
-
-            val chosenId = second.copyDisplayId()
-            assertTrue(controller.selectDisplay(HOST_ID_TEXT, chosenId))
-            chosenId.fill(0)
-
-            host = controller.model.hosts.single()
-            assertArrayEquals(
-                second.copyDisplayId(),
-                requireNotNull(host.selectedDisplay).copyDisplayId(),
-            )
-            assertArrayEquals(first.copyDisplayId(), host.displays.first().copyDisplayId())
-            assertFalse(controller.selectDisplay(HOST_ID_TEXT, ByteArray(16) { 0x7f }))
-            assertArrayEquals(
-                second.copyDisplayId(),
-                requireNotNull(controller.model.hosts.single().selectedDisplay).copyDisplayId(),
+            assertNull(
+                controller.prepareStreamLaunch(
+                    HOST_ID_TEXT,
+                    "Desktop".toByteArray(),
+                ),
             )
             assertEquals(0, handle.closeCalls.get())
+            assertNull(
+                controller.prepareStreamLaunch(
+                    HOST_ID_TEXT,
+                    ByteArray(QuicDisplayTarget.DISPLAY_ID_BYTES) { 0x7f },
+                ),
+            )
+            assertEquals(0, handle.closeCalls.get())
+
+            val chosenId = second.copyDisplayId()
+            val target =
+                requireNotNull(
+                    controller.prepareStreamLaunch(
+                        HOST_ID_TEXT,
+                        chosenId,
+                    ),
+                )
+            chosenId.fill(0)
+
+            assertEquals(HOST_ID_TEXT, target.hostId)
+            assertEquals(9L, target.catalogRevision)
+            assertArrayEquals(second.copyDisplayId(), target.copyDisplayId())
+            assertArrayEquals(HOST_ID, target.copyHostId())
+            assertFalse(target.toString().contains(second.copyDisplayId().contentToString()))
+            assertArrayEquals(first.copyDisplayId(), host.displays.first().copyDisplayId())
+            assertEquals(1, handle.closeCalls.get())
+            assertNull(
+                controller.prepareStreamLaunch(
+                    HOST_ID_TEXT,
+                    second.copyDisplayId(),
+                ),
+            )
+            gateway.emit(
+                StreamingSessionState.FAILED,
+                StreamingConnectionFailure.HANDSHAKE_FAILED,
+            )
+            assertEquals(
+                PairedQuicHostConnectionState.READY,
+                controller.model.hosts.single().connectionState,
+            )
         } finally {
             controller.close()
         }
@@ -312,8 +339,7 @@ class PairedQuicHostsControllerTest {
             )
             assertEquals(0, handle.displayCatalogSendCalls.get())
             assertTrue(host.displays.isEmpty())
-            assertNull(host.selectedDisplay)
-            assertFalse(controller.selectDisplay(HOST_ID_TEXT, displayId(1)))
+            assertNull(controller.prepareStreamLaunch(HOST_ID_TEXT, displayId(1)))
         } finally {
             controller.close()
         }
@@ -728,6 +754,10 @@ class PairedQuicHostsControllerTest {
             displayCatalogSendCalls.incrementAndGet()
             return displayCatalogCorrelationId
         }
+
+        override fun sendStartSessionRequest(request: StartSessionRequest): Long? = null
+
+        override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = null
 
         override fun sendPingResponse(
             correlationId: Long,

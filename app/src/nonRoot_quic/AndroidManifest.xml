@@ -37,5 +37,11 @@
             android:exported="false"
             android:label="@string/paired_quic_hosts_title"
             android:resizeableActivity="true" />
+
+        <activity
+            android:name=".DirectDisplayStreamActivity"
+            android:exported="false"
+            android:label="@string/direct_display_stream_title"
+            android:resizeableActivity="true" />
     </application>
 </manifest>

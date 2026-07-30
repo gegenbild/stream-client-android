@@ -159,7 +159,6 @@ internal enum class PairedQuicHostFailure {
  * @property displayCatalogFailureStatus Defined Host failure status when the request failed.
  * @property displayCatalogRevision Nonzero opaque revision of [displays], or `null`.
  * @property displays Last fully validated Host Display snapshot.
- * @property selectedDisplay Exact user-selected Display from [displays], or `null`.
  */
 internal data class PairedQuicHostModel(
     val hostId: String,
@@ -181,7 +180,6 @@ internal data class PairedQuicHostModel(
     val displayCatalogFailureStatus: ProtocolV1FailureStatus? = null,
     val displayCatalogRevision: Long? = null,
     val displays: List<QuicDisplayTarget> = emptyList(),
-    val selectedDisplay: QuicDisplayTarget? = null,
 )
 
 /**
@@ -535,7 +533,6 @@ internal class PairedQuicHostsController(
                     displayCatalogFailureStatus = null,
                     displayCatalogRevision = null,
                     displays = emptyList(),
-                    selectedDisplay = null,
                 )
             start = Start(entry, entry.attempt, entry.hostId.clone())
             startingModel = rebuildModelLocked(loadFailed = false)
@@ -561,34 +558,46 @@ internal class PairedQuicHostsController(
     }
 
     /**
-     * Select one exact Display from the current authenticated snapshot.
+     * Atomically hand one exact Display to a new direct-stream owner.
      *
-     * <p>Labels are never compared. The opaque ID must match a record in the exact current
-     * catalog; a stale, unknown, loading, or disconnected selection is rejected without changing
-     * the model.
+     * <p>The current row must still be READY with a complete nonzero-revision catalog, and the
+     * supplied opaque ID must exactly match a record in that snapshot. Under [lock], this method
+     * copies only the canonical Host ID, opaque Display ID, and revision, detaches the picker
+     * handle, and invalidates its callback attempt. It then synchronously closes the detached
+     * handle before returning, so a destination Activity may reconnect without racing this
+     * picker's Host reservation even if its `onStart()` precedes this Activity's `onStop()`.
+     *
+     * <p>Labels, primary flags, ordinals, geometry, routes, and credentials never enter the
+     * returned handoff and can never act as a fallback selector.
      *
      * @param hostId Canonical Host UUID from [PairedQuicHostModel.hostId].
-     * @param displayId Exact opaque 16-byte ID copied from [QuicDisplayTarget.copyDisplayId].
-     * @return Whether the current snapshot accepted and published the selection.
+     * @param displayId Exact opaque ID copied from [QuicDisplayTarget.copyDisplayId].
+     * @return Minimal launch target after synchronous picker-handle close, or `null` when stale.
      */
-    fun selectDisplay(
+    fun prepareStreamLaunch(
         hostId: String,
         displayId: ByteArray,
-    ): Boolean {
-        val published: PairedQuicHostsModel
+    ): DirectDisplayLaunchTarget? {
+        val detached: StreamingSessionHandle?
+        val launchTarget: DirectDisplayLaunchTarget
         synchronized(lock) {
-            if (closed) {
-                return false
-            }
-            val entry = entries[hostId] ?: return false
-            if (entry.model.connectionState != PairedQuicHostConnectionState.READY ||
-                entry.model.displayCatalogState !=
-                PairedQuicDisplayCatalogState.COMPLETE ||
-                entry.model.displayCatalogRevision == null
+            if (closed ||
+                displayId.size != QuicDisplayTarget.DISPLAY_ID_BYTES
             ) {
-                return false
+                return null
             }
-            val selected =
+            val entry = entries[hostId] ?: return null
+            val revision = entry.model.displayCatalogRevision
+            if (entry.model.connectionState != PairedQuicHostConnectionState.READY ||
+                entry.model.displayCatalogState != PairedQuicDisplayCatalogState.COMPLETE ||
+                revision == null ||
+                revision == 0L ||
+                entry.handle == null ||
+                entry.readyGeneration == null
+            ) {
+                return null
+            }
+            val exactDisplay =
                 entry.model.displays.firstOrNull { display ->
                     val candidateId = display.copyDisplayId()
                     try {
@@ -596,12 +605,30 @@ internal class PairedQuicHostsController(
                     } finally {
                         Arrays.fill(candidateId, 0.toByte())
                     }
-                } ?: return false
-            entry.model = entry.model.copy(selectedDisplay = selected)
-            published = rebuildModelLocked(loadFailed = false)
+                } ?: return null
+            val exactDisplayId = exactDisplay.copyDisplayId()
+            launchTarget =
+                try {
+                    DirectDisplayLaunchTarget(
+                        entry.model.hostId,
+                        exactDisplayId,
+                        revision,
+                    )
+                } finally {
+                    Arrays.fill(exactDisplayId, 0.toByte())
+                }
+            detached = entry.handle
+            entry.handle = null
+            entry.attempt = nextAttempt++
+            entry.hostInfoAttempted = false
+            entry.readyGeneration = null
+            entry.deferredHostInfo = null
+            entry.deferredHostPings.clear()
+            clearAppListProgressLocked(entry)
+            clearDisplayCatalogProgressLocked(entry)
         }
-        onModelChanged(published)
-        return true
+        closeHandle(detached)
+        return launchTarget
     }
 
     /**
@@ -712,7 +739,6 @@ internal class PairedQuicHostsController(
                                         displayCatalogFailureStatus = null,
                                         displayCatalogRevision = null,
                                         displays = emptyList(),
-                                        selectedDisplay = null,
                                     )
                             }
 
@@ -741,7 +767,6 @@ internal class PairedQuicHostsController(
                                         displayCatalogFailureStatus = null,
                                         displayCatalogRevision = null,
                                         displays = emptyList(),
-                                        selectedDisplay = null,
                                     )
                             }
                         }
@@ -798,6 +823,12 @@ internal class PairedQuicHostsController(
             is StreamingSessionEvent.ControlData -> {
                 Unit
             }
+
+            is StreamingSessionEvent.StartSessionSucceeded,
+            is StreamingSessionEvent.StartSessionRequestFailed,
+            is StreamingSessionEvent.SessionReadySucceeded,
+            is StreamingSessionEvent.SessionReadyRequestFailed,
+            -> Unit
         }
     }
 
@@ -992,7 +1023,6 @@ internal class PairedQuicHostsController(
                     displayCatalogFailureStatus = null,
                     displayCatalogRevision = null,
                     displays = emptyList(),
-                    selectedDisplay = null,
                 )
             return null
         }
@@ -1013,7 +1043,6 @@ internal class PairedQuicHostsController(
                 displayCatalogFailureStatus = null,
                 displayCatalogRevision = null,
                 displays = emptyList(),
-                selectedDisplay = null,
             )
         return DisplayCatalogRequest(entry, attempt, handle, generation)
     }
@@ -1768,7 +1797,6 @@ internal class PairedQuicHostsController(
                 displayCatalogFailureStatus = null,
                 displayCatalogRevision = null,
                 displays = emptyList(),
-                selectedDisplay = null,
             )
         return handle
     }
@@ -1860,7 +1888,6 @@ internal class PairedQuicHostsController(
                         displayCatalogFailureStatus = null,
                         displayCatalogRevision = null,
                         displays = emptyList(),
-                        selectedDisplay = null,
                     )
             }
         }

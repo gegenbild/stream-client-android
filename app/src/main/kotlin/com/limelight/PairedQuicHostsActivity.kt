@@ -28,6 +28,15 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     private var controller: PairedQuicHostsController? = null
 
     /**
+     * Narrow launch seam replaced by tests without exposing runtime or credential state.
+     *
+     * <p>The production callback atomically detaches and closes the picker connection before
+     * returning a minimal launch target.
+     */
+    internal var streamLaunchPreparer:
+        ((String, ByteArray) -> DirectDisplayLaunchTarget?)? = null
+
+    /**
      * Inflate the paired Host directory and attach the application-owned QUIC runtime.
      *
      * @param savedInstanceState Framework state bundle.
@@ -55,6 +64,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
             ) { model ->
                 publishModel(model)
             }
+        streamLaunchPreparer = controller?.let { owner -> owner::prepareStreamLaunch }
         refreshButton.setOnClickListener {
             controller?.refresh()
         }
@@ -82,6 +92,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     override fun onDestroy() {
         controller?.close()
         controller = null
+        streamLaunchPreparer = null
         super.onDestroy()
     }
 
@@ -302,18 +313,10 @@ class PairedQuicHostsActivity : AppCompatActivity() {
             }
 
             PairedQuicDisplayCatalogState.COMPLETE -> {
-                val selected = host.selectedDisplay
-                if (selected == null) {
-                    getString(
-                        R.string.paired_quic_hosts_displays_choose,
-                        host.displays.size,
-                    )
-                } else {
-                    getString(
-                        R.string.paired_quic_hosts_displays_selected,
-                        selected.label,
-                    )
-                }
+                getString(
+                    R.string.paired_quic_hosts_displays_choose,
+                    host.displays.size,
+                )
             }
 
             PairedQuicDisplayCatalogState.FAILED -> {
@@ -348,13 +351,24 @@ class PairedQuicHostsActivity : AppCompatActivity() {
             button.text =
                 displayChoiceText(
                     display,
-                    display == host.selectedDisplay,
                     index + 1,
                 )
             button.setOnClickListener {
                 val displayId = display.copyDisplayId()
                 try {
-                    controller?.selectDisplay(host.hostId, displayId)
+                    val target =
+                        streamLaunchPreparer?.invoke(
+                            host.hostId,
+                            displayId,
+                        )
+                    if (target != null) {
+                        startActivity(
+                            DirectDisplayStreamActivity.createIntent(
+                                this,
+                                target,
+                            ),
+                        )
+                    }
                 } finally {
                     Arrays.fill(displayId, 0.toByte())
                 }
@@ -367,13 +381,11 @@ class PairedQuicHostsActivity : AppCompatActivity() {
      * Format one Display choice without exposing its opaque ID.
      *
      * @param display Validated Display record.
-     * @param selected Whether this exact record is selected.
      * @param ordinal One-based position in the immutable catalog snapshot.
      * @return Localized button label.
      */
     private fun displayChoiceText(
         display: QuicDisplayTarget,
-        selected: Boolean,
         ordinal: Int,
     ): String {
         val metadataDetail =
@@ -397,11 +409,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
                 ordinal,
                 metadataDetail,
             )
-        return if (selected) {
-            getString(R.string.paired_quic_hosts_display_selected_button, detail)
-        } else {
-            detail
-        }
+        return detail
     }
 
     /**
