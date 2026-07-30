@@ -9,10 +9,17 @@ import static org.junit.Assert.fail;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 
+import com.limelight.nvstream.quic.AcceptedVideoConfiguration;
 import com.limelight.nvstream.quic.AppListPage;
 import com.limelight.nvstream.quic.HostInfoResponse;
 import com.limelight.nvstream.quic.HostSecurityBinding;
 import com.limelight.nvstream.quic.QuicApplication;
+import com.limelight.nvstream.quic.QuicVideoChroma;
+import com.limelight.nvstream.quic.QuicVideoCodec;
+import com.limelight.nvstream.quic.QuicVideoDynamicRange;
+import com.limelight.nvstream.quic.SessionReadyRequest;
+import com.limelight.nvstream.quic.StartSessionRequest;
+import com.limelight.nvstream.quic.StartSessionResponse;
 import com.limelight.nvstream.quic.StreamingAdmissionResponse;
 
 import org.junit.Test;
@@ -36,9 +43,6 @@ public final class ProtocolV1BridgeInstrumentedTest {
             ProtocolV1Bridge.MESSAGE_STOP_APPLICATION,
             ProtocolV1Bridge.MESSAGE_ATTACH_APPLICATION,
             ProtocolV1Bridge.MESSAGE_DETACH_APPLICATION,
-            ProtocolV1Bridge.MESSAGE_START_SESSION,
-            ProtocolV1Bridge.MESSAGE_SESSION_READY,
-            ProtocolV1Bridge.MESSAGE_STOP_SESSION,
             ProtocolV1Bridge.MESSAGE_MEDIA_EPOCH_READY,
             ProtocolV1Bridge.MESSAGE_REQUEST_IDR,
     };
@@ -50,6 +54,9 @@ public final class ProtocolV1BridgeInstrumentedTest {
             0x0004,
             0x0100,
             ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
+            ProtocolV1Bridge.MESSAGE_START_SESSION,
+            ProtocolV1Bridge.MESSAGE_SESSION_READY,
+            ProtocolV1Bridge.MESSAGE_STOP_SESSION,
             0x0302,
             0x0323,
             0x0330,
@@ -505,6 +512,180 @@ public final class ProtocolV1BridgeInstrumentedTest {
                                 0,
                                 3,
                                 tlv(2, new byte[16]))));
+    }
+
+    /**
+     * Verifies strict START_SESSION and SESSION_READY requests are encoded entirely by the shared
+     * native session codec and cannot be supplied as generic caller-authored TLV payloads.
+     */
+    @Test
+    public void directSessionRequestEncodingIsCanonical() {
+        byte[] displayId = {
+                0x01, 0x02, 0x03, 0x04,
+                0x05, 0x06, 0x07, 0x08,
+                0x09, 0x0a, 0x0b, 0x0c,
+                0x0d, 0x0e, 0x0f, 0x10,
+        };
+        StartSessionRequest startRequest = new StartSessionRequest(
+                displayId,
+                0x0102030405060708L,
+                1920,
+                1080,
+                60000,
+                1001,
+                20000,
+                Arrays.asList(QuicVideoCodec.H264),
+                QuicVideoDynamicRange.SDR,
+                QuicVideoChroma.YUV420);
+        Arrays.fill(displayId, (byte) 0);
+        byte[] startPayload = ByteBuffer.allocate(124)
+                .put(tlv(1, new byte[]{
+                        0x01, 0x02, 0x03, 0x04,
+                        0x05, 0x06, 0x07, 0x08,
+                        0x09, 0x0a, 0x0b, 0x0c,
+                        0x0d, 0x0e, 0x0f, 0x10,
+                }))
+                .put(tlv(2, scalarLong(0x0102030405060708L)))
+                .put(tlv(3, scalarShort(1920)))
+                .put(tlv(4, scalarShort(1080)))
+                .put(tlv(5, scalarInt(60000)))
+                .put(tlv(6, scalarInt(1001)))
+                .put(tlv(7, scalarInt(20000)))
+                .put(tlvWithFlags(8, 1, scalarShort(QuicVideoCodec.H264.getWireValue())))
+                .put(tlv(9, new byte[]{(byte) QuicVideoDynamicRange.SDR.getWireValue()}))
+                .put(tlv(10, new byte[]{(byte) QuicVideoChroma.YUV420.getWireValue()}))
+                .array();
+        assertArrayEquals(
+                controlFrame(
+                        ProtocolV1Bridge.MESSAGE_START_SESSION,
+                        0,
+                        0,
+                        3,
+                        startPayload),
+                ProtocolV1Bridge.encodePostReadyStartSessionRequest(3, startRequest));
+
+        byte[] sessionId = {
+                0x10, 0x0f, 0x0e, 0x0d,
+                0x0c, 0x0b, 0x0a, 0x09,
+                0x08, 0x07, 0x06, 0x05,
+                0x04, 0x03, 0x02, 0x01,
+        };
+        SessionReadyRequest readyRequest =
+                new SessionReadyRequest(sessionId, 0x11223344L, 1, 1200, 1152);
+        Arrays.fill(sessionId, (byte) 0);
+        byte[] readyPayload = ByteBuffer.allocate(68)
+                .put(tlv(1, new byte[]{
+                        0x10, 0x0f, 0x0e, 0x0d,
+                        0x0c, 0x0b, 0x0a, 0x09,
+                        0x08, 0x07, 0x06, 0x05,
+                        0x04, 0x03, 0x02, 0x01,
+                }))
+                .put(tlv(2, scalarInt(0x11223344)))
+                .put(tlv(3, scalarInt(1)))
+                .put(tlv(4, scalarShort(1200)))
+                .put(tlv(5, scalarShort(1152)))
+                .array();
+        assertArrayEquals(
+                controlFrame(
+                        ProtocolV1Bridge.MESSAGE_SESSION_READY,
+                        0,
+                        0,
+                        4,
+                        readyPayload),
+                ProtocolV1Bridge.encodePostReadySessionReadyRequest(4, readyRequest));
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyStartSessionRequest(2, startRequest));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadySessionReadyRequest(2, readyRequest));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyStartSessionRequest(3, null));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadySessionReadyRequest(3, null));
+    }
+
+    /**
+     * Verifies a complete successful START_SESSION response is decoded through the shared native
+     * session codec into immutable typed values and malformed envelopes fail closed.
+     */
+    @Test
+    public void startSessionResponseDecodeIsStrict() {
+        byte[] sessionId = {
+                0x10, 0x0f, 0x0e, 0x0d,
+                0x0c, 0x0b, 0x0a, 0x09,
+                0x08, 0x07, 0x06, 0x05,
+                0x04, 0x03, 0x02, 0x01,
+        };
+        byte[] acceptedVideo = ByteBuffer.allocate(142)
+                .put(tlv(1, scalarShort(QuicVideoCodec.H264.getWireValue())))
+                .put(tlv(2, scalarShort(100)))
+                .put(tlv(3, new byte[]{8}))
+                .put(tlv(4, new byte[]{(byte) QuicVideoChroma.YUV420.getWireValue()}))
+                .put(tlv(5, new byte[]{(byte) QuicVideoDynamicRange.SDR.getWireValue()}))
+                .put(tlv(6, scalarShort(1920)))
+                .put(tlv(7, scalarShort(1080)))
+                .put(tlv(8, scalarInt(60000)))
+                .put(tlv(9, scalarInt(1001)))
+                .put(tlv(10, scalarInt(15000)))
+                .put(tlv(11, new byte[]{5}))
+                .put(tlv(12, scalarInt(1)))
+                .put(tlv(13, new byte[]{0}))
+                .put(tlv(14, new byte[]{40}))
+                .array();
+        byte[] payload = ByteBuffer.allocate(218)
+                .put(tlv(1, sessionId))
+                .put(tlv(2, scalarInt(0x11223344)))
+                .put(tlv(3, scalarInt(1)))
+                .put(tlv(4, scalarShort(1200)))
+                .put(tlv(5, scalarShort(1152)))
+                .put(tlv(6, acceptedVideo))
+                .array();
+        byte[] frame = controlFrame(
+                ProtocolV1Bridge.MESSAGE_START_SESSION,
+                1,
+                0,
+                9,
+                payload);
+
+        StartSessionResponse response =
+                ProtocolV1Bridge.decodePostReadyStartSessionResponse(frame);
+        assertEquals(9, response.getCorrelationId());
+        assertArrayEquals(sessionId, response.copySessionId());
+        assertEquals(0x11223344L, response.getSessionWireId());
+        assertEquals(1, response.getMediaEpoch());
+        assertEquals(1200, response.getMaximumCompleteDatagram());
+        assertEquals(1152, response.getMaximumVideoShard());
+        AcceptedVideoConfiguration video = response.getVideo();
+        assertEquals(QuicVideoCodec.H264, video.getCodec());
+        assertEquals(100, video.getProfile());
+        assertEquals(8, video.getBitDepth());
+        assertEquals(60000, video.getFrameRateNumerator());
+        assertEquals(1001, video.getFrameRateDenominator());
+        assertEquals(15000, video.getBitrateKbps());
+        assertEquals(5, video.getInitialFecPercentage());
+        assertEquals(40, video.getMaximumFecPercentage());
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyStartSessionResponse(null));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyStartSessionResponse(
+                        Arrays.copyOf(frame, frame.length - 1)));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyStartSessionResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_SESSION_READY,
+                                1,
+                                0,
+                                9,
+                                payload)));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyStartSessionResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_START_SESSION,
+                                1,
+                                0,
+                                2,
+                                payload)));
     }
 
     private static byte[] maximumCanonicalPayload(int payloadSize) {

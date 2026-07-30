@@ -228,6 +228,70 @@ sealed class StreamingSessionEvent {
     ) : StreamingSessionEvent()
 
     /**
+     * Strict successful START_SESSION response for one current READY generation.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property request Exact opaque Display selection and catalog revision sent to the Host.
+     * @property response Immutable correlated Host session proposal.
+     */
+    class StartSessionSucceeded(
+        val hostId: String,
+        val generation: Long,
+        val request: StartSessionRequest,
+        val response: StartSessionResponse,
+    ) : StreamingSessionEvent()
+
+    /**
+     * Canonical empty non-success response to one current START_SESSION request.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property request Exact opaque Display selection and catalog revision sent to the Host.
+     * @property correlationId Exact failed Client request correlation.
+     * @property status Defined protocol-v1 failure status.
+     */
+    class StartSessionRequestFailed(
+        val hostId: String,
+        val generation: Long,
+        val request: StartSessionRequest,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingSessionEvent()
+
+    /**
+     * Strict successful empty SESSION_READY response for one current READY generation.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property request Exact session identifiers and packet limits accepted by the Host.
+     * @property correlationId Exact successful Client request correlation.
+     */
+    class SessionReadySucceeded(
+        val hostId: String,
+        val generation: Long,
+        val request: SessionReadyRequest,
+        val correlationId: Long,
+    ) : StreamingSessionEvent()
+
+    /**
+     * Canonical empty non-success response to one current SESSION_READY request.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property request Exact session identifiers and packet limits rejected by the Host.
+     * @property correlationId Exact failed Client request correlation.
+     * @property status Defined protocol-v1 failure status.
+     */
+    class SessionReadyRequestFailed(
+        val hostId: String,
+        val generation: Long,
+        val request: SessionReadyRequest,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingSessionEvent()
+
+    /**
      * Canonical Host-initiated PING request awaiting an application echo response.
      *
      * @property hostId Canonical cryptographic Host UUID text.
@@ -314,6 +378,22 @@ interface StreamingSessionHandle : Closeable {
      * @return Newly allocated correlation ID, or `null` on stale/lifecycle/budget rejection.
      */
     fun sendGetDisplayListRequest(): Long?
+
+    /**
+     * Queue one strict START_SESSION request on the exact current READY connection.
+     *
+     * @param request Immutable exact Display ID, catalog revision, and Video request.
+     * @return Newly allocated correlation ID, or `null` on stale/lifecycle/state/budget rejection.
+     */
+    fun sendStartSessionRequest(request: StartSessionRequest): Long?
+
+    /**
+     * Queue one strict SESSION_READY request for the accepted Host proposal.
+     *
+     * @param request Immutable exact session identifiers and lowered packet limits.
+     * @return Newly allocated correlation ID, or `null` on stale/lifecycle/state/budget rejection.
+     */
+    fun sendSessionReadyRequest(request: SessionReadyRequest): Long?
 
     /**
      * Queue one successful response to a peer PING request.
@@ -410,6 +490,22 @@ internal interface StreamingSessionActor : Closeable {
      * @return Allocated correlation ID, or `null` on bounded or lifecycle rejection.
      */
     fun sendGetDisplayListRequest(): Long?
+
+    /**
+     * Queue one strict direct-display session request.
+     *
+     * @param request Immutable exact Display ID, catalog revision, and Video request.
+     * @return Allocated correlation ID, or `null` on bounded, state, or lifecycle rejection.
+     */
+    fun sendStartSessionRequest(request: StartSessionRequest): Long?
+
+    /**
+     * Queue readiness for the exact accepted direct-display session.
+     *
+     * @param request Immutable exact session identifiers and lowered packet limits.
+     * @return Allocated correlation ID, or `null` on bounded, state, or lifecycle rejection.
+     */
+    fun sendSessionReadyRequest(request: SessionReadyRequest): Long?
 
     /**
      * Queue one canonical PING response and synchronously copy [token].
@@ -556,6 +652,12 @@ internal class StreamingSessionRuntime(
 
         override fun sendGetDisplayListRequest(): Long? =
             sendGetDisplayListRequestFromHandle(session)
+
+        override fun sendStartSessionRequest(request: StartSessionRequest): Long? =
+            sendStartSessionRequestFromHandle(session, request)
+
+        override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? =
+            sendSessionReadyRequestFromHandle(session, request)
 
         override fun sendPingResponse(
             correlationId: Long,
@@ -882,6 +984,64 @@ internal class StreamingSessionRuntime(
                         )
                     }
 
+                    is StreamingConnectionEvent.StartSessionSucceeded -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.StartSessionSucceeded(
+                            session.key,
+                            event.generation,
+                            event.request,
+                            event.response,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.StartSessionRequestFailed -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.StartSessionRequestFailed(
+                            session.key,
+                            event.generation,
+                            event.request,
+                            event.correlationId,
+                            event.status,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.SessionReadySucceeded -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.SessionReadySucceeded(
+                            session.key,
+                            event.generation,
+                            event.request,
+                            event.correlationId,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.SessionReadyRequestFailed -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.SessionReadyRequestFailed(
+                            session.key,
+                            event.generation,
+                            event.request,
+                            event.correlationId,
+                            event.status,
+                        )
+                    }
+
                     is StreamingConnectionEvent.HostPingRequest -> {
                         if (session.snapshot.state != StreamingSessionState.READY ||
                             session.snapshot.generation != event.generation
@@ -1063,6 +1223,54 @@ internal class StreamingSessionRuntime(
                 }
             } ?: return null
         return actor.sendGetDisplayListRequest()
+    }
+
+    /**
+     * Route one strict START_SESSION request only through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @param request Immutable exact Display selector and Video request.
+     * @return Actor-allocated correlation ID, or `null` on stale/lifecycle/state rejection.
+     */
+    private fun sendStartSessionRequestFromHandle(
+        session: Session,
+        request: StartSessionRequest,
+    ): Long? {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return null
+        return actor.sendStartSessionRequest(request)
+    }
+
+    /**
+     * Route one strict SESSION_READY request only through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @param request Immutable exact session identifiers and Client packet limits.
+     * @return Actor-allocated correlation ID, or `null` on stale/lifecycle/state rejection.
+     */
+    private fun sendSessionReadyRequestFromHandle(
+        session: Session,
+        request: SessionReadyRequest,
+    ): Long? {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return null
+        return actor.sendSessionReadyRequest(request)
     }
 
     /**

@@ -765,6 +765,16 @@ class PairStreamingSmokeInstrumentedTest {
                     )
                 }
 
+                is StreamingSessionEvent.StartSessionSucceeded,
+                is StreamingSessionEvent.StartSessionRequestFailed,
+                is StreamingSessionEvent.SessionReadySucceeded,
+                is StreamingSessionEvent.SessionReadyRequestFailed,
+                -> {
+                    recordFailure(
+                        "Host unexpectedly completed a direct-session transaction during the application-catalog smoke gate",
+                    )
+                }
+
                 is StreamingSessionEvent.HostPingRequest -> {
                     recordFailure("Host unexpectedly initiated PING during smoke gate")
                 }

@@ -1,11 +1,18 @@
 package com.limelight.nvstream.jni;
 
-import com.limelight.nvstream.quic.CredentialScheme;
 import com.limelight.nvstream.quic.AppListPage;
+import com.limelight.nvstream.quic.CredentialScheme;
 import com.limelight.nvstream.quic.DisplayCatalogSnapshot;
 import com.limelight.nvstream.quic.HostInfoResponse;
 import com.limelight.nvstream.quic.PairingAdmissionResponse;
+import com.limelight.nvstream.quic.QuicVideoCodec;
+import com.limelight.nvstream.quic.SessionReadyRequest;
+import com.limelight.nvstream.quic.StartSessionRequest;
+import com.limelight.nvstream.quic.StartSessionResponse;
 import com.limelight.nvstream.quic.StreamingAdmissionResponse;
+
+import java.util.Arrays;
+import java.util.List;
 
 /**
  * JNI bridge to the shared protocol-v1 canonical wire codec.
@@ -417,15 +424,123 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode one strict post-READY direct-display START_SESSION request.
+     *
+     * <p>The shared native session codec owns every TLV field and the complete preface-free
+     * Control envelope. No Java or Kotlin caller can supply a partially encoded session payload.
+     *
+     * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
+     * @param request Immutable validated direct-display request.
+     * @return One complete canonical START_SESSION request frame.
+     * @throws IllegalArgumentException If either input or the shared session schema is invalid.
+     */
+    public static byte[] encodePostReadyStartSessionRequest(
+            long correlationId,
+            StartSessionRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        byte[] displayId = request.copyDisplayId();
+        List<QuicVideoCodec> preferences = request.getCodecPreferences();
+        int[] codecPreferences = new int[preferences.size()];
+        for (int index = 0; index < preferences.size(); ++index) {
+            codecPreferences[index] = preferences.get(index).getWireValue();
+        }
+        try {
+            byte[] encoded = nativeEncodePostReadyStartSessionRequest(
+                    correlationId,
+                    displayId,
+                    request.getCatalogRevision(),
+                    request.getWidth(),
+                    request.getHeight(),
+                    request.getFrameRateNumerator(),
+                    request.getFrameRateDenominator(),
+                    request.getBitrateKbps(),
+                    codecPreferences,
+                    request.getDynamicRange().getWireValue(),
+                    request.getChroma().getWireValue());
+            if (encoded == null) {
+                throw new IllegalStateException(
+                        "Native protocol-v1 START_SESSION encoder returned no result");
+            }
+            return encoded;
+        } finally {
+            Arrays.fill(displayId, (byte) 0);
+            Arrays.fill(codecPreferences, 0);
+        }
+    }
+
+    /**
+     * Decode one complete successful post-READY START_SESSION response.
+     *
+     * <p>The native shared codec requires the exact successful envelope, exact 218-byte payload,
+     * positive post-admission correlation, strict accepted-Video record, and no trailing bytes.
+     * Compatibility with the originating request is enforced by the connection actor.
+     *
+     * @param responseBytes Complete preface-free response frame.
+     * @return Immutable validated Host proposal including the echoed correlation.
+     * @throws IllegalArgumentException If the frame, envelope, payload, or any field is invalid.
+     */
+    public static StartSessionResponse decodePostReadyStartSessionResponse(
+            byte[] responseBytes) {
+        StartSessionResponse decoded =
+                nativeDecodePostReadyStartSessionResponse(responseBytes);
+        if (decoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 START_SESSION decoder returned no result");
+        }
+        return decoded;
+    }
+
+    /**
+     * Encode one strict post-READY SESSION_READY request.
+     *
+     * <p>The shared native session codec owns every TLV field and the complete preface-free
+     * Control envelope. Matching against the preceding START_SESSION proposal is enforced by the
+     * connection actor before this method is called.
+     *
+     * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
+     * @param request Immutable validated readiness request.
+     * @return One complete canonical SESSION_READY request frame.
+     * @throws IllegalArgumentException If either input or the shared session schema is invalid.
+     */
+    public static byte[] encodePostReadySessionReadyRequest(
+            long correlationId,
+            SessionReadyRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        byte[] sessionId = request.copySessionId();
+        try {
+            byte[] encoded = nativeEncodePostReadySessionReadyRequest(
+                    correlationId,
+                    sessionId,
+                    request.getSessionWireId(),
+                    request.getMediaEpoch(),
+                    request.getCompleteDatagram(),
+                    request.getVideoShard());
+            if (encoded == null) {
+                throw new IllegalStateException(
+                        "Native protocol-v1 SESSION_READY encoder returned no result");
+            }
+            return encoded;
+        } finally {
+            Arrays.fill(sessionId, (byte) 0);
+        }
+    }
+
+    /**
      * Encode one canonical post-admission Client request on the Streaming Control Lane.
      *
      * <p>The native shared codec validates the exact post-READY Client request allowlist,
      * correlation namespace, Control payload ceiling, and canonical top-level TLV structure.
      * GET_APP_LIST is deliberately excluded and must use
-     * {@link #encodePostReadyGetAppListRequest(long, byte[], int)}. Other payload field semantics
-     * remain the responsibility of the message-specific coordinator until strict schemas are
-     * exposed. A PING payload is additionally required to be empty or contain exactly one
-     * canonical 1-32 byte token field.
+     * {@link #encodePostReadyGetAppListRequest(long, byte[], int)}. START_SESSION and
+     * SESSION_READY are also excluded and must use their typed methods. STOP_SESSION is excluded
+     * until its stateful typed API is implemented. Other payload field semantics remain the
+     * responsibility of the message-specific coordinator until strict schemas are exposed. A PING
+     * payload is additionally required to be empty or contain exactly one canonical 1-32 byte
+     * token field.
      *
      * <p>The result contains one 24-byte message envelope followed by an owned copy of
      * {@code payload}. It deliberately excludes the Control Lane preface.
@@ -579,6 +694,30 @@ public final class ProtocolV1Bridge {
 
     private static native DisplayCatalogSnapshot nativeDecodePostReadyGetDisplayListResponse(
             byte[] responseBytes);
+
+    private static native byte[] nativeEncodePostReadyStartSessionRequest(
+            long correlationId,
+            byte[] displayId,
+            long catalogRevision,
+            int width,
+            int height,
+            long frameRateNumerator,
+            long frameRateDenominator,
+            long bitrateKbps,
+            int[] codecPreferences,
+            int dynamicRange,
+            int chroma);
+
+    private static native StartSessionResponse nativeDecodePostReadyStartSessionResponse(
+            byte[] responseBytes);
+
+    private static native byte[] nativeEncodePostReadySessionReadyRequest(
+            long correlationId,
+            byte[] sessionId,
+            long sessionWireId,
+            long mediaEpoch,
+            int completeDatagram,
+            int videoShard);
 
     private static native byte[] nativeEncodePostReadyControlRequest(
             int messageType,

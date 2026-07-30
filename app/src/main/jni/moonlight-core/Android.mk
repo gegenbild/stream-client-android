@@ -33,6 +33,7 @@ LOCAL_SRC_FILES := moonlight-common-c/src/AudioStream.c \
                    moonlight-common-c/src/protocol/control.c \
                    moonlight-common-c/src/protocol/media.c \
                    moonlight-common-c/src/protocol/pairing.c \
+                   moonlight-common-c/src/protocol/session.c \
                    moonlight-common-c/src/protocol/wire.c \
                    moonlight-common-c/reedsolomon/rs.c \
                    moonlight-common-c/enet/callbacks.c \

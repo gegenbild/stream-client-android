@@ -294,6 +294,38 @@ interface StreamingControlCodec {
     ): ByteArray
 
     /**
+     * Encode one strict direct-display START_SESSION request.
+     *
+     * @param correlationId Client correlation ID greater than reserved IDs 1 and 2.
+     * @param request Immutable validated session request.
+     * @return Newly owned, preface-free START_SESSION request frame.
+     */
+    fun encodeStartSessionRequest(
+        correlationId: Long,
+        request: StartSessionRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyStartSessionRequest(
+            correlationId,
+            request,
+        )
+
+    /**
+     * Encode one strict SESSION_READY request.
+     *
+     * @param correlationId Client correlation ID greater than reserved IDs 1 and 2.
+     * @param request Immutable validated readiness request.
+     * @return Newly owned, preface-free SESSION_READY request frame.
+     */
+    fun encodeSessionReadyRequest(
+        correlationId: Long,
+        request: SessionReadyRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadySessionReadyRequest(
+            correlationId,
+            request,
+        )
+
+    /**
      * Decode one complete successful GET_HOST_INFO response.
      *
      * @param responseFrame Exact preface-free response envelope and payload.
@@ -316,6 +348,15 @@ interface StreamingControlCodec {
      * @return Strict immutable Display Catalog snapshot.
      */
     fun decodeGetDisplayListResponse(responseFrame: ByteArray): DisplayCatalogSnapshot
+
+    /**
+     * Decode one complete successful START_SESSION response.
+     *
+     * @param responseFrame Exact preface-free response envelope and payload.
+     * @return Strict immutable Host session proposal.
+     */
+    fun decodeStartSessionResponse(responseFrame: ByteArray): StartSessionResponse =
+        ProtocolV1Bridge.decodePostReadyStartSessionResponse(responseFrame)
 }
 
 /**
@@ -353,6 +394,24 @@ class NativeStreamingControlCodec : StreamingControlCodec {
             maximumEntries,
         )
 
+    override fun encodeStartSessionRequest(
+        correlationId: Long,
+        request: StartSessionRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyStartSessionRequest(
+            correlationId,
+            request,
+        )
+
+    override fun encodeSessionReadyRequest(
+        correlationId: Long,
+        request: SessionReadyRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadySessionReadyRequest(
+            correlationId,
+            request,
+        )
+
     override fun decodeHostInfoResponse(responseFrame: ByteArray): HostInfoResponse =
         ProtocolV1Bridge.decodePostReadyHostInfoResponse(responseFrame)
 
@@ -363,6 +422,11 @@ class NativeStreamingControlCodec : StreamingControlCodec {
         responseFrame: ByteArray,
     ): DisplayCatalogSnapshot =
         ProtocolV1Bridge.decodePostReadyGetDisplayListResponse(responseFrame)
+
+    override fun decodeStartSessionResponse(
+        responseFrame: ByteArray,
+    ): StartSessionResponse =
+        ProtocolV1Bridge.decodePostReadyStartSessionResponse(responseFrame)
 }
 
 /**
@@ -529,6 +593,62 @@ sealed class StreamingConnectionEvent {
     ) : StreamingConnectionEvent()
 
     /**
+     * One successful correlated direct-display START_SESSION response.
+     *
+     * @property generation Process-local transport generation.
+     * @property request Exact opaque Display selection and catalog revision sent to the Host.
+     * @property response Strict immutable Host session proposal.
+     */
+    class StartSessionSucceeded(
+        val generation: Long,
+        val request: StartSessionRequest,
+        val response: StartSessionResponse,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * One canonical empty non-success response to a START_SESSION request.
+     *
+     * @property generation Process-local transport generation.
+     * @property request Exact opaque Display selection and catalog revision sent to the Host.
+     * @property correlationId Exact failed Client request correlation.
+     * @property status Defined protocol-v1 failure status.
+     */
+    class StartSessionRequestFailed(
+        val generation: Long,
+        val request: StartSessionRequest,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * One successful empty SESSION_READY response.
+     *
+     * @property generation Process-local transport generation.
+     * @property request Exact session identifiers and packet limits accepted by the Host.
+     * @property correlationId Exact successful Client request correlation.
+     */
+    class SessionReadySucceeded(
+        val generation: Long,
+        val request: SessionReadyRequest,
+        val correlationId: Long,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * One canonical empty non-success response to a SESSION_READY request.
+     *
+     * @property generation Process-local transport generation.
+     * @property request Exact session identifiers and packet limits rejected by the Host.
+     * @property correlationId Exact failed Client request correlation.
+     * @property status Defined protocol-v1 failure status.
+     */
+    class SessionReadyRequestFailed(
+        val generation: Long,
+        val request: SessionReadyRequest,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingConnectionEvent()
+
+    /**
      * One canonical Host-initiated PING request in the Host correlation namespace.
      *
      * @property generation Process-local transport generation.
@@ -644,6 +764,26 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     }
 
     /**
+     * Connection-local direct-display transaction state.
+     */
+    private enum class DirectSessionState {
+        /** No Host session exists and START_SESSION may be sent. */
+        IDLE,
+
+        /** A START_SESSION response is outstanding. */
+        START_PENDING,
+
+        /** The Host accepted START_SESSION and awaits SESSION_READY. */
+        STARTING,
+
+        /** A SESSION_READY response is outstanding. */
+        READY_PENDING,
+
+        /** SESSION_READY succeeded and media may flow. */
+        STREAMING,
+    }
+
+    /**
      * Winner of the single terminal lifecycle race, guarded by [terminalPublicationLock].
      */
     private enum class TerminalClaim {
@@ -740,6 +880,24 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             PendingResponse(ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST)
 
         /**
+         * Strict START_SESSION response expected for this correlation.
+         *
+         * @property request Exact immutable request used for compatibility checks.
+         */
+        class StartSession(
+            val request: StartSessionRequest,
+        ) : PendingResponse(ProtocolV1Bridge.MESSAGE_START_SESSION)
+
+        /**
+         * Strict empty SESSION_READY response expected for this correlation.
+         *
+         * @property request Exact immutable readiness request.
+         */
+        class SessionReady(
+            val request: SessionReadyRequest,
+        ) : PendingResponse(ProtocolV1Bridge.MESSAGE_SESSION_READY)
+
+        /**
          * Response whose schema is not yet exposed as a typed actor event.
          *
          * @property expectedMessageType Exact envelope message type.
@@ -785,6 +943,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     private var localFinSubmitted = false
     private var localFinCompleted = false
     private var outboundApiCallInProgress = false
+    private var directSessionState = DirectSessionState.IDLE
+    private var acceptedStartSession: StartSessionResponse? = null
 
     init {
         require(actorQueueCapacity in 1..MAX_ACTOR_QUEUE_CAPACITY) {
@@ -844,6 +1004,9 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
      * submission, terminal state, negotiated-limit rejection, and bounded-ledger exhaustion
      * return `null`.
      *
+     * START_SESSION, SESSION_READY, and STOP_SESSION are reserved for typed stateful APIs;
+     * STOP_SESSION remains unavailable until its typed transition is implemented.
+     *
      * @param messageType Supported post-READY Client request message type.
      * @param payload Complete canonical request payload. It is copied before this method returns.
      * @return Newly allocated correlation ID, or `null` when the request was not accepted.
@@ -853,7 +1016,10 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         payload: ByteArray,
     ): Long? {
         if (messageType == ProtocolV1Bridge.MESSAGE_GET_APP_LIST ||
-            messageType == ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST
+            messageType == ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST ||
+            messageType == ProtocolV1Bridge.MESSAGE_START_SESSION ||
+            messageType == ProtocolV1Bridge.MESSAGE_SESSION_READY ||
+            messageType == ProtocolV1Bridge.MESSAGE_STOP_SESSION
         ) {
             return null
         }
@@ -956,6 +1122,142 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                     val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
                     if (!submitActor { submitOutboundOnActor(tag) }) {
                         discardOutboundLocked(tag)
+                        correlationId = null
+                    } else {
+                        encoded = null
+                    }
+                } finally {
+                    outboundApiCallInProgress = false
+                }
+            }
+        } finally {
+            encoded?.let { Arrays.fill(it, 0.toByte()) }
+        }
+        return correlationId
+    }
+
+    /**
+     * Queue one strict direct-display START_SESSION request.
+     *
+     * <p>At most one direct-display session transaction exists on a connection. Only this typed
+     * boundary can enter the START_SESSION response decoder and its request-dependent codec and
+     * bitrate checks.
+     *
+     * @param request Immutable validated Display and Video request.
+     * @return Newly allocated correlation ID, or `null` on state, lifecycle, or budget rejection.
+     */
+    fun sendStartSessionRequest(request: StartSessionRequest): Long? {
+        var encoded: ByteArray? = null
+        var correlationId: Long? = null
+        try {
+            synchronized(terminalPublicationLock) {
+                if (outboundApiCallInProgress ||
+                    !canAcceptOutboundLocked() ||
+                    directSessionState != DirectSessionState.IDLE
+                ) {
+                    return null
+                }
+                outboundApiCallInProgress = true
+                try {
+                    val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
+                    val frame =
+                        try {
+                            controlCodec.encodeStartSessionRequest(
+                                allocatedCorrelationId,
+                                request,
+                            )
+                        } catch (_: IllegalArgumentException) {
+                            return null
+                        } catch (_: IllegalStateException) {
+                            return null
+                        }
+                    encoded = frame
+                    val expectedResponse = PendingResponse.StartSession(request)
+                    if (!canAcceptOutboundLocked() ||
+                        !reserveOutboundLocked(
+                            frame,
+                            allocatedCorrelationId,
+                            expectedResponse,
+                            fin = false,
+                        )
+                    ) {
+                        return null
+                    }
+                    directSessionState = DirectSessionState.START_PENDING
+                    correlationId = allocatedCorrelationId
+                    val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
+                    if (!submitActor { submitOutboundOnActor(tag) }) {
+                        discardOutboundLocked(tag)
+                        directSessionState = DirectSessionState.IDLE
+                        correlationId = null
+                    } else {
+                        encoded = null
+                    }
+                } finally {
+                    outboundApiCallInProgress = false
+                }
+            }
+        } finally {
+            encoded?.let { Arrays.fill(it, 0.toByte()) }
+        }
+        return correlationId
+    }
+
+    /**
+     * Queue one strict SESSION_READY request for the accepted Host proposal.
+     *
+     * <p>The identifiers must match the preceding successful START_SESSION response and both
+     * selected packet limits may only be lowered.
+     *
+     * @param request Immutable validated Client readiness selection.
+     * @return Newly allocated correlation ID, or `null` on mismatch, state, lifecycle, or budget
+     * rejection.
+     */
+    fun sendSessionReadyRequest(request: SessionReadyRequest): Long? {
+        var encoded: ByteArray? = null
+        var correlationId: Long? = null
+        try {
+            synchronized(terminalPublicationLock) {
+                val proposal = acceptedStartSession
+                if (outboundApiCallInProgress ||
+                    !canAcceptOutboundLocked() ||
+                    directSessionState != DirectSessionState.STARTING ||
+                    proposal == null ||
+                    !request.matches(proposal)
+                ) {
+                    return null
+                }
+                outboundApiCallInProgress = true
+                try {
+                    val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
+                    val frame =
+                        try {
+                            controlCodec.encodeSessionReadyRequest(
+                                allocatedCorrelationId,
+                                request,
+                            )
+                        } catch (_: IllegalArgumentException) {
+                            return null
+                        } catch (_: IllegalStateException) {
+                            return null
+                        }
+                    encoded = frame
+                    if (!canAcceptOutboundLocked() ||
+                        !reserveOutboundLocked(
+                            frame,
+                            allocatedCorrelationId,
+                            PendingResponse.SessionReady(request),
+                            fin = false,
+                        )
+                    ) {
+                        return null
+                    }
+                    directSessionState = DirectSessionState.READY_PENDING
+                    correlationId = allocatedCorrelationId
+                    val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
+                    if (!submitActor { submitOutboundOnActor(tag) }) {
+                        discardOutboundLocked(tag)
+                        directSessionState = DirectSessionState.STARTING
                         correlationId = null
                     } else {
                         encoded = null
@@ -1709,45 +2011,158 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         if (envelope.isErrorResponse) {
             check(
                 expectedResponse is PendingResponse.AppList ||
-                    expectedResponse === PendingResponse.DisplayCatalog,
+                    expectedResponse === PendingResponse.DisplayCatalog ||
+                    expectedResponse is PendingResponse.StartSession ||
+                    expectedResponse is PendingResponse.SessionReady,
             ) {
-                "Only typed catalog requests expose non-success responses"
+                "Only typed requests expose non-success responses"
             }
             check(envelope.payloadLength == 0) {
-                "Catalog error response payload must be empty"
+                "Typed error response payload must be empty"
             }
             val status =
                 checkNotNull(ProtocolV1FailureStatus.fromWireValue(envelope.status)) {
-                    "Catalog error response status is undefined"
+                    "Typed error response status is undefined"
                 }
+            if (expectedResponse is PendingResponse.SessionReady) {
+                check(
+                    status == ProtocolV1FailureStatus.INVALID_STATE ||
+                        status == ProtocolV1FailureStatus.INVALID_MESSAGE ||
+                        status == ProtocolV1FailureStatus.CONFLICT,
+                ) {
+                    "SESSION_READY response status is not legal for this request"
+                }
+            }
             synchronized(terminalPublicationLock) {
                 check(
                     pendingResponses.remove(envelope.correlationId) === expectedResponse,
                 ) {
-                    "Catalog error correlation ownership changed"
+                    "Typed error correlation ownership changed"
+                }
+                when (expectedResponse) {
+                    is PendingResponse.StartSession -> {
+                        check(directSessionState == DirectSessionState.START_PENDING) {
+                            "START_SESSION error arrived outside its pending state"
+                        }
+                        acceptedStartSession = null
+                        directSessionState = DirectSessionState.IDLE
+                    }
+
+                    is PendingResponse.SessionReady -> {
+                        check(directSessionState == DirectSessionState.READY_PENDING) {
+                            "SESSION_READY error arrived outside its pending state"
+                        }
+                        directSessionState = DirectSessionState.STARTING
+                    }
+
+                    else -> Unit
                 }
             }
             val event =
-                if (expectedResponse is PendingResponse.AppList) {
-                    StreamingConnectionEvent.AppListRequestFailed(
-                        transport.generation,
-                        envelope.correlationId,
-                        status,
-                    )
-                } else {
-                    StreamingConnectionEvent.DisplayCatalogRequestFailed(
-                        transport.generation,
-                        envelope.correlationId,
-                        status,
-                    )
+                when (expectedResponse) {
+                    is PendingResponse.AppList ->
+                        StreamingConnectionEvent.AppListRequestFailed(
+                            transport.generation,
+                            envelope.correlationId,
+                            status,
+                        )
+
+                    PendingResponse.DisplayCatalog ->
+                        StreamingConnectionEvent.DisplayCatalogRequestFailed(
+                            transport.generation,
+                            envelope.correlationId,
+                            status,
+                        )
+
+                    is PendingResponse.StartSession ->
+                        StreamingConnectionEvent.StartSessionRequestFailed(
+                            transport.generation,
+                            expectedResponse.request,
+                            envelope.correlationId,
+                            status,
+                        )
+
+                    is PendingResponse.SessionReady ->
+                        StreamingConnectionEvent.SessionReadyRequestFailed(
+                            transport.generation,
+                            expectedResponse.request,
+                            envelope.correlationId,
+                            status,
+                        )
+
+                    else -> error("Unexpected typed response owner")
                 }
             check(publishIfOpen(event)) {
-                "Catalog error status lost its open actor"
+                "Typed error status lost its open actor"
             }
             return
         }
         check(envelope.isSuccessfulResponse) {
             "Host sent an unexpected notification"
+        }
+
+        if (expectedResponse is PendingResponse.StartSession) {
+            val response = controlCodec.decodeStartSessionResponse(frame)
+            check(response.correlationId == envelope.correlationId) {
+                "START_SESSION decoders disagree about correlation"
+            }
+            check(expectedResponse.request.accepts(response)) {
+                "START_SESSION response violates the originating request"
+            }
+            synchronized(terminalPublicationLock) {
+                check(directSessionState == DirectSessionState.START_PENDING) {
+                    "START_SESSION success arrived outside its pending state"
+                }
+                check(
+                    pendingResponses.remove(envelope.correlationId) === expectedResponse,
+                ) {
+                    "START_SESSION correlation ownership changed during decode"
+                }
+                acceptedStartSession = response
+                directSessionState = DirectSessionState.STARTING
+            }
+            check(
+                publishIfOpen(
+                    StreamingConnectionEvent.StartSessionSucceeded(
+                        transport.generation,
+                        expectedResponse.request,
+                        response,
+                    ),
+                ),
+            ) {
+                "START_SESSION success lost its open actor"
+            }
+            return
+        }
+
+        if (expectedResponse is PendingResponse.SessionReady) {
+            check(envelope.payloadLength == 0) {
+                "SESSION_READY success payload must be empty"
+            }
+            synchronized(terminalPublicationLock) {
+                check(directSessionState == DirectSessionState.READY_PENDING) {
+                    "SESSION_READY success arrived outside its pending state"
+                }
+                check(
+                    pendingResponses.remove(envelope.correlationId) ===
+                        expectedResponse,
+                ) {
+                    "SESSION_READY correlation ownership changed"
+                }
+                directSessionState = DirectSessionState.STREAMING
+            }
+            check(
+                publishIfOpen(
+                    StreamingConnectionEvent.SessionReadySucceeded(
+                        transport.generation,
+                        expectedResponse.request,
+                        envelope.correlationId,
+                    ),
+                ),
+            ) {
+                "SESSION_READY success lost its open actor"
+            }
+            return
         }
 
         if (expectedResponse === PendingResponse.HostInfo) {
@@ -1984,10 +2399,10 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     /**
      * Select exact response ownership for the legacy generic request boundary.
      *
-     * <p>GET_APP_LIST is deliberately excluded by [sendControlRequest] and can only enter through
-     * [sendGetAppListRequest].
+     * <p>Typed catalog and direct-session messages are deliberately excluded by
+     * [sendControlRequest] and can only enter through their schema-specific methods.
      *
-     * @param messageType Supported non-catalog Client request type.
+     * @param messageType Supported schema-less Client request type.
      * @return Host-information ownership or a schema-less exact message type.
      */
     private fun pendingResponseForGenericRequest(messageType: Int): PendingResponse =
@@ -2172,6 +2587,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         pendingOutboundBytes = 0
         outboundApiReady = false
         negotiatedMaximumControlPayload = 0
+        acceptedStartSession = null
+        directSessionState = DirectSessionState.IDLE
     }
 
     private fun handleSendComplete(event: OwnedTransportEvent.SendComplete) {

@@ -1009,6 +1009,14 @@ class QuicSecurityRuntime private constructor(
                         override fun sendGetDisplayListRequest(): Long? =
                             actor.sendGetDisplayListRequest()
 
+                        override fun sendStartSessionRequest(
+                            request: StartSessionRequest,
+                        ): Long? = actor.sendStartSessionRequest(request)
+
+                        override fun sendSessionReadyRequest(
+                            request: SessionReadyRequest,
+                        ): Long? = actor.sendSessionReadyRequest(request)
+
                         override fun sendPingResponse(
                             correlationId: Long,
                             token: ByteArray,

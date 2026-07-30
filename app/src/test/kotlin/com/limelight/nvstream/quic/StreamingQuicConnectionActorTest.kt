@@ -253,6 +253,254 @@ class StreamingQuicConnectionActorTest {
     }
 
     /**
+     * Verifies stateful session messages cannot enter through the generic TLV boundary and
+     * START_SESSION and SESSION_READY advance only through their exact typed response owners.
+     */
+    @Test
+    fun directSessionUsesStrictTypedRequestSequence() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val request = startSessionRequest()
+            val response = startSessionResponse(correlationId = 3)
+            fixture.controlCodec.startSessionResponse = response
+
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0320,
+                    ByteArray(0),
+                ),
+            )
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0321,
+                    ByteArray(0),
+                ),
+            )
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0322,
+                    ByteArray(0),
+                ),
+            )
+            assertEquals(3L, fixture.actor.sendStartSessionRequest(request))
+            assertNull(fixture.actor.sendStartSessionRequest(request))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            assertEquals(1, fixture.controlCodec.startSessionRequestCalls.get())
+            assertTrue(fixture.controlCodec.startSessionRequests.single() === request)
+
+            val startFrame = controlResponseFrame(0x0320, 3, byteArrayOf(9))
+            fixture.transport.emitData(122, startFrame)
+
+            assertTrue(waitUntil { fixture.startSessionSuccesses.size == 1 })
+            assertTrue(fixture.startSessionSuccesses.single().request === request)
+            assertTrue(fixture.startSessionSuccesses.single().response === response)
+            val wrongReady =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId + 1,
+                    response.mediaEpoch,
+                    1_000,
+                    960,
+                )
+            assertNull(fixture.actor.sendSessionReadyRequest(wrongReady))
+            assertEquals(0, fixture.controlCodec.sessionReadyRequestCalls.get())
+
+            val ready =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId,
+                    response.mediaEpoch,
+                    1_000,
+                    960,
+                )
+            assertEquals(4L, fixture.actor.sendSessionReadyRequest(ready))
+            assertNull(fixture.actor.sendSessionReadyRequest(ready))
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+            assertEquals(1, fixture.controlCodec.sessionReadyRequestCalls.get())
+            assertTrue(fixture.controlCodec.sessionReadyRequests.single() === ready)
+
+            val readyFrame = controlResponseFrame(0x0321, 4, ByteArray(0))
+            fixture.transport.emitData(122L + startFrame.size, readyFrame)
+
+            assertTrue(waitUntil { fixture.sessionReadySuccesses.size == 1 })
+            assertTrue(fixture.sessionReadySuccesses.single().request === ready)
+            assertEquals(4L, fixture.sessionReadySuccesses.single().correlationId)
+            assertNull(fixture.actor.sendStartSessionRequest(request))
+            assertNull(fixture.actor.sendSessionReadyRequest(ready))
+            assertEquals(2, fixture.controlData.size)
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a standalone-valid START_SESSION response still fails closed when it selects an
+     * unoffered codec or exceeds the exact request bitrate ceiling.
+     */
+    @Test
+    fun startSessionResponseCannotViolateOriginatingRequest() {
+        val incompatibleVideos =
+            listOf(
+                acceptedVideo(codec = QuicVideoCodec.AV1),
+                acceptedVideo(bitrateKbps = 20_001),
+            )
+        for (video in incompatibleVideos) {
+            val fixture = Fixture()
+            try {
+                fixture.becomeReady()
+                fixture.controlCodec.startSessionResponse =
+                    startSessionResponse(
+                        correlationId = 3,
+                        video = video,
+                    )
+                assertEquals(3L, fixture.actor.sendStartSessionRequest(startSessionRequest()))
+                assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+
+                fixture.transport.emitData(
+                    122,
+                    controlResponseFrame(0x0320, 3, byteArrayOf(9)),
+                )
+
+                assertTrue(waitUntil { fixture.failed.get() != null })
+                assertEquals(
+                    StreamingConnectionFailure.PROTOCOL_FAILED,
+                    requireNotNull(fixture.failed.get()).reason,
+                )
+                assertTrue(fixture.startSessionSuccesses.isEmpty())
+                assertTrue(fixture.controlData.isEmpty())
+            } finally {
+                fixture.close()
+            }
+        }
+    }
+
+    /**
+     * Verifies typed START_SESSION and SESSION_READY error responses consume only their exact
+     * correlation and apply the direct-session retry state defined by the protocol.
+     */
+    @Test
+    fun directSessionErrorsPublishTypedStatusAndApplyRetryState() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val request = startSessionRequest()
+            assertEquals(3L, fixture.actor.sendStartSessionRequest(request))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            val startError =
+                controlFrame(
+                    messageType = 0x0320,
+                    flags = 3,
+                    correlationId = 3,
+                    payload = ByteArray(0),
+                    status = ProtocolV1FailureStatus.CONFLICT.wireValue,
+                )
+            fixture.transport.emitData(122, startError)
+
+            assertTrue(waitUntil { fixture.startSessionFailures.size == 1 })
+            assertEquals(
+                ProtocolV1FailureStatus.CONFLICT,
+                fixture.startSessionFailures.single().status,
+            )
+            assertTrue(fixture.startSessionFailures.single().request === request)
+            assertEquals(4L, fixture.actor.sendStartSessionRequest(request))
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+
+            val response = startSessionResponse(correlationId = 4)
+            fixture.controlCodec.startSessionResponse = response
+            val startSuccess = controlResponseFrame(0x0320, 4, byteArrayOf(7))
+            fixture.transport.emitData(122L + startError.size, startSuccess)
+            assertTrue(waitUntil { fixture.startSessionSuccesses.size == 1 })
+
+            val ready =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId,
+                    response.mediaEpoch,
+                    1_000,
+                    960,
+                )
+            assertEquals(5L, fixture.actor.sendSessionReadyRequest(ready))
+            assertTrue(waitUntil { fixture.transport.sends.size == 4 })
+            val readyError =
+                controlFrame(
+                    messageType = 0x0321,
+                    flags = 3,
+                    correlationId = 5,
+                    payload = ByteArray(0),
+                    status = ProtocolV1FailureStatus.CONFLICT.wireValue,
+                )
+            fixture.transport.emitData(
+                122L + startError.size + startSuccess.size,
+                readyError,
+            )
+
+            assertTrue(waitUntil { fixture.sessionReadyFailures.size == 1 })
+            assertEquals(
+                ProtocolV1FailureStatus.CONFLICT,
+                fixture.sessionReadyFailures.single().status,
+            )
+            assertTrue(fixture.sessionReadyFailures.single().request === ready)
+            assertNull(fixture.actor.sendStartSessionRequest(request))
+            assertEquals(6L, fixture.actor.sendSessionReadyRequest(ready))
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a status that SESSION_READY cannot produce fails closed instead of inventing a
+     * direct-session transition.
+     */
+    @Test
+    fun sessionReadyRejectsStatusOutsideItsProtocolContract() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val request = startSessionRequest()
+            val response = startSessionResponse(correlationId = 3)
+            fixture.controlCodec.startSessionResponse = response
+            assertEquals(3L, fixture.actor.sendStartSessionRequest(request))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            val startSuccess = controlResponseFrame(0x0320, 3, byteArrayOf(7))
+            fixture.transport.emitData(122, startSuccess)
+            assertTrue(waitUntil { fixture.startSessionSuccesses.size == 1 })
+
+            val ready =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId,
+                    response.mediaEpoch,
+                    1_000,
+                    960,
+                )
+            assertEquals(4L, fixture.actor.sendSessionReadyRequest(ready))
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+            fixture.transport.emitData(
+                122L + startSuccess.size,
+                controlFrame(
+                    messageType = 0x0321,
+                    flags = 3,
+                    correlationId = 4,
+                    payload = ByteArray(0),
+                    status = ProtocolV1FailureStatus.UNSUPPORTED_CONFIG.wireValue,
+                ),
+            )
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertTrue(fixture.sessionReadyFailures.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
      * Verifies each pending catalog response is bounded by its normalized requested page size.
      */
     @Test
@@ -2046,6 +2294,14 @@ class StreamingQuicConnectionActorTest {
             CopyOnWriteArrayList<StreamingConnectionEvent.AppListRequestFailed>()
         val displayCatalogs =
             CopyOnWriteArrayList<StreamingConnectionEvent.DisplayCatalogReceived>()
+        val startSessionSuccesses =
+            CopyOnWriteArrayList<StreamingConnectionEvent.StartSessionSucceeded>()
+        val startSessionFailures =
+            CopyOnWriteArrayList<StreamingConnectionEvent.StartSessionRequestFailed>()
+        val sessionReadySuccesses =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReadySucceeded>()
+        val sessionReadyFailures =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReadyRequestFailed>()
         val hostPingRequests = CopyOnWriteArrayList<StreamingConnectionEvent.HostPingRequest>()
         val events = CopyOnWriteArrayList<StreamingConnectionEvent>()
         val actorFatalFailure = AtomicReference<Throwable?>()
@@ -2076,6 +2332,14 @@ class StreamingQuicConnectionActorTest {
                         is StreamingConnectionEvent.DisplayCatalogReceived ->
                             displayCatalogs.add(it)
                         is StreamingConnectionEvent.DisplayCatalogRequestFailed -> Unit
+                        is StreamingConnectionEvent.StartSessionSucceeded ->
+                            startSessionSuccesses.add(it)
+                        is StreamingConnectionEvent.StartSessionRequestFailed ->
+                            startSessionFailures.add(it)
+                        is StreamingConnectionEvent.SessionReadySucceeded ->
+                            sessionReadySuccesses.add(it)
+                        is StreamingConnectionEvent.SessionReadyRequestFailed ->
+                            sessionReadyFailures.add(it)
                         is StreamingConnectionEvent.HostPingRequest -> hostPingRequests.add(it)
                         is StreamingConnectionEvent.Closed -> closed.set(it)
                         is StreamingConnectionEvent.Failed -> failed.set(it)
@@ -2402,9 +2666,13 @@ class StreamingQuicConnectionActorTest {
         val pingTokens = CopyOnWriteArrayList<ByteArray>()
         val appListCursors = CopyOnWriteArrayList<ByteArray?>()
         val appListMaximumEntries = CopyOnWriteArrayList<Int>()
+        val startSessionRequests = CopyOnWriteArrayList<StartSessionRequest>()
+        val sessionReadyRequests = CopyOnWriteArrayList<SessionReadyRequest>()
         val requestCalls = AtomicInteger()
         val pingCalls = AtomicInteger()
         val appListRequestCalls = AtomicInteger()
+        val startSessionRequestCalls = AtomicInteger()
+        val sessionReadyRequestCalls = AtomicInteger()
         var requestFrameSizeOverride: Int? = null
         var pingFrameSizeOverride: Int? = null
         var requestAction: ((Long) -> Unit)? = null
@@ -2412,6 +2680,7 @@ class StreamingQuicConnectionActorTest {
         var hostInfoResponse: HostInfoResponse? = null
         var appListPage: AppListPage? = null
         var displayCatalogSnapshot: DisplayCatalogSnapshot? = null
+        var startSessionResponse: StartSessionResponse? = null
 
         override fun encodeRequest(
             messageType: Int,
@@ -2466,6 +2735,30 @@ class StreamingQuicConnectionActorTest {
             }
         }
 
+        override fun encodeStartSessionRequest(
+            correlationId: Long,
+            request: StartSessionRequest,
+        ): ByteArray {
+            startSessionRequestCalls.incrementAndGet()
+            require(correlationId >= 3)
+            startSessionRequests.add(request)
+            return ByteArray(24).also {
+                encodedReferences.add(it)
+            }
+        }
+
+        override fun encodeSessionReadyRequest(
+            correlationId: Long,
+            request: SessionReadyRequest,
+        ): ByteArray {
+            sessionReadyRequestCalls.incrementAndGet()
+            require(correlationId >= 3)
+            sessionReadyRequests.add(request)
+            return ByteArray(24).also {
+                encodedReferences.add(it)
+            }
+        }
+
         override fun decodeHostInfoResponse(responseFrame: ByteArray): HostInfoResponse {
             require(responseFrame.size >= 24)
             return requireNotNull(hostInfoResponse) {
@@ -2488,6 +2781,15 @@ class StreamingQuicConnectionActorTest {
                 "Fake GET_DISPLAY_LIST response is unavailable"
             }
         }
+
+        override fun decodeStartSessionResponse(
+            responseFrame: ByteArray,
+        ): StartSessionResponse {
+            require(responseFrame.size >= 24)
+            return requireNotNull(startSessionResponse) {
+                "Fake START_SESSION response is unavailable"
+            }
+        }
     }
 
     /**
@@ -2496,6 +2798,55 @@ class StreamingQuicConnectionActorTest {
     private class TestVirtualMachineError : VirtualMachineError()
 
     private companion object {
+        fun startSessionRequest(): StartSessionRequest =
+            StartSessionRequest(
+                ByteArray(16) { (it + 1).toByte() },
+                7,
+                1_920,
+                1_080,
+                60,
+                1,
+                20_000,
+                listOf(QuicVideoCodec.H264),
+                QuicVideoDynamicRange.SDR,
+                QuicVideoChroma.YUV420,
+            )
+
+        fun acceptedVideo(
+            codec: QuicVideoCodec = QuicVideoCodec.H264,
+            bitrateKbps: Long = 20_000,
+        ): AcceptedVideoConfiguration =
+            AcceptedVideoConfiguration(
+                codec,
+                100,
+                8,
+                QuicVideoChroma.YUV420,
+                QuicVideoDynamicRange.SDR,
+                1_920,
+                1_080,
+                60,
+                1,
+                bitrateKbps,
+                0,
+                1,
+                0,
+                0,
+            )
+
+        fun startSessionResponse(
+            correlationId: Long,
+            video: AcceptedVideoConfiguration = acceptedVideo(),
+        ): StartSessionResponse =
+            StartSessionResponse(
+                correlationId,
+                ByteArray(16) { (it + 33).toByte() },
+                0x0102_0304,
+                1,
+                1_200,
+                1_152,
+                video,
+            )
+
         fun controlResponseFrame(
             messageType: Int,
             correlationId: Long,

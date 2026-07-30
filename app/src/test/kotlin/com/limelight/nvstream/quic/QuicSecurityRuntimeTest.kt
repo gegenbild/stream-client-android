@@ -529,6 +529,14 @@ class QuicSecurityRuntimeTest {
 
                     override fun sendGetDisplayListRequest(): Long? = null
 
+                    override fun sendStartSessionRequest(
+                        request: StartSessionRequest,
+                    ): Long? = null
+
+                    override fun sendSessionReadyRequest(
+                        request: SessionReadyRequest,
+                    ): Long? = null
+
                     override fun sendPingResponse(
                         correlationId: Long,
                         token: ByteArray,

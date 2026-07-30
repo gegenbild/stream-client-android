@@ -293,6 +293,75 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
+     * Verifies typed direct-session successes and failures retain current Host ownership while
+     * stale-generation events are dropped.
+     */
+    @Test
+    fun typedDirectSessionEventsForwardOnlyForCurrentReadyGeneration() {
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime = runtime(MutableBindingLookup(testBinding()), factory)
+        try {
+            startedHandle(
+                runtime.startStreamingSession(
+                    request(),
+                    StreamingSessionListener(events::add),
+                ),
+            )
+            val actor = factory.actors.single()
+            actor.ready(admissionResponse())
+            val request = startSessionRequest()
+            val response = startSessionResponse()
+            val readyRequest = sessionReadyRequest()
+
+            actor.startSessionSucceeded(request, response)
+            actor.startSessionFailure(request, 4, ProtocolV1FailureStatus.CONFLICT)
+            actor.sessionReadySucceeded(readyRequest, 5)
+            actor.sessionReadyFailure(
+                readyRequest,
+                6,
+                ProtocolV1FailureStatus.UNSUPPORTED_CONFIG,
+            )
+
+            assertEquals(6, events.size)
+            val started = events[2] as StreamingSessionEvent.StartSessionSucceeded
+            assertEquals(HOST_ID_TEXT, started.hostId)
+            assertEquals(41L, started.generation)
+            assertSame(request, started.request)
+            assertSame(response, started.response)
+            val startFailed = events[3] as StreamingSessionEvent.StartSessionRequestFailed
+            assertSame(request, startFailed.request)
+            assertEquals(4L, startFailed.correlationId)
+            assertEquals(ProtocolV1FailureStatus.CONFLICT, startFailed.status)
+            val ready = events[4] as StreamingSessionEvent.SessionReadySucceeded
+            assertSame(readyRequest, ready.request)
+            assertEquals(5L, ready.correlationId)
+            val readyFailed = events[5] as StreamingSessionEvent.SessionReadyRequestFailed
+            assertSame(readyRequest, readyFailed.request)
+            assertEquals(6L, readyFailed.correlationId)
+            assertEquals(ProtocolV1FailureStatus.UNSUPPORTED_CONFIG, readyFailed.status)
+
+            actor.startSessionSucceeded(request, response, generation = 42)
+            actor.startSessionFailure(
+                request,
+                7,
+                ProtocolV1FailureStatus.INTERNAL,
+                generation = 42,
+            )
+            actor.sessionReadySucceeded(readyRequest, 8, generation = 42)
+            actor.sessionReadyFailure(
+                readyRequest,
+                9,
+                ProtocolV1FailureStatus.INVALID_STATE,
+                generation = 42,
+            )
+            assertEquals(6, events.size)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
      * Verifies the public handle routes non-blocking Control writes only to its exact current READY
      * actor and defensively owns every caller array.
      */
@@ -306,6 +375,8 @@ class StreamingSessionRuntimeTest {
             assertNull(handle.sendControlRequest(0x0200, byteArrayOf(1)))
             assertNull(handle.sendGetAppListRequest(null, 64))
             assertNull(handle.sendGetDisplayListRequest())
+            assertNull(handle.sendStartSessionRequest(startSessionRequest()))
+            assertNull(handle.sendSessionReadyRequest(sessionReadyRequest()))
             assertFalse(handle.sendPingResponse(3, byteArrayOf()))
             assertFalse(handle.finishControlStream())
             assertEquals(0, actor.controlRequestCalls.get())
@@ -317,6 +388,10 @@ class StreamingSessionRuntimeTest {
             assertEquals(3L, handle.sendControlRequest(0x0200, requestPayload))
             assertEquals(3L, handle.sendGetAppListRequest(appListCursor, 64))
             assertEquals(3L, handle.sendGetDisplayListRequest())
+            val startSessionRequest = startSessionRequest()
+            val sessionReadyRequest = sessionReadyRequest()
+            assertEquals(3L, handle.sendStartSessionRequest(startSessionRequest))
+            assertEquals(3L, handle.sendSessionReadyRequest(sessionReadyRequest))
             assertTrue(handle.sendPingResponse(2, pingToken))
             assertTrue(handle.finishControlStream())
             requestPayload.fill(0)
@@ -332,6 +407,10 @@ class StreamingSessionRuntimeTest {
             assertEquals(1, actor.controlRequestCalls.get())
             assertEquals(1, actor.appListRequestCalls.get())
             assertEquals(1, actor.displayCatalogRequestCalls.get())
+            assertEquals(1, actor.startSessionRequestCalls.get())
+            assertEquals(1, actor.sessionReadyRequestCalls.get())
+            assertSame(startSessionRequest, actor.lastStartSessionRequest.get())
+            assertSame(sessionReadyRequest, actor.lastSessionReadyRequest.get())
             assertEquals(1, actor.pingResponseCalls.get())
             assertEquals(1, actor.finishCalls.get())
 
@@ -343,6 +422,8 @@ class StreamingSessionRuntimeTest {
             assertNull(handle.sendControlRequest(0x0200, byteArrayOf(2)))
             assertNull(handle.sendGetAppListRequest(null, 64))
             assertNull(handle.sendGetDisplayListRequest())
+            assertNull(handle.sendStartSessionRequest(startSessionRequest()))
+            assertNull(handle.sendSessionReadyRequest(sessionReadyRequest()))
             assertEquals(0, replacementActor.controlRequestCalls.get())
             assertEquals(3L, replacement.sendControlRequest(0x0200, byteArrayOf(3)))
             replacement.close()
@@ -1130,11 +1211,15 @@ class StreamingSessionRuntimeTest {
         val controlRequestCalls = AtomicInteger()
         val appListRequestCalls = AtomicInteger()
         val displayCatalogRequestCalls = AtomicInteger()
+        val startSessionRequestCalls = AtomicInteger()
+        val sessionReadyRequestCalls = AtomicInteger()
         val pingResponseCalls = AtomicInteger()
         val finishCalls = AtomicInteger()
         val lastRequestPayload = AtomicReference<ByteArray?>()
         val lastAppListCursor = AtomicReference<ByteArray?>()
         val lastAppListMaximumEntries = AtomicInteger(-1)
+        val lastStartSessionRequest = AtomicReference<StartSessionRequest?>()
+        val lastSessionReadyRequest = AtomicReference<SessionReadyRequest?>()
         val lastPingToken = AtomicReference<ByteArray?>()
         val requestResult = AtomicReference<Long?>(3L)
         val pingResult = AtomicBoolean(true)
@@ -1171,6 +1256,18 @@ class StreamingSessionRuntimeTest {
 
         override fun sendGetDisplayListRequest(): Long? {
             displayCatalogRequestCalls.incrementAndGet()
+            return requestResult.get()
+        }
+
+        override fun sendStartSessionRequest(request: StartSessionRequest): Long? {
+            startSessionRequestCalls.incrementAndGet()
+            lastStartSessionRequest.set(request)
+            return requestResult.get()
+        }
+
+        override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? {
+            sessionReadyRequestCalls.incrementAndGet()
+            lastSessionReadyRequest.set(request)
             return requestResult.get()
         }
 
@@ -1302,6 +1399,66 @@ class StreamingSessionRuntimeTest {
                 ),
             )
         }
+
+        fun startSessionSucceeded(
+            request: StartSessionRequest,
+            response: StartSessionResponse,
+            generation: Long = 41,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.StartSessionSucceeded(
+                    generation,
+                    request,
+                    response,
+                ),
+            )
+        }
+
+        fun startSessionFailure(
+            request: StartSessionRequest,
+            correlationId: Long,
+            status: ProtocolV1FailureStatus,
+            generation: Long = 41,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.StartSessionRequestFailed(
+                    generation,
+                    request,
+                    correlationId,
+                    status,
+                ),
+            )
+        }
+
+        fun sessionReadySucceeded(
+            request: SessionReadyRequest,
+            correlationId: Long,
+            generation: Long = 41,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.SessionReadySucceeded(
+                    generation,
+                    request,
+                    correlationId,
+                ),
+            )
+        }
+
+        fun sessionReadyFailure(
+            request: SessionReadyRequest,
+            correlationId: Long,
+            status: ProtocolV1FailureStatus,
+            generation: Long = 41,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.SessionReadyRequestFailed(
+                    generation,
+                    request,
+                    correlationId,
+                    status,
+                ),
+            )
+        }
     }
 
     private class RejectingCallbackExecutor(
@@ -1413,6 +1570,57 @@ class StreamingSessionRuntimeTest {
                 QuicDisplayTarget.FLAG_PRIMARY or
                     QuicDisplayTarget.FLAG_METADATA_KNOWN,
             )
+
+        fun startSessionRequest(): StartSessionRequest =
+            StartSessionRequest(
+                ByteArray(16) { (it + 1).toByte() },
+                7,
+                1_920,
+                1_080,
+                60,
+                1,
+                20_000,
+                listOf(QuicVideoCodec.H264),
+                QuicVideoDynamicRange.SDR,
+                QuicVideoChroma.YUV420,
+            )
+
+        fun startSessionResponse(): StartSessionResponse =
+            StartSessionResponse(
+                3,
+                ByteArray(16) { (it + 33).toByte() },
+                0x0102_0304,
+                1,
+                1_200,
+                1_152,
+                AcceptedVideoConfiguration(
+                    QuicVideoCodec.H264,
+                    100,
+                    8,
+                    QuicVideoChroma.YUV420,
+                    QuicVideoDynamicRange.SDR,
+                    1_920,
+                    1_080,
+                    60,
+                    1,
+                    20_000,
+                    0,
+                    1,
+                    0,
+                    0,
+                ),
+            )
+
+        fun sessionReadyRequest(): SessionReadyRequest {
+            val response = startSessionResponse()
+            return SessionReadyRequest(
+                response.copySessionId(),
+                response.sessionWireId,
+                response.mediaEpoch,
+                1_000,
+                960,
+            )
+        }
 
         fun startedHandle(result: StreamingSessionStartResult): StreamingSessionHandle {
             assertTrue(result is StreamingSessionStartResult.Started)

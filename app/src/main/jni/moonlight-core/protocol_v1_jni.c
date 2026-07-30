@@ -2,6 +2,7 @@
 #include <moonlight/protocol/client_proof.h>
 #include <moonlight/protocol/control.h>
 #include <moonlight/protocol/pairing.h>
+#include <moonlight/protocol/session.h>
 #include <moonlight/protocol/wire.h>
 #include <openssl/sha.h>
 
@@ -76,6 +77,13 @@
 #define GET_DISPLAY_LIST_RESPONSE_FRAME_MAX                                                     \
     (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
      MOONLIGHT_PROTOCOL_V1_GET_DISPLAY_LIST_RESPONSE_PAYLOAD_MAX)
+
+/**
+ * @brief Exact complete preface-free successful START_SESSION response.
+ */
+#define START_SESSION_RESPONSE_FRAME_SIZE                                                        \
+    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
+     MOONLIGHT_PROTOCOL_V1_START_SESSION_RESPONSE_PAYLOAD_SIZE)
 
 /**
  * @brief Maximum raw token carried by a PING request or response.
@@ -220,9 +228,6 @@ static bool post_ready_control_request_type_is_allowed(jint message_type) {
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_STOP_APPLICATION:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_ATTACH_APPLICATION:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_DETACH_APPLICATION:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_START_SESSION:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_SESSION_READY:
-        case MOONLIGHT_PROTOCOL_V1_MESSAGE_STOP_SESSION:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_MEDIA_EPOCH_READY:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_REQUEST_IDR:
             return true;
@@ -738,6 +743,224 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyGetAppList
     output = encode_post_ready_control_frame(
             env,
             MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_APP_LIST,
+            0,
+            (uint64_t) correlation_id,
+            payload,
+            payload_size);
+
+cleanup:
+    secure_clear(payload, sizeof(payload));
+    secure_clear(&request, sizeof(request));
+    return output;
+}
+
+/**
+ * @brief Encodes one strict post-READY START_SESSION Client request.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param correlation_id Positive non-reserved Client correlation identifier.
+ * @param display_id_input Exact opaque Display identifier.
+ * @param catalog_revision Exact nonzero opaque catalog revision bits.
+ * @param width Requested Video width.
+ * @param height Requested Video height.
+ * @param frame_rate_numerator Positive unsigned frame-rate numerator.
+ * @param frame_rate_denominator Positive unsigned frame-rate denominator.
+ * @param bitrate_kbps Positive unsigned Video bitrate ceiling.
+ * @param codec_preferences_input Ordered unique codec registry values.
+ * @param dynamic_range Requested dynamic-range registry value.
+ * @param chroma Requested chroma-sampling registry value.
+ * @return Owned preface-free frame, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyStartSessionRequest(
+        JNIEnv *env,
+        jclass clazz,
+        jlong correlation_id,
+        jbyteArray display_id_input,
+        jlong catalog_revision,
+        jint width,
+        jint height,
+        jlong frame_rate_numerator,
+        jlong frame_rate_denominator,
+        jlong bitrate_kbps,
+        jintArray codec_preferences_input,
+        jint dynamic_range,
+        jint chroma) {
+    MoonlightProtocolV1StartSessionRequest request;
+    uint8_t payload[MOONLIGHT_PROTOCOL_V1_START_SESSION_REQUEST_PAYLOAD_MAX];
+    jint codec_preferences[MOONLIGHT_PROTOCOL_V1_VIDEO_CODEC_PREFERENCE_MAX];
+    jsize codec_preference_count;
+    size_t payload_size = 0;
+    size_t index;
+    MoonlightProtocolResult result;
+    jbyteArray output = NULL;
+    (void) clazz;
+    memset(&request, 0, sizeof(request));
+    memset(payload, 0, sizeof(payload));
+    memset(codec_preferences, 0, sizeof(codec_preferences));
+
+    if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+        throw_illegal_argument(
+                env,
+                "correlationId must be positive and greater than reserved IDs 1 and 2");
+        goto cleanup;
+    }
+    if (!copy_exact(
+                env,
+                display_id_input,
+                request.display_id,
+                sizeof(request.display_id),
+                "displayId must contain exactly 16 bytes")) {
+        goto cleanup;
+    }
+    if (catalog_revision == 0 ||
+            width < 0 || width > (jint) UINT16_MAX ||
+            height < 0 || height > (jint) UINT16_MAX ||
+            frame_rate_numerator <= 0 ||
+            (uint64_t) frame_rate_numerator > UINT32_MAX ||
+            frame_rate_denominator <= 0 ||
+            (uint64_t) frame_rate_denominator > UINT32_MAX ||
+            bitrate_kbps <= 0 ||
+            (uint64_t) bitrate_kbps > UINT32_MAX) {
+        throw_illegal_argument(env, "START_SESSION numeric field is outside its wire range");
+        goto cleanup;
+    }
+    if (codec_preferences_input == NULL) {
+        throw_illegal_argument(env, "codecPreferences is required");
+        goto cleanup;
+    }
+    codec_preference_count =
+            (*env)->GetArrayLength(env, codec_preferences_input);
+    if (codec_preference_count < 1 ||
+            codec_preference_count >
+                    (jsize) MOONLIGHT_PROTOCOL_V1_VIDEO_CODEC_PREFERENCE_MAX) {
+        throw_illegal_argument(
+                env,
+                "codecPreferences must contain between 1 and 3 entries");
+        goto cleanup;
+    }
+    (*env)->GetIntArrayRegion(
+            env,
+            codec_preferences_input,
+            0,
+            codec_preference_count,
+            codec_preferences);
+    if ((*env)->ExceptionCheck(env)) {
+        goto cleanup;
+    }
+
+    request.catalog_revision = (uint64_t) catalog_revision;
+    request.width = (uint16_t) width;
+    request.height = (uint16_t) height;
+    request.frame_rate_numerator = (uint32_t) frame_rate_numerator;
+    request.frame_rate_denominator = (uint32_t) frame_rate_denominator;
+    request.bitrate_kbps = (uint32_t) bitrate_kbps;
+    request.codec_preference_count = (size_t) codec_preference_count;
+    for (index = 0; index < request.codec_preference_count; ++index) {
+        request.codec_preferences[index] =
+                (MoonlightProtocolV1VideoCodec) codec_preferences[index];
+    }
+    request.dynamic_range =
+            (MoonlightProtocolV1VideoDynamicRange) dynamic_range;
+    request.chroma = (MoonlightProtocolV1VideoChroma) chroma;
+    result = MoonlightProtocolV1EncodeStartSessionRequest(
+            &request,
+            payload,
+            sizeof(payload),
+            &payload_size);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "START_SESSION request payload", result);
+        goto cleanup;
+    }
+    output = encode_post_ready_control_frame(
+            env,
+            MOONLIGHT_PROTOCOL_V1_MESSAGE_START_SESSION,
+            0,
+            (uint64_t) correlation_id,
+            payload,
+            payload_size);
+
+cleanup:
+    secure_clear(codec_preferences, sizeof(codec_preferences));
+    secure_clear(payload, sizeof(payload));
+    secure_clear(&request, sizeof(request));
+    return output;
+}
+
+/**
+ * @brief Encodes one strict post-READY SESSION_READY Client request.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param correlation_id Positive non-reserved Client correlation identifier.
+ * @param session_id_input Exact opaque Stream Session UUID.
+ * @param session_wire_id Nonzero unsigned short session identifier.
+ * @param media_epoch Initial unsigned Media Epoch.
+ * @param complete_datagram Client-selected complete-DATAGRAM limit.
+ * @param video_shard Client-selected exact Video coding-shard size.
+ * @return Owned preface-free frame, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadySessionReadyRequest(
+        JNIEnv *env,
+        jclass clazz,
+        jlong correlation_id,
+        jbyteArray session_id_input,
+        jlong session_wire_id,
+        jlong media_epoch,
+        jint complete_datagram,
+        jint video_shard) {
+    MoonlightProtocolV1SessionReadyRequest request;
+    uint8_t payload[MOONLIGHT_PROTOCOL_V1_SESSION_READY_REQUEST_PAYLOAD_SIZE];
+    size_t payload_size = 0;
+    MoonlightProtocolResult result;
+    jbyteArray output = NULL;
+    (void) clazz;
+    memset(&request, 0, sizeof(request));
+    memset(payload, 0, sizeof(payload));
+
+    if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+        throw_illegal_argument(
+                env,
+                "correlationId must be positive and greater than reserved IDs 1 and 2");
+        goto cleanup;
+    }
+    if (!copy_exact(
+                env,
+                session_id_input,
+                request.session_id,
+                sizeof(request.session_id),
+                "sessionId must contain exactly 16 bytes")) {
+        goto cleanup;
+    }
+    if (session_wire_id <= 0 ||
+            (uint64_t) session_wire_id > UINT32_MAX ||
+            media_epoch <= 0 ||
+            (uint64_t) media_epoch > UINT32_MAX ||
+            complete_datagram < 0 ||
+            complete_datagram > (jint) UINT16_MAX ||
+            video_shard < 0 ||
+            video_shard > (jint) UINT16_MAX) {
+        throw_illegal_argument(env, "SESSION_READY numeric field is outside its wire range");
+        goto cleanup;
+    }
+    request.session_wire_id = (uint32_t) session_wire_id;
+    request.media_epoch = (uint32_t) media_epoch;
+    request.complete_datagram = (uint16_t) complete_datagram;
+    request.video_shard = (uint16_t) video_shard;
+    result = MoonlightProtocolV1EncodeSessionReadyRequest(
+            &request,
+            payload,
+            sizeof(payload),
+            &payload_size);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "SESSION_READY request payload", result);
+        goto cleanup;
+    }
+    output = encode_post_ready_control_frame(
+            env,
+            MOONLIGHT_PROTOCOL_V1_MESSAGE_SESSION_READY,
             0,
             (uint64_t) correlation_id,
             payload,
@@ -1583,6 +1806,163 @@ cleanup:
     }
     secure_clear(response_bytes, sizeof(response_bytes));
     secure_clear(&response, sizeof(response));
+    return output;
+}
+
+/**
+ * @brief Decodes one complete successful post-READY START_SESSION response frame.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param response_bytes_input Complete preface-free response frame.
+ * @return Immutable Kotlin START_SESSION response, or null with an exception pending.
+ */
+JNIEXPORT jobject JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyStartSessionResponse(
+        JNIEnv *env,
+        jclass clazz,
+        jbyteArray response_bytes_input) {
+    uint8_t response_bytes[START_SESSION_RESPONSE_FRAME_SIZE];
+    MoonlightProtocolV1MessageEnvelope envelope;
+    MoonlightProtocolV1StartSessionResponse response;
+    MoonlightProtocolResult result;
+    jclass video_class = NULL;
+    jclass response_class = NULL;
+    jmethodID video_constructor = NULL;
+    jmethodID response_constructor = NULL;
+    jbyteArray session_id = NULL;
+    jobject video = NULL;
+    jobject output = NULL;
+    (void) clazz;
+    memset(response_bytes, 0, sizeof(response_bytes));
+    memset(&envelope, 0, sizeof(envelope));
+    memset(&response, 0, sizeof(response));
+
+    if (!copy_exact(
+                env,
+                response_bytes_input,
+                response_bytes,
+                sizeof(response_bytes),
+                "START_SESSION response must have the exact successful byte count")) {
+        goto cleanup;
+    }
+    result = MoonlightProtocolV1DecodeMessageEnvelope(
+            response_bytes,
+            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
+            &envelope);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "START_SESSION response envelope", result);
+        goto cleanup;
+    }
+    if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_START_SESSION ||
+            envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+            envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+            envelope.correlation_id < (uint64_t) POST_READY_CORRELATION_ID_MIN ||
+            envelope.correlation_id > (uint64_t) INT64_MAX ||
+            envelope.payload_length !=
+                    MOONLIGHT_PROTOCOL_V1_START_SESSION_RESPONSE_PAYLOAD_SIZE) {
+        throw_illegal_argument(
+                env,
+                "START_SESSION response does not match a post-READY Client request");
+        goto cleanup;
+    }
+    result = MoonlightProtocolV1DecodeStartSessionResponse(
+            response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+            MOONLIGHT_PROTOCOL_V1_START_SESSION_RESPONSE_PAYLOAD_SIZE,
+            &response);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "START_SESSION response payload", result);
+        goto cleanup;
+    }
+
+    video_class = (*env)->FindClass(
+            env,
+            "com/limelight/nvstream/quic/AcceptedVideoConfiguration");
+    if (video_class == NULL) {
+        goto cleanup;
+    }
+    response_class = (*env)->FindClass(
+            env,
+            "com/limelight/nvstream/quic/StartSessionResponse");
+    if (response_class == NULL) {
+        goto cleanup;
+    }
+    video_constructor = (*env)->GetMethodID(
+            env,
+            video_class,
+            "<init>",
+            "(IIIIIIIJJJIJII)V");
+    if (video_constructor == NULL) {
+        goto cleanup;
+    }
+    response_constructor = (*env)->GetMethodID(
+            env,
+            response_class,
+            "<init>",
+            "(J[BJJIILcom/limelight/nvstream/quic/AcceptedVideoConfiguration;)V");
+    if (response_constructor == NULL) {
+        goto cleanup;
+    }
+    session_id = create_byte_array(
+            env,
+            response.session_id,
+            sizeof(response.session_id));
+    if (session_id == NULL) {
+        goto cleanup;
+    }
+    video = (*env)->NewObject(
+            env,
+            video_class,
+            video_constructor,
+            (jint) response.video.codec,
+            (jint) response.video.profile,
+            (jint) response.video.bit_depth,
+            (jint) response.video.chroma,
+            (jint) response.video.dynamic_range,
+            (jint) response.video.width,
+            (jint) response.video.height,
+            (jlong) response.video.frame_rate_numerator,
+            (jlong) response.video.frame_rate_denominator,
+            (jlong) response.video.bitrate_kbps,
+            (jint) response.video.initial_fec_percentage,
+            (jlong) response.video.codec_configuration_generation,
+            (jint) response.video.minimum_fec_percentage,
+            (jint) response.video.maximum_fec_percentage);
+    if (video == NULL) {
+        goto cleanup;
+    }
+    output = (*env)->NewObject(
+            env,
+            response_class,
+            response_constructor,
+            (jlong) envelope.correlation_id,
+            session_id,
+            (jlong) response.session_wire_id,
+            (jlong) response.media_epoch,
+            (jint) response.maximum_complete_datagram,
+            (jint) response.maximum_video_shard,
+            video);
+    if (output == NULL && !(*env)->ExceptionCheck(env)) {
+        throw_illegal_state(env, "Unable to construct decoded START_SESSION response");
+    }
+
+cleanup:
+    if (video != NULL) {
+        (*env)->DeleteLocalRef(env, video);
+    }
+    if (session_id != NULL) {
+        (*env)->DeleteLocalRef(env, session_id);
+    }
+    if (response_class != NULL) {
+        (*env)->DeleteLocalRef(env, response_class);
+    }
+    if (video_class != NULL) {
+        (*env)->DeleteLocalRef(env, video_class);
+    }
+    secure_clear(&response, sizeof(response));
+    secure_clear(&envelope, sizeof(envelope));
+    secure_clear(response_bytes, sizeof(response_bytes));
     return output;
 }
 
