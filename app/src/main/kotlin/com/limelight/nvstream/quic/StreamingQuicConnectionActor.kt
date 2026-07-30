@@ -308,6 +308,14 @@ interface StreamingControlCodec {
      * @return Strict immutable catalog page.
      */
     fun decodeGetAppListResponse(responseFrame: ByteArray): AppListPage
+
+    /**
+     * Decode one complete successful GET_DISPLAY_LIST response.
+     *
+     * @param responseFrame Exact preface-free response envelope and payload.
+     * @return Strict immutable Display Catalog snapshot.
+     */
+    fun decodeGetDisplayListResponse(responseFrame: ByteArray): DisplayCatalogSnapshot
 }
 
 /**
@@ -350,6 +358,11 @@ class NativeStreamingControlCodec : StreamingControlCodec {
 
     override fun decodeGetAppListResponse(responseFrame: ByteArray): AppListPage =
         ProtocolV1Bridge.decodePostReadyGetAppListResponse(responseFrame)
+
+    override fun decodeGetDisplayListResponse(
+        responseFrame: ByteArray,
+    ): DisplayCatalogSnapshot =
+        ProtocolV1Bridge.decodePostReadyGetDisplayListResponse(responseFrame)
 }
 
 /**
@@ -486,6 +499,30 @@ sealed class StreamingConnectionEvent {
      * @property status Defined nonzero protocol-v1 status.
      */
     class AppListRequestFailed(
+        val generation: Long,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * One successful correlated GET_DISPLAY_LIST snapshot from the authenticated Host.
+     *
+     * @property generation Process-local transport generation.
+     * @property snapshot Strict immutable Display Catalog snapshot.
+     */
+    class DisplayCatalogReceived(
+        val generation: Long,
+        val snapshot: DisplayCatalogSnapshot,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * One canonical non-success response to a correlated GET_DISPLAY_LIST request.
+     *
+     * @property generation Process-local transport generation.
+     * @property correlationId Exact failed Client request correlation.
+     * @property status Defined nonzero protocol-v1 status.
+     */
+    class DisplayCatalogRequestFailed(
         val generation: Long,
         val correlationId: Long,
         val status: ProtocolV1FailureStatus,
@@ -698,6 +735,10 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             val maximumEntries: Int,
         ) : PendingResponse(ProtocolV1Bridge.MESSAGE_GET_APP_LIST)
 
+        /** Strict GET_DISPLAY_LIST response expected for this correlation. */
+        data object DisplayCatalog :
+            PendingResponse(ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST)
+
         /**
          * Response whose schema is not yet exposed as a typed actor event.
          *
@@ -811,7 +852,9 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         messageType: Int,
         payload: ByteArray,
     ): Long? {
-        if (messageType == ProtocolV1Bridge.MESSAGE_GET_APP_LIST) {
+        if (messageType == ProtocolV1Bridge.MESSAGE_GET_APP_LIST ||
+            messageType == ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST
+        ) {
             return null
         }
         val payloadCopy = payload.clone()
@@ -862,6 +905,66 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             }
         } finally {
             Arrays.fill(payloadCopy, 0.toByte())
+            encoded?.let { Arrays.fill(it, 0.toByte()) }
+        }
+        return correlationId
+    }
+
+    /**
+     * Queue one strict empty GET_DISPLAY_LIST request.
+     *
+     * <p>Only this typed boundary may reserve a Display Catalog correlation. This prevents a
+     * successful response from being consumed by the schema-less generic response path.
+     *
+     * @return Newly allocated correlation ID, or `null` on lifecycle or budget rejection.
+     */
+    fun sendGetDisplayListRequest(): Long? {
+        var encoded: ByteArray? = null
+        var correlationId: Long? = null
+        try {
+            synchronized(terminalPublicationLock) {
+                if (outboundApiCallInProgress || !canAcceptOutboundLocked()) {
+                    return null
+                }
+                outboundApiCallInProgress = true
+                try {
+                    val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
+                    val frame =
+                        try {
+                            controlCodec.encodeRequest(
+                                ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST,
+                                allocatedCorrelationId,
+                                ByteArray(0),
+                            )
+                        } catch (_: IllegalArgumentException) {
+                            return null
+                        } catch (_: IllegalStateException) {
+                            return null
+                        }
+                    encoded = frame
+                    if (!canAcceptOutboundLocked() ||
+                        !reserveOutboundLocked(
+                            frame,
+                            allocatedCorrelationId,
+                            PendingResponse.DisplayCatalog,
+                            fin = false,
+                        )
+                    ) {
+                        return null
+                    }
+                    correlationId = allocatedCorrelationId
+                    val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
+                    if (!submitActor { submitOutboundOnActor(tag) }) {
+                        discardOutboundLocked(tag)
+                        correlationId = null
+                    } else {
+                        encoded = null
+                    }
+                } finally {
+                    outboundApiCallInProgress = false
+                }
+            }
+        } finally {
             encoded?.let { Arrays.fill(it, 0.toByte()) }
         }
         return correlationId
@@ -1544,10 +1647,10 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
      * <p>Correlation ownership survives native send completion. GET_HOST_INFO is decoded by the
      * shared strict schema, checked against the authenticated admission, committed to the durable
      * authorization store, and only then published as a typed acknowledgement. GET_APP_LIST is
-     * decoded through its strict schema and published as a typed page. A canonical empty
-     * GET_APP_LIST error response is published as a typed status without closing the session.
-     * Other correlated successful responses remain available as complete raw Control frames for
-     * future coordinators.
+     * decoded through its strict schema and published as a typed page. GET_DISPLAY_LIST is
+     * decoded as one complete immutable snapshot. Canonical empty catalog error responses are
+     * published as typed statuses without closing the session. Other correlated successful
+     * responses remain available as complete raw Control frames for future coordinators.
      *
      * @param envelope Strict response envelope.
      * @param frame Complete preface-free response frame.
@@ -1604,33 +1707,42 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         }
 
         if (envelope.isErrorResponse) {
-            check(expectedResponse is PendingResponse.AppList) {
-                "Only GET_APP_LIST exposes typed non-success responses"
+            check(
+                expectedResponse is PendingResponse.AppList ||
+                    expectedResponse === PendingResponse.DisplayCatalog,
+            ) {
+                "Only typed catalog requests expose non-success responses"
             }
             check(envelope.payloadLength == 0) {
-                "GET_APP_LIST error response payload must be empty"
+                "Catalog error response payload must be empty"
             }
             val status =
                 checkNotNull(ProtocolV1FailureStatus.fromWireValue(envelope.status)) {
-                    "GET_APP_LIST error response status is undefined"
+                    "Catalog error response status is undefined"
                 }
             synchronized(terminalPublicationLock) {
                 check(
                     pendingResponses.remove(envelope.correlationId) === expectedResponse,
                 ) {
-                    "GET_APP_LIST error correlation ownership changed"
+                    "Catalog error correlation ownership changed"
                 }
             }
-            check(
-                publishIfOpen(
+            val event =
+                if (expectedResponse is PendingResponse.AppList) {
                     StreamingConnectionEvent.AppListRequestFailed(
                         transport.generation,
                         envelope.correlationId,
                         status,
-                    ),
-                ),
-            ) {
-                "GET_APP_LIST error status lost its open actor"
+                    )
+                } else {
+                    StreamingConnectionEvent.DisplayCatalogRequestFailed(
+                        transport.generation,
+                        envelope.correlationId,
+                        status,
+                    )
+                }
+            check(publishIfOpen(event)) {
+                "Catalog error status lost its open actor"
             }
             return
         }
@@ -1720,6 +1832,32 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 ),
             ) {
                 "GET_APP_LIST page lost its open actor"
+            }
+            return
+        }
+
+        if (expectedResponse === PendingResponse.DisplayCatalog) {
+            val snapshot = controlCodec.decodeGetDisplayListResponse(frame)
+            check(snapshot.correlationId == envelope.correlationId) {
+                "GET_DISPLAY_LIST decoders disagree about correlation"
+            }
+            synchronized(terminalPublicationLock) {
+                check(
+                    pendingResponses.remove(envelope.correlationId) ===
+                        PendingResponse.DisplayCatalog,
+                ) {
+                    "GET_DISPLAY_LIST correlation ownership changed during decode"
+                }
+            }
+            check(
+                publishIfOpen(
+                    StreamingConnectionEvent.DisplayCatalogReceived(
+                        transport.generation,
+                        snapshot,
+                    ),
+                ),
+            ) {
+                "GET_DISPLAY_LIST snapshot lost its open actor"
             }
             return
         }

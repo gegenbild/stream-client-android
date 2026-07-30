@@ -11,14 +11,14 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.limelight.nvstream.quic.HostSecurityBinding
-import com.limelight.nvstream.quic.QuicApplication
+import com.limelight.nvstream.quic.QuicDisplayTarget
+import java.util.Arrays
 
 /**
- * Displays durable paired QUIC endpoints and runs an authenticated control-channel probe.
+ * Displays durable paired QUIC endpoints and their authenticated Host Display choices.
  *
- * <p>This Activity does not start media streaming. READY means protocol-v1 Streaming admission
- * succeeded. Authenticated Host metadata is shown only after a correlated GET_HOST_INFO response
- * updated the durable authorization observation.
+ * <p>Selecting a Host first establishes an authenticated connection and retrieves its current
+ * Display Catalog. A Display button always selects its opaque ID; labels are presentation-only.
  */
 class PairedQuicHostsActivity : AppCompatActivity() {
     private lateinit var hostContainer: LinearLayout
@@ -169,23 +169,37 @@ class PairedQuicHostsActivity : AppCompatActivity() {
             connectionStateText(host)
         row.findViewById<TextView>(R.id.paired_quic_host_ping).text =
             hostInfoProbeText(host)
-        row.findViewById<TextView>(R.id.paired_quic_host_applications).text =
-            appListText(host)
+        row.findViewById<TextView>(R.id.paired_quic_host_displays).text =
+            displayCatalogText(host)
+        bindDisplayChoices(
+            row.findViewById(R.id.paired_quic_host_display_choices),
+            host,
+        )
 
         val testButton =
             row.findViewById<Button>(R.id.paired_quic_host_test_connection)
-        testButton.isEnabled =
+        val canRefreshDisplays =
             host.connectionState != PairedQuicHostConnectionState.STARTING
+        testButton.isEnabled = canRefreshDisplays
         testButton.setText(
             if (host.connectionState == PairedQuicHostConnectionState.NOT_TESTED) {
-                R.string.paired_quic_hosts_test_connection
+                R.string.paired_quic_hosts_choose_display
             } else {
-                R.string.paired_quic_hosts_retest_connection
+                R.string.paired_quic_hosts_refresh_displays
             },
         )
         testButton.setOnClickListener {
-            controller?.testSecureConnection(host.hostId)
+            if (canRefreshDisplays) {
+                controller?.testSecureConnection(host.hostId)
+            }
         }
+        row.setOnClickListener {
+            if (canRefreshDisplays) {
+                controller?.testSecureConnection(host.hostId)
+            }
+        }
+        // Installing a listener makes a View clickable, so apply the state last.
+        row.isClickable = canRefreshDisplays
     }
 
     /**
@@ -268,91 +282,127 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         }
 
     /**
-     * Render only a fully validated typed QUIC application catalog.
+     * Render the current typed Display Catalog state.
      *
      * @param host Host presentation model.
-     * @return Localized catalog status or application identifiers and names.
+     * @return Localized catalog status.
      */
-    private fun appListText(host: PairedQuicHostModel): String =
-        when (host.appListState) {
-            PairedQuicAppListState.NOT_REQUESTED -> {
-                getString(R.string.paired_quic_hosts_apps_not_requested)
+    private fun displayCatalogText(host: PairedQuicHostModel): String =
+        when (host.displayCatalogState) {
+            PairedQuicDisplayCatalogState.NOT_REQUESTED -> {
+                getString(R.string.paired_quic_hosts_displays_not_requested)
             }
 
-            PairedQuicAppListState.NOT_AUTHORIZED -> {
-                getString(R.string.paired_quic_hosts_apps_not_authorized)
+            PairedQuicDisplayCatalogState.NOT_AUTHORIZED -> {
+                getString(R.string.paired_quic_hosts_displays_not_authorized)
             }
 
-            PairedQuicAppListState.LOADING -> {
-                getString(R.string.paired_quic_hosts_apps_loading)
+            PairedQuicDisplayCatalogState.LOADING -> {
+                getString(R.string.paired_quic_hosts_displays_loading)
             }
 
-            PairedQuicAppListState.COMPLETE -> {
-                getString(
-                    R.string.paired_quic_hosts_apps_complete,
-                    host.applications.size,
-                    applicationRows(host.applications),
-                )
-            }
-
-            PairedQuicAppListState.FAILED -> {
-                val failure =
-                    host.appListFailureStatus?.name
-                        ?: getString(R.string.paired_quic_hosts_apps_protocol_failure)
-                if (host.applications.isEmpty()) {
-                    getString(R.string.paired_quic_hosts_apps_failed, failure)
+            PairedQuicDisplayCatalogState.COMPLETE -> {
+                val selected = host.selectedDisplay
+                if (selected == null) {
+                    getString(
+                        R.string.paired_quic_hosts_displays_choose,
+                        host.displays.size,
+                    )
                 } else {
                     getString(
-                        R.string.paired_quic_hosts_apps_failed_with_previous,
-                        failure,
-                        applicationRows(host.applications),
+                        R.string.paired_quic_hosts_displays_selected,
+                        selected.label,
                     )
                 }
+            }
+
+            PairedQuicDisplayCatalogState.FAILED -> {
+                getString(
+                    R.string.paired_quic_hosts_displays_failed,
+                    host.displayCatalogFailureStatus?.name
+                        ?: getString(R.string.paired_quic_hosts_displays_protocol_failure),
+                )
             }
         }
 
     /**
-     * Render a bounded application preview for the single Host-row TextView.
+     * Build one button per validated Display and bind selection by opaque ID.
      *
-     * <p>The complete catalog remains available in the controller model, while the main thread
-     * formats at most [MAXIMUM_VISIBLE_APPLICATION_ROWS] records and one omitted-count summary.
-     *
-     * @param applications Complete validated application catalog.
-     * @return Bounded localized preview.
+     * @param container Host-row Display button container.
+     * @param host Immutable Host presentation model.
      */
-    private fun applicationRows(applications: List<QuicApplication>): String =
-        buildString {
-            val visibleCount =
-                minOf(
-                    applications.size,
-                    MAXIMUM_VISIBLE_APPLICATION_ROWS,
-                )
-            for (index in 0 until visibleCount) {
-                if (isNotEmpty()) {
-                    append('\n')
-                }
-                val application = applications[index]
-                append(
-                    getString(
-                        R.string.paired_quic_hosts_apps_item,
-                        application.applicationId,
-                        application.displayName,
-                    ),
-                )
+    private fun bindDisplayChoices(
+        container: LinearLayout,
+        host: PairedQuicHostModel,
+    ) {
+        container.removeAllViews()
+        container.visibility =
+            if (host.displayCatalogState == PairedQuicDisplayCatalogState.COMPLETE) {
+                View.VISIBLE
+            } else {
+                View.GONE
             }
-            val hiddenCount = applications.size - visibleCount
-            if (hiddenCount > 0) {
-                if (isNotEmpty()) {
-                    append('\n')
-                }
-                append(
-                    getString(
-                        R.string.paired_quic_hosts_apps_more,
-                        hiddenCount,
-                    ),
+        for ((index, display) in host.displays.withIndex()) {
+            val button = Button(this)
+            button.isAllCaps = false
+            button.text =
+                displayChoiceText(
+                    display,
+                    display == host.selectedDisplay,
+                    index + 1,
                 )
+            button.setOnClickListener {
+                val displayId = display.copyDisplayId()
+                try {
+                    controller?.selectDisplay(host.hostId, displayId)
+                } finally {
+                    Arrays.fill(displayId, 0.toByte())
+                }
             }
+            container.addView(button)
         }
+    }
+
+    /**
+     * Format one Display choice without exposing its opaque ID.
+     *
+     * @param display Validated Display record.
+     * @param selected Whether this exact record is selected.
+     * @param ordinal One-based position in the immutable catalog snapshot.
+     * @return Localized button label.
+     */
+    private fun displayChoiceText(
+        display: QuicDisplayTarget,
+        selected: Boolean,
+        ordinal: Int,
+    ): String {
+        val metadataDetail =
+            if (display.metadataKnown) {
+                getString(
+                    R.string.paired_quic_hosts_display_details,
+                    display.label,
+                    display.width,
+                    display.height,
+                    display.refreshRateNumerator.toDouble() /
+                        display.refreshRateDenominator.toDouble(),
+                    display.originX,
+                    display.originY,
+                )
+            } else {
+                display.label
+            }
+        val detail =
+            getString(
+                R.string.paired_quic_hosts_display_choice_numbered,
+                ordinal,
+                metadataDetail,
+            )
+        return if (selected) {
+            getString(R.string.paired_quic_hosts_display_selected_button, detail)
+        } else {
+            detail
+        }
+    }
 
     /**
      * Render a stable sanitized failure detail.
@@ -399,6 +449,10 @@ class PairedQuicHostsActivity : AppCompatActivity() {
                 getString(R.string.paired_quic_hosts_failure_app_list)
             }
 
+            PairedQuicHostFailure.DISPLAY_CATALOG_FAILED -> {
+                getString(R.string.paired_quic_hosts_failure_display_catalog)
+            }
+
             null -> {
                 getString(R.string.paired_quic_hosts_failure_session)
             }
@@ -415,9 +469,6 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     }
 
     companion object {
-        /** Maximum application records formatted into one Host-row TextView. */
-        internal const val MAXIMUM_VISIBLE_APPLICATION_ROWS = 32
-
         /**
          * Build an explicit in-app Intent for the paired QUIC Host directory.
          *

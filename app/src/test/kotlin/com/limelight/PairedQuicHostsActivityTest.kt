@@ -3,10 +3,11 @@ package com.limelight
 import android.content.ComponentName
 import android.content.Context
 import android.view.View
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
-import com.limelight.nvstream.quic.QuicApplication
+import com.limelight.nvstream.quic.QuicDisplayTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -18,16 +19,16 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * Exercises the paired QUIC Host Activity's truthful product boundary and manifest exposure.
+ * Exercises the paired QUIC Host Activity's explicit Display-selection boundary.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
 class PairedQuicHostsActivityTest {
     /**
-     * Verifies the page explicitly distinguishes a READY control probe from media streaming.
+     * Verifies a READY Host presents Displays without implicitly selecting Desktop.
      */
     @Test
-    fun pageExplainsControlProbeIsNotMediaStreaming() {
+    fun readyHostRequiresExplicitDisplaySelection() {
         assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val context = ApplicationProvider.getApplicationContext<Context>()
         val intent = PairedQuicHostsActivity.createIntent(context)
@@ -49,10 +50,8 @@ class PairedQuicHostsActivityTest {
                     .findViewById<TextView>(R.id.paired_quic_hosts_intro)
                     .text
                     .toString()
-            assertTrue(intro.contains("control channel"))
-            assertTrue(intro.contains("media streaming is not connected"))
-            assertTrue(intro.contains("complete visible application catalog"))
-            assertTrue(intro.contains("without starting an application"))
+            assertTrue(intro.contains("select the exact screen"))
+            assertTrue(intro.contains("never starts Desktop"))
             assertEquals(
                 View.VISIBLE,
                 activity.findViewById<View>(R.id.paired_quic_hosts_title).visibility,
@@ -78,14 +77,23 @@ class PairedQuicHostsActivityTest {
                             null,
                             null,
                             null,
-                            appListState = PairedQuicAppListState.COMPLETE,
-                            appListCorrelationId = 42,
-                            applications =
+                            displayCatalogState =
+                                PairedQuicDisplayCatalogState.COMPLETE,
+                            displayCatalogCorrelationId = 42,
+                            displayCatalogRevision = 7,
+                            displays =
                                 listOf(
-                                    QuicApplication(
-                                        "desktop".toByteArray(),
+                                    QuicDisplayTarget(
+                                        ByteArray(16).also { it[15] = 1 },
                                         "Desktop".toByteArray(),
-                                        null,
+                                        1920,
+                                        1080,
+                                        60,
+                                        1,
+                                        0,
+                                        0,
+                                        QuicDisplayTarget.FLAG_METADATA_KNOWN or
+                                            QuicDisplayTarget.FLAG_PRIMARY,
                                     ),
                                 ),
                         ),
@@ -107,17 +115,25 @@ class PairedQuicHostsActivityTest {
                     .findViewById<TextView>(R.id.paired_quic_host_ping)
                     .text
                     .toString()
-            val applications =
+            val displays =
                 row
-                    .findViewById<TextView>(R.id.paired_quic_host_applications)
+                    .findViewById<TextView>(R.id.paired_quic_host_displays)
                     .text
                     .toString()
+            val choices =
+                row.findViewById<LinearLayout>(
+                    R.id.paired_quic_host_display_choices,
+                )
             assertTrue(state.contains("READY"))
-            assertTrue(state.contains("Media streaming is not connected"))
+            assertTrue(state.contains("Choose a screen"))
             assertTrue(ping.contains("accepted by the local send queue"))
             assertTrue(ping.contains("waiting for the Host response"))
-            assertTrue(applications.contains("desktop"))
-            assertTrue(applications.contains("Desktop"))
+            assertTrue(displays.contains("1 available"))
+            assertTrue(displays.contains("choose one"))
+            assertEquals(1, choices.childCount)
+            assertTrue((choices.getChildAt(0) as Button).text.contains("Desktop"))
+            assertTrue((choices.getChildAt(0) as Button).text.startsWith("Screen 1:"))
+            assertFalse((choices.getChildAt(0) as Button).text.contains("Selected"))
         } finally {
             controller.pause().stop().destroy()
             val application =
@@ -126,9 +142,9 @@ class PairedQuicHostsActivityTest {
         }
     }
 
-    /** Verifies the main-thread TextView formats only a bounded preview of a complete catalog. */
+    /** Verifies every bounded Display is a distinct choice and only an explicit one is selected. */
     @Test
-    fun applicationCatalogTextIsBoundedAndSummarizesOmittedRows() {
+    fun displayCatalogBuildsOneChoicePerDisplay() {
         assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller =
@@ -141,13 +157,18 @@ class PairedQuicHostsActivityTest {
                 .resume()
         try {
             val activity = controller.get()
-            val applications =
-                (0 until 4_096).map {
-                    val suffix = it.toString().padStart(4, '0')
-                    QuicApplication(
-                        "application-$suffix".toByteArray(),
-                        "Application $suffix".toByteArray(),
-                        null,
+            val displays =
+                (1..32).map {
+                    QuicDisplayTarget(
+                        ByteArray(16).also { id -> id[15] = it.toByte() },
+                        "Screen $it".toByteArray(),
+                        2560,
+                        1440,
+                        60,
+                        1,
+                        (it - 1) * 2560,
+                        0,
+                        QuicDisplayTarget.FLAG_METADATA_KNOWN,
                     )
                 }
             val render =
@@ -170,9 +191,12 @@ class PairedQuicHostsActivityTest {
                             null,
                             null,
                             null,
-                            appListState = PairedQuicAppListState.COMPLETE,
-                            appListCorrelationId = 42,
-                            applications = applications,
+                            displayCatalogState =
+                                PairedQuicDisplayCatalogState.COMPLETE,
+                            displayCatalogCorrelationId = 42,
+                            displayCatalogRevision = 7,
+                            displays = displays,
+                            selectedDisplay = displays.last(),
                         ),
                     ),
                     loadFailed = false,
@@ -183,18 +207,73 @@ class PairedQuicHostsActivityTest {
                 activity
                     .findViewById<LinearLayout>(R.id.paired_quic_hosts_container)
                     .getChildAt(0)
-            val rendered =
+            val choices =
+                row.findViewById<LinearLayout>(
+                    R.id.paired_quic_host_display_choices,
+                )
+            assertEquals(32, choices.childCount)
+            assertFalse((choices.getChildAt(0) as Button).text.contains("Selected"))
+            assertTrue((choices.getChildAt(31) as Button).text.startsWith("Selected"))
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /**
+     * Verifies installing the row listener cannot re-enable a connection attempt in progress.
+     */
+    @Test
+    fun startingHostRowAndActionRemainDisabled() {
+        assumeTrue(BuildConfig.QUIC_TRANSPORT)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            val render =
+                PairedQuicHostsActivity::class.java.getDeclaredMethod(
+                    "render",
+                    PairedQuicHostsModel::class.java,
+                )
+            render.isAccessible = true
+            render.invoke(
+                activity,
+                PairedQuicHostsModel(
+                    listOf(
+                        PairedQuicHostModel(
+                            "01020304-0506-0708-090a-0b0c0d0e0f10",
+                            "sunshine.local",
+                            47989,
+                            PairedQuicHostConnectionState.STARTING,
+                            PairedQuicHostInfoProbeState.NOT_SENT,
+                            null,
+                            null,
+                            null,
+                            null,
+                        ),
+                    ),
+                    loadFailed = false,
+                ),
+            )
+
+            val row =
+                activity
+                    .findViewById<LinearLayout>(R.id.paired_quic_hosts_container)
+                    .getChildAt(0)
+            assertFalse(row.isClickable)
+            assertFalse(
                 row
-                    .findViewById<TextView>(R.id.paired_quic_host_applications)
-                    .text
-                    .toString()
-            assertTrue(rendered.contains("Visible applications (4096)"))
-            assertTrue(rendered.contains("application-0031"))
-            assertFalse(rendered.contains("application-0032"))
-            assertTrue(rendered.contains("4064 more applications not shown"))
-            assertEquals(
-                PairedQuicHostsActivity.MAXIMUM_VISIBLE_APPLICATION_ROWS + 2,
-                rendered.lineSequence().count(),
+                    .findViewById<Button>(R.id.paired_quic_host_test_connection)
+                    .isEnabled,
             )
         } finally {
             controller.pause().stop().destroy()

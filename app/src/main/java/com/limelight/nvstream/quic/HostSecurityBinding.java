@@ -26,6 +26,16 @@ public final class HostSecurityBinding {
     public static final long ACL_PERMISSION_MASK = 0x7fL;
 
     /**
+     * ACL permission required to create a connection-scoped Stream Session.
+     */
+    public static final long ACL_PERMISSION_START_STREAM_SESSION = 0x01L;
+
+    /**
+     * ACL permission required to read the available Host Display catalog.
+     */
+    public static final long ACL_PERMISSION_VIEW_DISPLAYS = 0x10L;
+
+    /**
      * ACL permission required to read the visible application catalog.
      */
     public static final long ACL_PERMISSION_VIEW_CATALOG = 0x10L;

@@ -242,6 +242,57 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
+     * Verifies typed Display Catalog snapshots and failures retain current Host ownership while
+     * stale-generation events are dropped.
+     */
+    @Test
+    fun typedDisplayCatalogEventsForwardOnlyForCurrentReadyGeneration() {
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime = runtime(MutableBindingLookup(testBinding()), factory)
+        try {
+            startedHandle(
+                runtime.startStreamingSession(
+                    request(),
+                    StreamingSessionListener(events::add),
+                ),
+            )
+            val actor = factory.actors.single()
+            actor.ready(admissionResponse())
+            val snapshot =
+                DisplayCatalogSnapshot(
+                    3,
+                    7,
+                    listOf(displayTarget()),
+                )
+
+            actor.displayCatalog(snapshot)
+            actor.displayCatalogFailure(4, ProtocolV1FailureStatus.INTERNAL)
+
+            assertEquals(4, events.size)
+            val received = events[2] as StreamingSessionEvent.DisplayCatalogReceived
+            assertEquals(HOST_ID_TEXT, received.hostId)
+            assertEquals(41L, received.generation)
+            assertSame(snapshot, received.snapshot)
+            val failed = events[3] as StreamingSessionEvent.DisplayCatalogRequestFailed
+            assertEquals(HOST_ID_TEXT, failed.hostId)
+            assertEquals(41L, failed.generation)
+            assertEquals(4L, failed.correlationId)
+            assertEquals(ProtocolV1FailureStatus.INTERNAL, failed.status)
+
+            actor.displayCatalog(snapshot, generation = 42)
+            actor.displayCatalogFailure(
+                5,
+                ProtocolV1FailureStatus.CONFLICT,
+                generation = 42,
+            )
+            assertEquals(4, events.size)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
      * Verifies the public handle routes non-blocking Control writes only to its exact current READY
      * actor and defensively owns every caller array.
      */
@@ -254,6 +305,7 @@ class StreamingSessionRuntimeTest {
             val actor = factory.actors.single()
             assertNull(handle.sendControlRequest(0x0200, byteArrayOf(1)))
             assertNull(handle.sendGetAppListRequest(null, 64))
+            assertNull(handle.sendGetDisplayListRequest())
             assertFalse(handle.sendPingResponse(3, byteArrayOf()))
             assertFalse(handle.finishControlStream())
             assertEquals(0, actor.controlRequestCalls.get())
@@ -264,6 +316,7 @@ class StreamingSessionRuntimeTest {
             val pingToken = byteArrayOf(7, 6, 5)
             assertEquals(3L, handle.sendControlRequest(0x0200, requestPayload))
             assertEquals(3L, handle.sendGetAppListRequest(appListCursor, 64))
+            assertEquals(3L, handle.sendGetDisplayListRequest())
             assertTrue(handle.sendPingResponse(2, pingToken))
             assertTrue(handle.finishControlStream())
             requestPayload.fill(0)
@@ -278,6 +331,7 @@ class StreamingSessionRuntimeTest {
             assertEquals(64, actor.lastAppListMaximumEntries.get())
             assertEquals(1, actor.controlRequestCalls.get())
             assertEquals(1, actor.appListRequestCalls.get())
+            assertEquals(1, actor.displayCatalogRequestCalls.get())
             assertEquals(1, actor.pingResponseCalls.get())
             assertEquals(1, actor.finishCalls.get())
 
@@ -288,6 +342,7 @@ class StreamingSessionRuntimeTest {
             replacementActor.ready(admissionResponse())
             assertNull(handle.sendControlRequest(0x0200, byteArrayOf(2)))
             assertNull(handle.sendGetAppListRequest(null, 64))
+            assertNull(handle.sendGetDisplayListRequest())
             assertEquals(0, replacementActor.controlRequestCalls.get())
             assertEquals(3L, replacement.sendControlRequest(0x0200, byteArrayOf(3)))
             replacement.close()
@@ -1074,6 +1129,7 @@ class StreamingSessionRuntimeTest {
         val resourceLimitCloseCalls = AtomicInteger()
         val controlRequestCalls = AtomicInteger()
         val appListRequestCalls = AtomicInteger()
+        val displayCatalogRequestCalls = AtomicInteger()
         val pingResponseCalls = AtomicInteger()
         val finishCalls = AtomicInteger()
         val lastRequestPayload = AtomicReference<ByteArray?>()
@@ -1110,6 +1166,11 @@ class StreamingSessionRuntimeTest {
             appListRequestCalls.incrementAndGet()
             lastAppListCursor.set(cursor?.clone())
             lastAppListMaximumEntries.set(maximumEntries)
+            return requestResult.get()
+        }
+
+        override fun sendGetDisplayListRequest(): Long? {
+            displayCatalogRequestCalls.incrementAndGet()
             return requestResult.get()
         }
 
@@ -1215,6 +1276,32 @@ class StreamingSessionRuntimeTest {
                 ),
             )
         }
+
+        fun displayCatalog(
+            snapshot: DisplayCatalogSnapshot,
+            generation: Long = 41,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.DisplayCatalogReceived(
+                    generation,
+                    snapshot,
+                ),
+            )
+        }
+
+        fun displayCatalogFailure(
+            correlationId: Long,
+            status: ProtocolV1FailureStatus,
+            generation: Long = 41,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.DisplayCatalogRequestFailed(
+                    generation,
+                    correlationId,
+                    status,
+                ),
+            )
+        }
     }
 
     private class RejectingCallbackExecutor(
@@ -1311,6 +1398,20 @@ class StreamingSessionRuntimeTest {
                 0x7f,
                 2,
                 HostSecurityBinding.VISIBILITY_SHARED,
+            )
+
+        fun displayTarget(): QuicDisplayTarget =
+            QuicDisplayTarget(
+                ByteArray(16).also { it[0] = 1 },
+                "Desktop".toByteArray(),
+                1920,
+                1080,
+                60,
+                1,
+                0,
+                0,
+                QuicDisplayTarget.FLAG_PRIMARY or
+                    QuicDisplayTarget.FLAG_METADATA_KNOWN,
             )
 
         fun startedHandle(result: StreamingSessionStartResult): StreamingSessionHandle {

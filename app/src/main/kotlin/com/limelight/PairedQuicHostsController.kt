@@ -7,6 +7,7 @@ import com.limelight.nvstream.quic.HostSecurityBinding
 import com.limelight.nvstream.quic.PairedHostEndpoint
 import com.limelight.nvstream.quic.ProtocolV1FailureStatus
 import com.limelight.nvstream.quic.QuicApplication
+import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.nvstream.quic.QuicSecurityRuntime
 import com.limelight.nvstream.quic.StreamingConnectionFailure
 import com.limelight.nvstream.quic.StreamingSessionEvent
@@ -78,6 +79,26 @@ internal enum class PairedQuicAppListState {
 }
 
 /**
+ * Display Catalog synchronization state for one authenticated paired Host.
+ */
+internal enum class PairedQuicDisplayCatalogState {
+    /** Host information is not authenticated, so no Display request is legal. */
+    NOT_REQUESTED,
+
+    /** The authenticated Principal does not have VIEW_DISPLAYS permission. */
+    NOT_AUTHORIZED,
+
+    /** One bounded complete Display Catalog snapshot is being requested. */
+    LOADING,
+
+    /** The complete snapshot passed strict native and controller validation. */
+    COMPLETE,
+
+    /** Display Catalog synchronization failed. */
+    FAILED,
+}
+
+/**
  * Stable start or lifecycle failure category for a paired Host connection test.
  */
 internal enum class PairedQuicHostFailure {
@@ -107,6 +128,9 @@ internal enum class PairedQuicHostFailure {
 
     /** A catalog page violated correlation, ordering, cursor, or resource invariants. */
     APP_LIST_FAILED,
+
+    /** The Display Catalog violated correlation, generation, or resource invariants. */
+    DISPLAY_CATALOG_FAILED,
 }
 
 /**
@@ -130,6 +154,12 @@ internal enum class PairedQuicHostFailure {
  * @property appListFailureStatus Defined Host failure status when [appListState] is
  * [PairedQuicAppListState.FAILED] without a connection-level protocol failure.
  * @property applications Last fully validated catalog snapshot; partial pages are never exposed.
+ * @property displayCatalogState Current complete Display Catalog synchronization state.
+ * @property displayCatalogCorrelationId Current or final GET_DISPLAY_LIST correlation.
+ * @property displayCatalogFailureStatus Defined Host failure status when the request failed.
+ * @property displayCatalogRevision Nonzero opaque revision of [displays], or `null`.
+ * @property displays Last fully validated Host Display snapshot.
+ * @property selectedDisplay Exact user-selected Display from [displays], or `null`.
  */
 internal data class PairedQuicHostModel(
     val hostId: String,
@@ -145,6 +175,13 @@ internal data class PairedQuicHostModel(
     val appListCorrelationId: Long? = null,
     val appListFailureStatus: ProtocolV1FailureStatus? = null,
     val applications: List<QuicApplication> = emptyList(),
+    val displayCatalogState: PairedQuicDisplayCatalogState =
+        PairedQuicDisplayCatalogState.NOT_REQUESTED,
+    val displayCatalogCorrelationId: Long? = null,
+    val displayCatalogFailureStatus: ProtocolV1FailureStatus? = null,
+    val displayCatalogRevision: Long? = null,
+    val displays: List<QuicDisplayTarget> = emptyList(),
+    val selectedDisplay: QuicDisplayTarget? = null,
 )
 
 /**
@@ -239,6 +276,8 @@ internal class PairedQuicHostsController(
         val stagedApplicationIds = HashSet<String>()
         val observedAppListCursors = ArrayList<ByteArray>()
         var lastStagedApplicationId: ByteArray? = null
+        var displayCatalogRequestInProgress = false
+        var deferredDisplayCatalogResult: StreamingSessionEvent? = null
     }
 
     private val lock = Any()
@@ -479,6 +518,7 @@ internal class PairedQuicHostsController(
             entry.deferredHostInfo = null
             entry.deferredHostPings.clear()
             clearAppListProgressLocked(entry)
+            clearDisplayCatalogProgressLocked(entry)
             entry.model =
                 entry.model.copy(
                     connectionState = PairedQuicHostConnectionState.STARTING,
@@ -490,6 +530,12 @@ internal class PairedQuicHostsController(
                     appListState = PairedQuicAppListState.NOT_REQUESTED,
                     appListCorrelationId = null,
                     appListFailureStatus = null,
+                    displayCatalogState = PairedQuicDisplayCatalogState.NOT_REQUESTED,
+                    displayCatalogCorrelationId = null,
+                    displayCatalogFailureStatus = null,
+                    displayCatalogRevision = null,
+                    displays = emptyList(),
+                    selectedDisplay = null,
                 )
             start = Start(entry, entry.attempt, entry.hostId.clone())
             startingModel = rebuildModelLocked(loadFailed = false)
@@ -511,6 +557,50 @@ internal class PairedQuicHostsController(
                 Arrays.fill(start.hostId, 0.toByte())
             }
         acceptStartResult(start.entry, start.attempt, result)
+        return true
+    }
+
+    /**
+     * Select one exact Display from the current authenticated snapshot.
+     *
+     * <p>Labels are never compared. The opaque ID must match a record in the exact current
+     * catalog; a stale, unknown, loading, or disconnected selection is rejected without changing
+     * the model.
+     *
+     * @param hostId Canonical Host UUID from [PairedQuicHostModel.hostId].
+     * @param displayId Exact opaque 16-byte ID copied from [QuicDisplayTarget.copyDisplayId].
+     * @return Whether the current snapshot accepted and published the selection.
+     */
+    fun selectDisplay(
+        hostId: String,
+        displayId: ByteArray,
+    ): Boolean {
+        val published: PairedQuicHostsModel
+        synchronized(lock) {
+            if (closed) {
+                return false
+            }
+            val entry = entries[hostId] ?: return false
+            if (entry.model.connectionState != PairedQuicHostConnectionState.READY ||
+                entry.model.displayCatalogState !=
+                PairedQuicDisplayCatalogState.COMPLETE ||
+                entry.model.displayCatalogRevision == null
+            ) {
+                return false
+            }
+            val selected =
+                entry.model.displays.firstOrNull { display ->
+                    val candidateId = display.copyDisplayId()
+                    try {
+                        MessageDigest.isEqual(candidateId, displayId)
+                    } finally {
+                        Arrays.fill(candidateId, 0.toByte())
+                    }
+                } ?: return false
+            entry.model = entry.model.copy(selectedDisplay = selected)
+            published = rebuildModelLocked(loadFailed = false)
+        }
+        onModelChanged(published)
         return true
     }
 
@@ -603,6 +693,7 @@ internal class PairedQuicHostsController(
                                 entry.deferredHostInfo = null
                                 entry.deferredHostPings.clear()
                                 clearAppListProgressLocked(entry)
+                                clearDisplayCatalogProgressLocked(entry)
                                 entry.model =
                                     entry.model.copy(
                                         connectionState = PairedQuicHostConnectionState.FAILED,
@@ -615,6 +706,13 @@ internal class PairedQuicHostsController(
                                         appListCorrelationId = null,
                                         appListFailureStatus = null,
                                         applications = emptyList(),
+                                        displayCatalogState =
+                                            PairedQuicDisplayCatalogState.NOT_REQUESTED,
+                                        displayCatalogCorrelationId = null,
+                                        displayCatalogFailureStatus = null,
+                                        displayCatalogRevision = null,
+                                        displays = emptyList(),
+                                        selectedDisplay = null,
                                     )
                             }
 
@@ -624,6 +722,7 @@ internal class PairedQuicHostsController(
                                 entry.deferredHostInfo = null
                                 entry.deferredHostPings.clear()
                                 clearAppListProgressLocked(entry)
+                                clearDisplayCatalogProgressLocked(entry)
                                 entry.model =
                                     entry.model.copy(
                                         connectionState = PairedQuicHostConnectionState.FAILED,
@@ -636,6 +735,13 @@ internal class PairedQuicHostsController(
                                         appListCorrelationId = null,
                                         appListFailureStatus = null,
                                         applications = emptyList(),
+                                        displayCatalogState =
+                                            PairedQuicDisplayCatalogState.NOT_REQUESTED,
+                                        displayCatalogCorrelationId = null,
+                                        displayCatalogFailureStatus = null,
+                                        displayCatalogRevision = null,
+                                        displays = emptyList(),
+                                        selectedDisplay = null,
                                     )
                             }
                         }
@@ -649,7 +755,7 @@ internal class PairedQuicHostsController(
 
             is StreamingSessionEvent.HostInfoUpdated -> {
                 var handleToClose: StreamingSessionHandle? = null
-                var catalogRequest: CatalogRequest? = null
+                var displayRequest: DisplayCatalogRequest? = null
                 val published =
                     synchronized(lock) {
                         if (!isCurrentLocked(entry, attempt)) {
@@ -664,8 +770,8 @@ internal class PairedQuicHostsController(
                         if (!acceptHostInfoLocked(entry, event)) {
                             handleToClose = failHostInfoLocked(entry)
                         } else {
-                            catalogRequest =
-                                prepareInitialAppListLocked(
+                            displayRequest =
+                                prepareInitialDisplayCatalogLocked(
                                     entry,
                                     attempt,
                                 )
@@ -674,12 +780,16 @@ internal class PairedQuicHostsController(
                     }
                 closeHandle(handleToClose)
                 onModelChanged(published)
-                catalogRequest?.let(::queueAppListRequest)
+                displayRequest?.let(::queueDisplayCatalogRequest)
             }
 
             is StreamingSessionEvent.AppListPageReceived,
             is StreamingSessionEvent.AppListRequestFailed,
             -> handleAppListResult(entry, attempt, event)
+
+            is StreamingSessionEvent.DisplayCatalogReceived,
+            is StreamingSessionEvent.DisplayCatalogRequestFailed,
+            -> handleDisplayCatalogResult(entry, attempt, event)
 
             is StreamingSessionEvent.HostPingRequest -> {
                 echoHostPing(entry, attempt, event)
@@ -778,7 +888,7 @@ internal class PairedQuicHostsController(
                 null
             }
         var handleToClose: StreamingSessionHandle? = null
-        var catalogRequest: CatalogRequest? = null
+        var displayRequest: DisplayCatalogRequest? = null
         val published =
             synchronized(lock) {
                 if (
@@ -809,8 +919,8 @@ internal class PairedQuicHostsController(
                         if (!acceptHostInfoLocked(entry, deferred)) {
                             handleToClose = failHostInfoLocked(entry)
                         } else {
-                            catalogRequest =
-                                prepareInitialAppListLocked(
+                            displayRequest =
+                                prepareInitialDisplayCatalogLocked(
                                     entry,
                                     attempt,
                                 )
@@ -821,7 +931,7 @@ internal class PairedQuicHostsController(
             }
         closeHandle(handleToClose)
         onModelChanged(published)
-        catalogRequest?.let(::queueAppListRequest)
+        displayRequest?.let(::queueDisplayCatalogRequest)
     }
 
     /**
@@ -856,6 +966,249 @@ internal class PairedQuicHostsController(
                 )
         }
         return valid
+    }
+
+    /**
+     * Begin Display Catalog synchronization only after authenticated Host information grants
+     * VIEW_DISPLAYS.
+     *
+     * @param entry Current READY entry.
+     * @param attempt Exact connection attempt.
+     * @return Reserved request to issue outside [lock], or `null` without permission.
+     */
+    private fun prepareInitialDisplayCatalogLocked(
+        entry: Entry,
+        attempt: Long,
+    ): DisplayCatalogRequest? {
+        clearDisplayCatalogProgressLocked(entry)
+        val hostInfo = requireNotNull(entry.model.hostInfo)
+        if (hostInfo.aclPermissionBits and
+            HostSecurityBinding.ACL_PERMISSION_VIEW_DISPLAYS == 0L
+        ) {
+            entry.model =
+                entry.model.copy(
+                    displayCatalogState = PairedQuicDisplayCatalogState.NOT_AUTHORIZED,
+                    displayCatalogCorrelationId = null,
+                    displayCatalogFailureStatus = null,
+                    displayCatalogRevision = null,
+                    displays = emptyList(),
+                    selectedDisplay = null,
+                )
+            return null
+        }
+        check(isCurrentLocked(entry, attempt)) {
+            "Display Catalog request must belong to the current connection attempt"
+        }
+        val handle = checkNotNull(entry.handle) {
+            "Display Catalog request requires a current READY handle"
+        }
+        val generation = checkNotNull(entry.readyGeneration) {
+            "Display Catalog request requires a READY generation"
+        }
+        entry.displayCatalogRequestInProgress = true
+        entry.model =
+            entry.model.copy(
+                displayCatalogState = PairedQuicDisplayCatalogState.LOADING,
+                displayCatalogCorrelationId = null,
+                displayCatalogFailureStatus = null,
+                displayCatalogRevision = null,
+                displays = emptyList(),
+                selectedDisplay = null,
+            )
+        return DisplayCatalogRequest(entry, attempt, handle, generation)
+    }
+
+    /**
+     * Submit one strict GET_DISPLAY_LIST request and reconcile a response coalesced with the send.
+     *
+     * @param request Controller-owned immutable request reservation.
+     */
+    private fun queueDisplayCatalogRequest(request: DisplayCatalogRequest) {
+        val correlationId =
+            try {
+                request.handle.sendGetDisplayListRequest()
+            } catch (_: RuntimeException) {
+                null
+            }
+        var handleToClose: StreamingSessionHandle? = null
+        var published: PairedQuicHostsModel? = null
+        synchronized(lock) {
+            if (!isCurrentLocked(request.entry, request.attempt) ||
+                request.entry.handle !== request.handle ||
+                request.entry.readyGeneration != request.generation ||
+                request.entry.model.connectionState !=
+                PairedQuicHostConnectionState.READY ||
+                request.entry.model.displayCatalogState !=
+                PairedQuicDisplayCatalogState.LOADING ||
+                !request.entry.displayCatalogRequestInProgress
+            ) {
+                return
+            }
+            request.entry.displayCatalogRequestInProgress = false
+            if (correlationId == null) {
+                handleToClose = failDisplayCatalogLocked(request.entry)
+            } else {
+                request.entry.model =
+                    request.entry.model.copy(
+                        displayCatalogCorrelationId = correlationId,
+                    )
+                val deferred = request.entry.deferredDisplayCatalogResult
+                request.entry.deferredDisplayCatalogResult = null
+                if (deferred != null) {
+                    handleToClose =
+                        processDisplayCatalogResultLocked(
+                            request.entry,
+                            deferred,
+                        )
+                }
+            }
+            published = rebuildModelLocked(loadFailed = false)
+        }
+        closeHandle(handleToClose)
+        published?.let(onModelChanged)
+    }
+
+    /**
+     * Consume one typed Display Catalog snapshot or status on its exact attempt and generation.
+     *
+     * @param entry Entry captured by the runtime listener.
+     * @param attempt Exact connection attempt.
+     * @param event Typed snapshot or failure status.
+     */
+    private fun handleDisplayCatalogResult(
+        entry: Entry,
+        attempt: Long,
+        event: StreamingSessionEvent,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var published: PairedQuicHostsModel? = null
+        synchronized(lock) {
+            if (!isCurrentLocked(entry, attempt)) {
+                return
+            }
+            if (entry.displayCatalogRequestInProgress &&
+                entry.model.displayCatalogCorrelationId == null
+            ) {
+                if (entry.deferredDisplayCatalogResult == null) {
+                    entry.deferredDisplayCatalogResult = event
+                    return
+                }
+                handleToClose = failDisplayCatalogLocked(entry)
+            } else {
+                handleToClose =
+                    processDisplayCatalogResultLocked(
+                        entry,
+                        event,
+                    )
+            }
+            published = rebuildModelLocked(loadFailed = false)
+        }
+        closeHandle(handleToClose)
+        published?.let(onModelChanged)
+    }
+
+    /**
+     * Apply one Display Catalog result or fail the connection on mismatched ownership.
+     *
+     * @param entry Current authenticated entry.
+     * @param event Typed snapshot or failure status.
+     * @return Detached protocol-invalid handle to close, if any.
+     */
+    private fun processDisplayCatalogResultLocked(
+        entry: Entry,
+        event: StreamingSessionEvent,
+    ): StreamingSessionHandle? {
+        val eventHostId: String
+        val eventGeneration: Long
+        val eventCorrelationId: Long
+        when (event) {
+            is StreamingSessionEvent.DisplayCatalogReceived -> {
+                eventHostId = event.hostId
+                eventGeneration = event.generation
+                eventCorrelationId = event.snapshot.correlationId
+            }
+
+            is StreamingSessionEvent.DisplayCatalogRequestFailed -> {
+                eventHostId = event.hostId
+                eventGeneration = event.generation
+                eventCorrelationId = event.correlationId
+            }
+
+            else -> return failDisplayCatalogLocked(entry)
+        }
+
+        val validContext =
+            entry.model.connectionState == PairedQuicHostConnectionState.READY &&
+                entry.model.hostInfoProbeState ==
+                PairedQuicHostInfoProbeState.AUTHENTICATED &&
+                entry.model.displayCatalogState ==
+                PairedQuicDisplayCatalogState.LOADING &&
+                entry.handle != null &&
+                entry.readyGeneration == eventGeneration &&
+                entry.model.hostId == eventHostId &&
+                entry.model.displayCatalogCorrelationId == eventCorrelationId
+        if (!validContext) {
+            return failDisplayCatalogLocked(entry)
+        }
+
+        clearDisplayCatalogProgressLocked(entry)
+        if (event is StreamingSessionEvent.DisplayCatalogRequestFailed) {
+            entry.model =
+                entry.model.copy(
+                    displayCatalogState = PairedQuicDisplayCatalogState.FAILED,
+                    displayCatalogCorrelationId = event.correlationId,
+                    displayCatalogFailureStatus = event.status,
+                )
+            return null
+        }
+        val snapshot =
+            (event as StreamingSessionEvent.DisplayCatalogReceived).snapshot
+        entry.model =
+            entry.model.copy(
+                displayCatalogState = PairedQuicDisplayCatalogState.COMPLETE,
+                displayCatalogCorrelationId = snapshot.correlationId,
+                displayCatalogFailureStatus = null,
+                displayCatalogRevision = snapshot.catalogRevision,
+                displays = snapshot.displays,
+            )
+        return null
+    }
+
+    /**
+     * Fail one Display Catalog protocol transaction closed.
+     *
+     * @param entry Current entry.
+     * @return Detached handle that must close outside [lock].
+     */
+    private fun failDisplayCatalogLocked(entry: Entry): StreamingSessionHandle? {
+        val handle = entry.handle
+        entry.handle = null
+        entry.readyGeneration = null
+        entry.deferredHostInfo = null
+        entry.deferredHostPings.clear()
+        clearAppListProgressLocked(entry)
+        clearDisplayCatalogProgressLocked(entry)
+        entry.attempt = nextAttempt++
+        entry.model =
+            entry.model.copy(
+                connectionState = PairedQuicHostConnectionState.FAILED,
+                failure = PairedQuicHostFailure.DISPLAY_CATALOG_FAILED,
+                transportFailure = StreamingConnectionFailure.PROTOCOL_FAILED,
+                displayCatalogState = PairedQuicDisplayCatalogState.FAILED,
+                displayCatalogCorrelationId = null,
+                displayCatalogFailureStatus = null,
+            )
+        return handle
+    }
+
+    /**
+     * Discard a controller-side Display Catalog request reservation.
+     *
+     * @param entry Entry whose pending result must not become visible.
+     */
+    private fun clearDisplayCatalogProgressLocked(entry: Entry) {
+        entry.displayCatalogRequestInProgress = false
+        entry.deferredDisplayCatalogResult = null
     }
 
     /**
@@ -1250,6 +1603,7 @@ internal class PairedQuicHostsController(
         entry.deferredHostInfo = null
         entry.deferredHostPings.clear()
         clearAppListProgressLocked(entry)
+        clearDisplayCatalogProgressLocked(entry)
         entry.attempt = nextAttempt++
         entry.model =
             entry.model.copy(
@@ -1390,6 +1744,7 @@ internal class PairedQuicHostsController(
         entry.deferredHostInfo = null
         entry.deferredHostPings.clear()
         clearAppListProgressLocked(entry)
+        clearDisplayCatalogProgressLocked(entry)
         entry.attempt = nextAttempt++
         entry.model =
             entry.model.copy(
@@ -1408,6 +1763,12 @@ internal class PairedQuicHostsController(
                 appListCorrelationId = null,
                 appListFailureStatus = null,
                 applications = emptyList(),
+                displayCatalogState = PairedQuicDisplayCatalogState.NOT_REQUESTED,
+                displayCatalogCorrelationId = null,
+                displayCatalogFailureStatus = null,
+                displayCatalogRevision = null,
+                displays = emptyList(),
+                selectedDisplay = null,
             )
         return handle
     }
@@ -1427,6 +1788,7 @@ internal class PairedQuicHostsController(
         entry.deferredHostInfo = null
         entry.deferredHostPings.clear()
         clearAppListProgressLocked(entry)
+        clearDisplayCatalogProgressLocked(entry)
         entry.model =
             entry.model.copy(
                 connectionState = PairedQuicHostConnectionState.FAILED,
@@ -1439,6 +1801,11 @@ internal class PairedQuicHostsController(
                 appListCorrelationId = null,
                 appListFailureStatus = null,
                 applications = emptyList(),
+                displayCatalogState = PairedQuicDisplayCatalogState.NOT_REQUESTED,
+                displayCatalogCorrelationId = null,
+                displayCatalogFailureStatus = null,
+                displayCatalogRevision = null,
+                displays = emptyList(),
             )
     }
 
@@ -1474,6 +1841,7 @@ internal class PairedQuicHostsController(
             entry.deferredHostInfo = null
             entry.deferredHostPings.clear()
             clearAppListProgressLocked(entry)
+            clearDisplayCatalogProgressLocked(entry)
             if (resetModels) {
                 entry.model =
                     entry.model.copy(
@@ -1487,6 +1855,12 @@ internal class PairedQuicHostsController(
                         appListCorrelationId = null,
                         appListFailureStatus = null,
                         applications = emptyList(),
+                        displayCatalogState = PairedQuicDisplayCatalogState.NOT_REQUESTED,
+                        displayCatalogCorrelationId = null,
+                        displayCatalogFailureStatus = null,
+                        displayCatalogRevision = null,
+                        displays = emptyList(),
+                        selectedDisplay = null,
                     )
             }
         }
@@ -1579,6 +1953,21 @@ internal class PairedQuicHostsController(
         val handle: StreamingSessionHandle,
         val generation: Long,
         val cursor: ByteArray?,
+    )
+
+    /**
+     * One controller-reserved strict Display Catalog send performed outside [lock].
+     *
+     * @property entry Exact controller entry.
+     * @property attempt Exact connection attempt.
+     * @property handle Exact READY handle.
+     * @property generation Exact READY transport generation.
+     */
+    private data class DisplayCatalogRequest(
+        val entry: Entry,
+        val attempt: Long,
+        val handle: StreamingSessionHandle,
+        val generation: Long,
     )
 
     /**

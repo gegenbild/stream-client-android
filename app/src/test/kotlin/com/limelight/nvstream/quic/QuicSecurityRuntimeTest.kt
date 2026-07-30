@@ -527,6 +527,8 @@ class QuicSecurityRuntimeTest {
                         maximumEntries: Int,
                     ): Long? = null
 
+                    override fun sendGetDisplayListRequest(): Long? = null
+
                     override fun sendPingResponse(
                         correlationId: Long,
                         token: ByteArray,

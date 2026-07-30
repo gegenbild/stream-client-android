@@ -1,12 +1,11 @@
 package com.limelight
 
 import com.limelight.nvstream.jni.ProtocolV1Bridge
-import com.limelight.nvstream.quic.AppListPage
+import com.limelight.nvstream.quic.DisplayCatalogSnapshot
 import com.limelight.nvstream.quic.HostInfoResponse
 import com.limelight.nvstream.quic.HostSecurityBinding
 import com.limelight.nvstream.quic.PairedHostEndpoint
-import com.limelight.nvstream.quic.ProtocolV1FailureStatus
-import com.limelight.nvstream.quic.QuicApplication
+import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.nvstream.quic.StreamingConnectionFailure
 import com.limelight.nvstream.quic.StreamingSessionEvent
 import com.limelight.nvstream.quic.StreamingSessionHandle
@@ -223,14 +222,15 @@ class PairedQuicHostsControllerTest {
     }
 
     /**
-     * Verifies authenticated VIEW_CATALOG paging remains hidden until the final globally ordered
-     * page and that retained opaque cursors are overwritten at completion.
+     * Verifies authentication requests the Display Catalog, never defaults to a Desktop label,
+     * and selects only the exact opaque Display ID chosen by the user.
      */
     @Test
-    fun appListPublishesOnlyCompleteValidatedCatalogAndClearsCursors() {
+    fun authenticatedHostRequiresOpaqueDisplaySelection() {
         val handle = FakeHandle(correlationId = 41L)
         val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(handle))
-        val controller = PairedQuicHostsController(gateway) { }
+        val models = ArrayList<PairedQuicHostsModel>()
+        val controller = PairedQuicHostsController(gateway, models::add)
         try {
             controller.refresh()
             controller.testSecureConnection(HOST_ID_TEXT)
@@ -238,55 +238,56 @@ class PairedQuicHostsControllerTest {
             gateway.emitHostInfo(hostInfoResponse(41))
 
             var host = controller.model.hosts.single()
-            assertEquals(PairedQuicAppListState.LOADING, host.appListState)
-            assertTrue(host.applications.isEmpty())
-            assertEquals(1, handle.appListSendCalls.get())
-            assertNull(handle.lastAppListCursor)
-            assertEquals(64, handle.lastAppListMaximumEntries)
+            assertEquals(PairedQuicHostInfoProbeState.AUTHENTICATED, host.hostInfoProbeState)
+            assertEquals(PairedQuicDisplayCatalogState.LOADING, host.displayCatalogState)
+            assertEquals(1, handle.displayCatalogSendCalls.get())
+            assertEquals(42L, host.displayCatalogCorrelationId)
+            assertTrue(host.displays.isEmpty())
+            assertNull(host.selectedDisplay)
+            assertEquals(0, handle.appListSendCalls.get())
 
-            val cursor = ByteArray(16) { (it + 1).toByte() }
-            gateway.emitAppListPage(
-                appListPage(
+            val first = display(1, "Desktop", primary = true)
+            val second = display(2, "Desktop", primary = false)
+            gateway.emitDisplayCatalog(
+                DisplayCatalogSnapshot(
                     42,
-                    listOf(application("desktop", "Desktop")),
-                    cursor,
+                    9,
+                    listOf(first, second),
                 ),
             )
 
             host = controller.model.hosts.single()
-            assertEquals(PairedQuicAppListState.LOADING, host.appListState)
-            assertTrue(host.applications.isEmpty())
-            assertEquals(2, handle.appListSendCalls.get())
-            assertArrayEquals(cursor, handle.lastAppListCursor)
-            val retainedCursor = retainedControllerCursors(controller).single()
-            assertArrayEquals(cursor, retainedCursor)
+            assertEquals(PairedQuicDisplayCatalogState.COMPLETE, host.displayCatalogState)
+            assertEquals(9L, host.displayCatalogRevision)
+            assertEquals(2, host.displays.size)
+            assertNull(host.selectedDisplay)
+            assertFalse(controller.selectDisplay(HOST_ID_TEXT, "Desktop".toByteArray()))
+            assertNull(controller.model.hosts.single().selectedDisplay)
 
-            gateway.emitAppListPage(
-                appListPage(
-                    43,
-                    listOf(application("steam", "Steam")),
-                    null,
-                ),
-            )
+            val chosenId = second.copyDisplayId()
+            assertTrue(controller.selectDisplay(HOST_ID_TEXT, chosenId))
+            chosenId.fill(0)
 
             host = controller.model.hosts.single()
-            assertEquals(PairedQuicAppListState.COMPLETE, host.appListState)
-            assertEquals(listOf("desktop", "steam"), host.applications.map { it.applicationId })
-            assertEquals(listOf("Desktop", "Steam"), host.applications.map { it.displayName })
-            assertTrue(retainedCursor.all { it == 0.toByte() })
-            assertTrue(retainedControllerCursors(controller).isEmpty())
+            assertArrayEquals(
+                second.copyDisplayId(),
+                requireNotNull(host.selectedDisplay).copyDisplayId(),
+            )
+            assertArrayEquals(first.copyDisplayId(), host.displays.first().copyDisplayId())
+            assertFalse(controller.selectDisplay(HOST_ID_TEXT, ByteArray(16) { 0x7f }))
+            assertArrayEquals(
+                second.copyDisplayId(),
+                requireNotNull(controller.model.hosts.single().selectedDisplay).copyDisplayId(),
+            )
             assertEquals(0, handle.closeCalls.get())
         } finally {
             controller.close()
         }
     }
 
-    /**
-     * Verifies catalog retrieval never starts unless authenticated Host information contains
-     * VIEW_CATALOG.
-     */
+    /** Verifies authenticated Hosts without VIEW_DISPLAYS never receive a catalog request. */
     @Test
-    fun appListIsNotRequestedWithoutViewCatalogPermission() {
+    fun displayCatalogRequiresViewDisplaysPermission() {
         val handle = FakeHandle(correlationId = 41L)
         val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(handle))
         val controller = PairedQuicHostsController(gateway) { }
@@ -299,281 +300,20 @@ class PairedQuicHostsControllerTest {
                     41,
                     aclPermissionBits =
                         HostSecurityBinding.ACL_PERMISSION_MASK and
-                            HostSecurityBinding.ACL_PERMISSION_VIEW_CATALOG.inv(),
+                            HostSecurityBinding.ACL_PERMISSION_VIEW_DISPLAYS.inv(),
                 ),
             )
 
             val host = controller.model.hosts.single()
             assertEquals(PairedQuicHostInfoProbeState.AUTHENTICATED, host.hostInfoProbeState)
-            assertEquals(PairedQuicAppListState.NOT_AUTHORIZED, host.appListState)
-            assertEquals(0, handle.appListSendCalls.get())
-            assertTrue(host.applications.isEmpty())
-        } finally {
-            controller.close()
-        }
-    }
-
-    /**
-     * Verifies duplicate IDs, global out-of-order IDs, and cursor loops fail the exact connection
-     * without ever exposing the first staged page.
-     */
-    @Test
-    fun appListRejectsDuplicateOutOfOrderAndCursorLoop() {
-        data class InvalidSecondPage(
-            val applicationId: String,
-            val reuseCursor: Boolean,
-        )
-        val cases =
-            listOf(
-                InvalidSecondPage("middle", reuseCursor = false),
-                InvalidSecondPage("alpha", reuseCursor = false),
-                InvalidSecondPage("zulu", reuseCursor = true),
-            )
-        for (invalid in cases) {
-            val handle = FakeHandle(correlationId = 41L)
-            val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(handle))
-            val controller = PairedQuicHostsController(gateway) { }
-            try {
-                controller.refresh()
-                controller.testSecureConnection(HOST_ID_TEXT)
-                gateway.emit(StreamingSessionState.READY)
-                gateway.emitHostInfo(hostInfoResponse(41))
-                val firstCursor = ByteArray(16) { 1 }
-                gateway.emitAppListPage(
-                    appListPage(
-                        42,
-                        listOf(application("middle", "Middle")),
-                        firstCursor,
-                    ),
-                )
-                gateway.emitAppListPage(
-                    appListPage(
-                        43,
-                        listOf(application(invalid.applicationId, "Invalid")),
-                        if (invalid.reuseCursor) firstCursor else ByteArray(16) { 2 },
-                    ),
-                )
-
-                val failed = controller.model.hosts.single()
-                assertEquals(PairedQuicHostConnectionState.FAILED, failed.connectionState)
-                assertEquals(PairedQuicHostFailure.APP_LIST_FAILED, failed.failure)
-                assertEquals(PairedQuicAppListState.FAILED, failed.appListState)
-                assertTrue(failed.applications.isEmpty())
-                assertEquals(1, handle.closeCalls.get())
-            } finally {
-                controller.close()
-            }
-        }
-    }
-
-    /** Verifies controller page-count and complete-catalog count ceilings fail closed. */
-    @Test
-    fun appListEnforcesPageAndTotalApplicationLimits() {
-        val mutations: List<(Any) -> Unit> =
-            listOf(
-                { entry ->
-                    entry.javaClass.getDeclaredField("appListPageCount").apply {
-                        isAccessible = true
-                        setInt(entry, 64)
-                    }
-                },
-                { entry ->
-                    val stagedField =
-                        entry.javaClass.getDeclaredField("stagedApplications").apply {
-                            isAccessible = true
-                        }
-                    @Suppress("UNCHECKED_CAST")
-                    val staged = stagedField.get(entry) as MutableList<QuicApplication>
-                    val retained = application("retained", "Retained")
-                    repeat(4_096) {
-                        staged.add(retained)
-                    }
-                },
-            )
-        for (mutate in mutations) {
-            val handle = FakeHandle(correlationId = 41L)
-            val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(handle))
-            val controller = PairedQuicHostsController(gateway) { }
-            try {
-                controller.refresh()
-                controller.testSecureConnection(HOST_ID_TEXT)
-                gateway.emit(StreamingSessionState.READY)
-                gateway.emitHostInfo(hostInfoResponse(41))
-                mutate(controllerEntry(controller))
-
-                gateway.emitAppListPage(
-                    appListPage(
-                        42,
-                        listOf(application("zulu", "Zulu")),
-                        null,
-                    ),
-                )
-
-                val failed = controller.model.hosts.single()
-                assertEquals(PairedQuicHostConnectionState.FAILED, failed.connectionState)
-                assertEquals(PairedQuicHostFailure.APP_LIST_FAILED, failed.failure)
-                assertTrue(failed.applications.isEmpty())
-                assertEquals(1, handle.closeCalls.get())
-            } finally {
-                controller.close()
-            }
-        }
-    }
-
-    /** Verifies a Host cannot exceed the exact maximum-entry count requested for each page. */
-    @Test
-    fun appListRejectsPageLargerThanRequestedMaximumEntries() {
-        val handle = FakeHandle(correlationId = 41L)
-        val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(handle))
-        val controller = PairedQuicHostsController(gateway) { }
-        try {
-            controller.refresh()
-            controller.testSecureConnection(HOST_ID_TEXT)
-            gateway.emit(StreamingSessionState.READY)
-            gateway.emitHostInfo(hostInfoResponse(41))
-            assertEquals(64, handle.lastAppListMaximumEntries)
-
-            val oversizedPage =
-                (0..64).map {
-                    val identifier = "application-${it.toString().padStart(2, '0')}"
-                    application(identifier, "Application $it")
-                }
-            gateway.emitAppListPage(
-                appListPage(
-                    42,
-                    oversizedPage,
-                    null,
-                ),
-            )
-
-            val failed = controller.model.hosts.single()
-            assertEquals(PairedQuicHostConnectionState.FAILED, failed.connectionState)
-            assertEquals(PairedQuicHostFailure.APP_LIST_FAILED, failed.failure)
-            assertEquals(PairedQuicAppListState.FAILED, failed.appListState)
-            assertTrue(failed.applications.isEmpty())
-            assertEquals(1, handle.closeCalls.get())
-        } finally {
-            controller.close()
-        }
-    }
-
-    /**
-     * Verifies cursor conflicts restart from the first page at most twice on the same READY
-     * generation, then surface a stable status without closing the healthy control session.
-     */
-    @Test
-    fun appListConflictRestartIsBoundedAndKeepsReadySession() {
-        val handle = FakeHandle(correlationId = 41L)
-        val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(handle))
-        val controller = PairedQuicHostsController(gateway) { }
-        try {
-            controller.refresh()
-            controller.testSecureConnection(HOST_ID_TEXT)
-            gateway.emit(StreamingSessionState.READY)
-            gateway.emitHostInfo(hostInfoResponse(41))
-
-            gateway.emitAppListFailure(42, ProtocolV1FailureStatus.CONFLICT)
-            assertEquals(2, handle.appListSendCalls.get())
-            assertNull(handle.lastAppListCursor)
-            gateway.emitAppListFailure(43, ProtocolV1FailureStatus.CONFLICT)
-            assertEquals(3, handle.appListSendCalls.get())
-            assertNull(handle.lastAppListCursor)
-            gateway.emitAppListFailure(44, ProtocolV1FailureStatus.CONFLICT)
-
-            val failed = controller.model.hosts.single()
-            assertEquals(PairedQuicHostConnectionState.READY, failed.connectionState)
-            assertEquals(PairedQuicAppListState.FAILED, failed.appListState)
-            assertEquals(ProtocolV1FailureStatus.CONFLICT, failed.appListFailureStatus)
-            assertNull(failed.failure)
-            assertEquals(0, handle.closeCalls.get())
-        } finally {
-            controller.close()
-        }
-    }
-
-    /**
-     * Verifies a later Host error discards new staging but retains the prior complete catalog
-     * atomically, while a response delivered before send return still correlates.
-     */
-    @Test
-    fun appListCoalescedResponseAndLaterFailureRetainPreviousCatalog() {
-        val firstHandle = FakeHandle(correlationId = 41L)
-        val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(firstHandle))
-        val controller = PairedQuicHostsController(gateway) { }
-        try {
-            controller.refresh()
-            controller.testSecureConnection(HOST_ID_TEXT)
-            gateway.emit(StreamingSessionState.READY)
-            gateway.emitHostInfo(hostInfoResponse(41))
-            gateway.emitAppListPage(
-                appListPage(
-                    42,
-                    listOf(application("desktop", "Desktop")),
-                    null,
-                ),
-            )
             assertEquals(
-                listOf("desktop"),
-                controller.model.hosts.single().applications.map { it.applicationId },
+                PairedQuicDisplayCatalogState.NOT_AUTHORIZED,
+                host.displayCatalogState,
             )
-
-            val secondHandle = FakeHandle(correlationId = 51L)
-            gateway.startResult = StreamingSessionStartResult.Started(secondHandle)
-            secondHandle.appListSendAction = {
-                gateway.emitAppListFailure(52, ProtocolV1FailureStatus.INTERNAL)
-            }
-            controller.testSecureConnection(HOST_ID_TEXT)
-            gateway.emit(StreamingSessionState.READY)
-            gateway.emitHostInfo(hostInfoResponse(51))
-
-            val failed = controller.model.hosts.single()
-            assertEquals(PairedQuicHostConnectionState.READY, failed.connectionState)
-            assertEquals(PairedQuicAppListState.FAILED, failed.appListState)
-            assertEquals(ProtocolV1FailureStatus.INTERNAL, failed.appListFailureStatus)
-            assertEquals(listOf("desktop"), failed.applications.map { it.applicationId })
-            assertEquals(0, secondHandle.closeCalls.get())
-        } finally {
-            controller.close()
-        }
-    }
-
-    /**
-     * Verifies stop overwrites retained cursor capabilities and ignores a stale final page.
-     */
-    @Test
-    fun appListLifecycleStopClearsCursorAndIgnoresStalePage() {
-        val handle = FakeHandle(correlationId = 41L)
-        val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(handle))
-        val controller = PairedQuicHostsController(gateway) { }
-        try {
-            controller.refresh()
-            controller.testSecureConnection(HOST_ID_TEXT)
-            gateway.emit(StreamingSessionState.READY)
-            gateway.emitHostInfo(hostInfoResponse(41))
-            gateway.emitAppListPage(
-                appListPage(
-                    42,
-                    listOf(application("desktop", "Desktop")),
-                    ByteArray(16) { 9 },
-                ),
-            )
-            val retainedCursor = retainedControllerCursors(controller).single()
-
-            controller.stop()
-            assertTrue(retainedCursor.all { it == 0.toByte() })
-            assertTrue(retainedControllerCursors(controller).isEmpty())
-            gateway.emitAppListPage(
-                appListPage(
-                    43,
-                    listOf(application("steam", "Steam")),
-                    null,
-                ),
-            )
-
-            val stopped = controller.model.hosts.single()
-            assertEquals(PairedQuicHostConnectionState.NOT_TESTED, stopped.connectionState)
-            assertEquals(PairedQuicAppListState.NOT_REQUESTED, stopped.appListState)
-            assertTrue(stopped.applications.isEmpty())
+            assertEquals(0, handle.displayCatalogSendCalls.get())
+            assertTrue(host.displays.isEmpty())
+            assertNull(host.selectedDisplay)
+            assertFalse(controller.selectDisplay(HOST_ID_TEXT, displayId(1)))
         } finally {
             controller.close()
         }
@@ -921,32 +661,16 @@ class PairedQuicHostsControllerTest {
             )
         }
 
-        fun emitAppListPage(
-            page: AppListPage,
+        fun emitDisplayCatalog(
+            snapshot: DisplayCatalogSnapshot,
             generation: Long = 41,
             hostId: String = HOST_ID_TEXT,
         ) {
             listener?.onEvent(
-                StreamingSessionEvent.AppListPageReceived(
+                StreamingSessionEvent.DisplayCatalogReceived(
                     hostId,
                     generation,
-                    page,
-                ),
-            )
-        }
-
-        fun emitAppListFailure(
-            correlationId: Long,
-            status: ProtocolV1FailureStatus,
-            generation: Long = 41,
-            hostId: String = HOST_ID_TEXT,
-        ) {
-            listener?.onEvent(
-                StreamingSessionEvent.AppListRequestFailed(
-                    hostId,
-                    generation,
-                    correlationId,
-                    status,
+                    snapshot,
                 ),
             )
         }
@@ -960,7 +684,7 @@ class PairedQuicHostsControllerTest {
     private class FakeHandle(
         private val correlationId: Long?,
         private val pingAccepted: Boolean = false,
-        appListCorrelationId: Long? = correlationId?.plus(1L),
+        private val displayCatalogCorrelationId: Long? = correlationId?.plus(1L),
     ) : StreamingSessionHandle {
         override val snapshot =
             StreamingSessionSnapshot(
@@ -973,16 +697,13 @@ class PairedQuicHostsControllerTest {
         val sendCalls = AtomicInteger()
         val pingCalls = AtomicInteger()
         val appListSendCalls = AtomicInteger()
+        val displayCatalogSendCalls = AtomicInteger()
         val closeCalls = AtomicInteger()
         var lastMessageType = -1
         var lastPayload = ByteArray(0)
         var lastPingCorrelation = -1L
         var lastPingToken = ByteArray(0)
         var sendAction: (() -> Unit)? = null
-        var appListSendAction: (() -> Unit)? = null
-        var lastAppListCursor: ByteArray? = null
-        var lastAppListMaximumEntries = -1
-        var nextAppListCorrelationId = appListCorrelationId
 
         override fun sendControlRequest(
             messageType: Int,
@@ -1000,14 +721,12 @@ class PairedQuicHostsControllerTest {
             maximumEntries: Int,
         ): Long? {
             appListSendCalls.incrementAndGet()
-            lastAppListCursor = cursor?.clone()
-            lastAppListMaximumEntries = maximumEntries
-            appListSendAction?.invoke()
-            val result = nextAppListCorrelationId
-            if (result != null) {
-                nextAppListCorrelationId = result + 1L
-            }
-            return result
+            return null
+        }
+
+        override fun sendGetDisplayListRequest(): Long? {
+            displayCatalogSendCalls.incrementAndGet()
+            return displayCatalogCorrelationId
         }
 
         override fun sendPingResponse(
@@ -1031,50 +750,32 @@ class PairedQuicHostsControllerTest {
         val HOST_ID = ByteArray(16) { (it + 1).toByte() }
         const val HOST_ID_TEXT = "01020304-0506-0708-090a-0b0c0d0e0f10"
 
-        fun application(
-            applicationId: String,
-            displayName: String,
-        ): QuicApplication =
-            QuicApplication(
-                applicationId.toByteArray(),
-                displayName.toByteArray(),
-                null,
+        fun displayId(firstByte: Int): ByteArray =
+            ByteArray(QuicDisplayTarget.DISPLAY_ID_BYTES).also {
+                it[0] = firstByte.toByte()
+            }
+
+        fun display(
+            idFirstByte: Int,
+            label: String,
+            primary: Boolean,
+        ): QuicDisplayTarget =
+            QuicDisplayTarget(
+                displayId(idFirstByte),
+                label.toByteArray(),
+                1920,
+                1080,
+                60,
+                1,
+                0,
+                0,
+                QuicDisplayTarget.FLAG_METADATA_KNOWN or
+                    if (primary) {
+                        QuicDisplayTarget.FLAG_PRIMARY
+                    } else {
+                        0
+                    },
             )
-
-        fun appListPage(
-            correlationId: Long,
-            applications: List<QuicApplication>,
-            nextCursor: ByteArray?,
-        ): AppListPage =
-            AppListPage(
-                correlationId,
-                applications,
-                nextCursor,
-            )
-
-        @Suppress("UNCHECKED_CAST")
-        fun controllerEntry(
-            controller: PairedQuicHostsController,
-        ): Any {
-            val entriesField =
-                controller.javaClass.getDeclaredField("entries").apply {
-                    isAccessible = true
-                }
-            val entries = entriesField.get(controller) as Map<String, Any>
-            return entries.values.single()
-        }
-
-        @Suppress("UNCHECKED_CAST")
-        fun retainedControllerCursors(
-            controller: PairedQuicHostsController,
-        ): MutableList<ByteArray> {
-            val entry = controllerEntry(controller)
-            val cursorsField =
-                entry.javaClass.getDeclaredField("observedAppListCursors").apply {
-                    isAccessible = true
-                }
-            return cursorsField.get(entry) as MutableList<ByteArray>
-        }
 
         fun hostInfoResponse(
             correlationId: Long,

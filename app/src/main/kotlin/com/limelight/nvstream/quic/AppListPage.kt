@@ -254,7 +254,7 @@ class AppListPage(
  * @param fieldName Stable field name for validation failures.
  * @return Immutable decoded text.
  */
-private fun decodeCanonicalUtf8(
+internal fun decodeCanonicalUtf8(
     encoded: ByteArray,
     maximumBytes: Int,
     fieldName: String,

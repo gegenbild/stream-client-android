@@ -753,6 +753,18 @@ class PairStreamingSmokeInstrumentedTest {
                     }
                 }
 
+                is StreamingSessionEvent.DisplayCatalogReceived -> {
+                    recordFailure(
+                        "Host unexpectedly returned GET_DISPLAY_LIST during the application-catalog smoke gate",
+                    )
+                }
+
+                is StreamingSessionEvent.DisplayCatalogRequestFailed -> {
+                    recordFailure(
+                        "Host unexpectedly failed GET_DISPLAY_LIST during the application-catalog smoke gate",
+                    )
+                }
+
                 is StreamingSessionEvent.HostPingRequest -> {
                     recordFailure("Host unexpectedly initiated PING during smoke gate")
                 }

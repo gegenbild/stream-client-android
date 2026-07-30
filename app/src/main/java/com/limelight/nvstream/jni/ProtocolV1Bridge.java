@@ -2,6 +2,7 @@ package com.limelight.nvstream.jni;
 
 import com.limelight.nvstream.quic.CredentialScheme;
 import com.limelight.nvstream.quic.AppListPage;
+import com.limelight.nvstream.quic.DisplayCatalogSnapshot;
 import com.limelight.nvstream.quic.HostInfoResponse;
 import com.limelight.nvstream.quic.PairingAdmissionResponse;
 import com.limelight.nvstream.quic.StreamingAdmissionResponse;
@@ -42,6 +43,11 @@ public final class ProtocolV1Bridge {
      * Protocol-v1 LIST_APPLICATION_INSTANCES request/response message type.
      */
     public static final int MESSAGE_LIST_APPLICATION_INSTANCES = 0x0202;
+
+    /**
+     * Protocol-v1 GET_DISPLAY_LIST request/response message type.
+     */
+    public static final int MESSAGE_GET_DISPLAY_LIST = 0x0203;
 
     /**
      * Protocol-v1 START_APPLICATION request/response message type.
@@ -374,6 +380,43 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode one strict empty post-READY GET_DISPLAY_LIST request.
+     *
+     * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
+     * @return One complete preface-free canonical GET_DISPLAY_LIST request frame.
+     * @throws IllegalArgumentException If the correlation is invalid.
+     */
+    public static byte[] encodePostReadyGetDisplayListRequest(long correlationId) {
+        return encodePostReadyControlRequest(
+                MESSAGE_GET_DISPLAY_LIST,
+                correlationId,
+                new byte[0]);
+    }
+
+    /**
+     * Decode one complete successful post-READY GET_DISPLAY_LIST response.
+     *
+     * <p>The shared native codec requires the exact message type, successful response flags and
+     * status, a positive post-admission correlation, a nonzero revision, strict nested Display
+     * records in raw opaque-ID order, and no trailing bytes.
+     *
+     * @param responseBytes Complete message envelope and payload without a Control Lane preface.
+     * @return Immutable validated Display Catalog snapshot.
+     * @throws IllegalArgumentException If the frame, envelope, payload, or any record is invalid.
+     * @throws OutOfMemoryError If native decode storage cannot be allocated.
+     */
+    public static DisplayCatalogSnapshot decodePostReadyGetDisplayListResponse(
+            byte[] responseBytes) {
+        DisplayCatalogSnapshot decoded =
+                nativeDecodePostReadyGetDisplayListResponse(responseBytes);
+        if (decoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 GET_DISPLAY_LIST decoder returned no result");
+        }
+        return decoded;
+    }
+
+    /**
      * Encode one canonical post-admission Client request on the Streaming Control Lane.
      *
      * <p>The native shared codec validates the exact post-READY Client request allowlist,
@@ -532,6 +575,9 @@ public final class ProtocolV1Bridge {
             int maximumEntries);
 
     private static native AppListPage nativeDecodePostReadyGetAppListResponse(
+            byte[] responseBytes);
+
+    private static native DisplayCatalogSnapshot nativeDecodePostReadyGetDisplayListResponse(
             byte[] responseBytes);
 
     private static native byte[] nativeEncodePostReadyControlRequest(

@@ -200,6 +200,34 @@ sealed class StreamingSessionEvent {
     ) : StreamingSessionEvent()
 
     /**
+     * Strict successful GET_DISPLAY_LIST response for one current READY generation.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property snapshot Immutable correlated Display Catalog snapshot.
+     */
+    class DisplayCatalogReceived(
+        val hostId: String,
+        val generation: Long,
+        val snapshot: DisplayCatalogSnapshot,
+    ) : StreamingSessionEvent()
+
+    /**
+     * Canonical empty non-success response to one current GET_DISPLAY_LIST request.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property correlationId Exact failed Client request correlation.
+     * @property status Defined protocol-v1 failure status.
+     */
+    class DisplayCatalogRequestFailed(
+        val hostId: String,
+        val generation: Long,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingSessionEvent()
+
+    /**
      * Canonical Host-initiated PING request awaiting an application echo response.
      *
      * @property hostId Canonical cryptographic Host UUID text.
@@ -279,6 +307,13 @@ interface StreamingSessionHandle : Closeable {
         cursor: ByteArray?,
         maximumEntries: Int,
     ): Long?
+
+    /**
+     * Queue one strict empty GET_DISPLAY_LIST request on the exact current READY session.
+     *
+     * @return Newly allocated correlation ID, or `null` on stale/lifecycle/budget rejection.
+     */
+    fun sendGetDisplayListRequest(): Long?
 
     /**
      * Queue one successful response to a peer PING request.
@@ -368,6 +403,13 @@ internal interface StreamingSessionActor : Closeable {
         cursor: ByteArray?,
         maximumEntries: Int,
     ): Long?
+
+    /**
+     * Queue one strict empty Display Catalog request.
+     *
+     * @return Allocated correlation ID, or `null` on bounded or lifecycle rejection.
+     */
+    fun sendGetDisplayListRequest(): Long?
 
     /**
      * Queue one canonical PING response and synchronously copy [token].
@@ -511,6 +553,9 @@ internal class StreamingSessionRuntime(
             cursor: ByteArray?,
             maximumEntries: Int,
         ): Long? = sendGetAppListRequestFromHandle(session, cursor, maximumEntries)
+
+        override fun sendGetDisplayListRequest(): Long? =
+            sendGetDisplayListRequestFromHandle(session)
 
         override fun sendPingResponse(
             correlationId: Long,
@@ -810,6 +855,33 @@ internal class StreamingSessionRuntime(
                         )
                     }
 
+                    is StreamingConnectionEvent.DisplayCatalogReceived -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.DisplayCatalogReceived(
+                            session.key,
+                            event.generation,
+                            event.snapshot,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.DisplayCatalogRequestFailed -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.DisplayCatalogRequestFailed(
+                            session.key,
+                            event.generation,
+                            event.correlationId,
+                            event.status,
+                        )
+                    }
+
                     is StreamingConnectionEvent.HostPingRequest -> {
                         if (session.snapshot.state != StreamingSessionState.READY ||
                             session.snapshot.generation != event.generation
@@ -971,6 +1043,26 @@ internal class StreamingSessionRuntime(
         } finally {
             cursorCopy?.let { Arrays.fill(it, 0.toByte()) }
         }
+    }
+
+    /**
+     * Route one strict Display Catalog request only through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @return Actor-allocated correlation ID, or `null` on stale/lifecycle rejection.
+     */
+    private fun sendGetDisplayListRequestFromHandle(session: Session): Long? {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return null
+        return actor.sendGetDisplayListRequest()
     }
 
     /**

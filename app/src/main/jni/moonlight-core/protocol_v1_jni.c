@@ -65,6 +65,19 @@
      MOONLIGHT_PROTOCOL_V1_GET_APP_LIST_RESPONSE_PAYLOAD_MAX)
 
 /**
+ * @brief Minimum complete preface-free GET_DISPLAY_LIST success response.
+ */
+#define GET_DISPLAY_LIST_RESPONSE_FRAME_MIN                                                     \
+    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + MOONLIGHT_PROTOCOL_V1_TLV_HEADER_SIZE + 8u)
+
+/**
+ * @brief Maximum complete preface-free GET_DISPLAY_LIST success response.
+ */
+#define GET_DISPLAY_LIST_RESPONSE_FRAME_MAX                                                     \
+    (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                                              \
+     MOONLIGHT_PROTOCOL_V1_GET_DISPLAY_LIST_RESPONSE_PAYLOAD_MAX)
+
+/**
  * @brief Maximum raw token carried by a PING request or response.
  */
 #define PING_TOKEN_MAX 32u
@@ -201,6 +214,7 @@ static bool post_ready_control_request_type_is_allowed(jint message_type) {
     switch (message_type) {
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_PING:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_HOST_INFO:
+        case MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_DISPLAY_LIST:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_LIST_APPLICATION_INSTANCES:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_START_APPLICATION:
         case MOONLIGHT_PROTOCOL_V1_MESSAGE_STOP_APPLICATION:
@@ -1963,6 +1977,230 @@ cleanup:
     }
     if (application_class != NULL) {
         (*env)->DeleteLocalRef(env, application_class);
+    }
+    clear_and_free((uint8_t *) response, response == NULL ? 0 : sizeof(*response));
+    clear_and_free(response_bytes, response_size < 0 ? 0 : (size_t) response_size);
+    secure_clear(&envelope, sizeof(envelope));
+    return output;
+}
+
+/**
+ * @brief Decodes one complete successful post-READY GET_DISPLAY_LIST response frame.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param response_bytes_input Complete preface-free response frame.
+ * @return Immutable Kotlin Display Catalog snapshot, or null with an exception pending.
+ */
+JNIEXPORT jobject JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyGetDisplayListResponse(
+        JNIEnv *env,
+        jclass clazz,
+        jbyteArray response_bytes_input) {
+    uint8_t *response_bytes = NULL;
+    MoonlightProtocolV1GetDisplayListResponse *response = NULL;
+    MoonlightProtocolV1MessageEnvelope envelope;
+    MoonlightProtocolResult result;
+    jclass display_class = NULL;
+    jclass list_class = NULL;
+    jclass snapshot_class = NULL;
+    jmethodID display_constructor = NULL;
+    jmethodID list_constructor = NULL;
+    jmethodID list_add = NULL;
+    jmethodID snapshot_constructor = NULL;
+    jobject displays = NULL;
+    jobject output = NULL;
+    jsize response_size = 0;
+    size_t index;
+    (void) clazz;
+    memset(&envelope, 0, sizeof(envelope));
+
+    if (response_bytes_input == NULL) {
+        throw_illegal_argument(env, "GET_DISPLAY_LIST response frame is required");
+        goto cleanup;
+    }
+    response_size = (*env)->GetArrayLength(env, response_bytes_input);
+    if (response_size < (jsize) GET_DISPLAY_LIST_RESPONSE_FRAME_MIN ||
+            response_size > (jsize) GET_DISPLAY_LIST_RESPONSE_FRAME_MAX) {
+        throw_illegal_argument(
+                env,
+                "GET_DISPLAY_LIST response has an unexpected byte count");
+        goto cleanup;
+    }
+    response_bytes = (uint8_t *) malloc((size_t) response_size);
+    response =
+            (MoonlightProtocolV1GetDisplayListResponse *) calloc(
+                    1,
+                    sizeof(*response));
+    if (response_bytes == NULL || response == NULL) {
+        throw_out_of_memory(env, "Unable to allocate native GET_DISPLAY_LIST decode storage");
+        goto cleanup;
+    }
+    (*env)->GetByteArrayRegion(
+            env,
+            response_bytes_input,
+            0,
+            response_size,
+            (jbyte *) response_bytes);
+    if ((*env)->ExceptionCheck(env)) {
+        goto cleanup;
+    }
+
+    result = MoonlightProtocolV1DecodeMessageEnvelope(
+            response_bytes,
+            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+            MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
+            &envelope);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "GET_DISPLAY_LIST response envelope", result);
+        goto cleanup;
+    }
+    if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_DISPLAY_LIST ||
+            envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+            envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+            envelope.correlation_id < (uint64_t) POST_READY_CORRELATION_ID_MIN ||
+            envelope.correlation_id > (uint64_t) INT64_MAX ||
+            envelope.payload_length !=
+                    (uint32_t) response_size - MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+        throw_illegal_argument(
+                env,
+                "GET_DISPLAY_LIST response does not match a post-READY Client request");
+        goto cleanup;
+    }
+    result = MoonlightProtocolV1DecodeGetDisplayListResponse(
+            response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+            envelope.payload_length,
+            response);
+    if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+        throw_protocol_result(env, "GET_DISPLAY_LIST response payload", result);
+        goto cleanup;
+    }
+    if (response->entry_count > MOONLIGHT_PROTOCOL_V1_DISPLAY_LIST_MAX_ENTRIES) {
+        throw_illegal_argument(env, "GET_DISPLAY_LIST decoder returned too many Displays");
+        goto cleanup;
+    }
+
+    display_class = (*env)->FindClass(
+            env,
+            "com/limelight/nvstream/quic/QuicDisplayTarget");
+    if (display_class == NULL) {
+        goto cleanup;
+    }
+    list_class = (*env)->FindClass(env, "java/util/ArrayList");
+    if (list_class == NULL) {
+        goto cleanup;
+    }
+    snapshot_class = (*env)->FindClass(
+            env,
+            "com/limelight/nvstream/quic/DisplayCatalogSnapshot");
+    if (snapshot_class == NULL) {
+        goto cleanup;
+    }
+    display_constructor = (*env)->GetMethodID(
+            env,
+            display_class,
+            "<init>",
+            "([B[BJJJJIII)V");
+    if (display_constructor == NULL) {
+        goto cleanup;
+    }
+    list_constructor = (*env)->GetMethodID(env, list_class, "<init>", "(I)V");
+    if (list_constructor == NULL) {
+        goto cleanup;
+    }
+    list_add = (*env)->GetMethodID(env, list_class, "add", "(Ljava/lang/Object;)Z");
+    if (list_add == NULL) {
+        goto cleanup;
+    }
+    snapshot_constructor = (*env)->GetMethodID(
+            env,
+            snapshot_class,
+            "<init>",
+            "(JJLjava/util/List;)V");
+    if (snapshot_constructor == NULL) {
+        goto cleanup;
+    }
+    displays = (*env)->NewObject(
+            env,
+            list_class,
+            list_constructor,
+            (jint) response->entry_count);
+    if (displays == NULL) {
+        goto cleanup;
+    }
+
+    for (index = 0; index < response->entry_count; ++index) {
+        MoonlightProtocolV1DisplayRecord *record = &response->entries[index];
+        jbyteArray display_id = NULL;
+        jbyteArray label = NULL;
+        jobject display = NULL;
+        jboolean added = JNI_FALSE;
+
+        display_id = create_byte_array(
+                env,
+                record->display_id,
+                sizeof(record->display_id));
+        if (display_id == NULL) {
+            goto cleanup;
+        }
+        label = create_byte_array(env, record->label, record->label_size);
+        if (label == NULL) {
+            (*env)->DeleteLocalRef(env, display_id);
+            goto cleanup;
+        }
+        display = (*env)->NewObject(
+                env,
+                display_class,
+                display_constructor,
+                display_id,
+                label,
+                (jlong) record->width,
+                (jlong) record->height,
+                (jlong) record->refresh_rate_numerator,
+                (jlong) record->refresh_rate_denominator,
+                (jint) record->origin_x,
+                (jint) record->origin_y,
+                (jint) record->flags);
+        if (display == NULL) {
+            (*env)->DeleteLocalRef(env, label);
+            (*env)->DeleteLocalRef(env, display_id);
+            goto cleanup;
+        }
+        added = (*env)->CallBooleanMethod(env, displays, list_add, display);
+        if (!(*env)->ExceptionCheck(env) && added != JNI_TRUE) {
+            throw_illegal_state(env, "ArrayList rejected a decoded GET_DISPLAY_LIST Display");
+        }
+        (*env)->DeleteLocalRef(env, display);
+        (*env)->DeleteLocalRef(env, label);
+        (*env)->DeleteLocalRef(env, display_id);
+        if ((*env)->ExceptionCheck(env) || added != JNI_TRUE) {
+            goto cleanup;
+        }
+    }
+
+    output = (*env)->NewObject(
+            env,
+            snapshot_class,
+            snapshot_constructor,
+            (jlong) envelope.correlation_id,
+            (jlong) response->catalog_revision,
+            displays);
+    if (output == NULL && !(*env)->ExceptionCheck(env)) {
+        throw_illegal_state(env, "Unable to construct decoded GET_DISPLAY_LIST snapshot");
+    }
+
+cleanup:
+    if (displays != NULL) {
+        (*env)->DeleteLocalRef(env, displays);
+    }
+    if (snapshot_class != NULL) {
+        (*env)->DeleteLocalRef(env, snapshot_class);
+    }
+    if (list_class != NULL) {
+        (*env)->DeleteLocalRef(env, list_class);
+    }
+    if (display_class != NULL) {
+        (*env)->DeleteLocalRef(env, display_class);
     }
     clear_and_free((uint8_t *) response, response == NULL ? 0 : sizeof(*response));
     clear_and_free(response_bytes, response_size < 0 ? 0 : (size_t) response_size);

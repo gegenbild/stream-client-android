@@ -191,6 +191,68 @@ class StreamingQuicConnectionActorTest {
     }
 
     /**
+     * Verifies GET_DISPLAY_LIST is reserved to its typed empty-request boundary and publishes the
+     * strict Display Catalog before the unchanged raw Control callback.
+     */
+    @Test
+    fun displayCatalogUsesExactPendingTypeAndPublishesTypedSnapshot() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val snapshot =
+                DisplayCatalogSnapshot(
+                    3,
+                    7,
+                    listOf(
+                        QuicDisplayTarget(
+                            ByteArray(16).also { it[0] = 1 },
+                            "Desktop".toByteArray(),
+                            1920,
+                            1080,
+                            60,
+                            1,
+                            0,
+                            0,
+                            QuicDisplayTarget.FLAG_PRIMARY or
+                                QuicDisplayTarget.FLAG_METADATA_KNOWN,
+                        ),
+                    ),
+                )
+            fixture.controlCodec.displayCatalogSnapshot = snapshot
+
+            assertNull(
+                fixture.actor.sendControlRequest(
+                    0x0203,
+                    ByteArray(0),
+                ),
+            )
+            assertEquals(3L, fixture.actor.sendGetDisplayListRequest())
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            assertEquals(1, fixture.controlCodec.requestCalls.get())
+            assertArrayEquals(ByteArray(0), fixture.controlCodec.requestPayloads.single())
+
+            val frame = controlResponseFrame(0x0203, 3, byteArrayOf(9))
+            fixture.transport.emitData(122, frame)
+
+            assertTrue(waitUntil { fixture.displayCatalogs.size == 1 })
+            assertEquals(snapshot, fixture.displayCatalogs.single().snapshot)
+            assertEquals(
+                fixture.transport.generation,
+                fixture.displayCatalogs.single().generation,
+            )
+            assertEquals(1, fixture.controlData.size)
+            assertArrayEquals(frame, fixture.controlData.single().copyData())
+            assertTrue(
+                fixture.events.indexOf(fixture.displayCatalogs.single()) <
+                    fixture.events.indexOf(fixture.controlData.single()),
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
      * Verifies each pending catalog response is bounded by its normalized requested page size.
      */
     @Test
@@ -1982,6 +2044,8 @@ class StreamingQuicConnectionActorTest {
             CopyOnWriteArrayList<StreamingConnectionEvent.AppListPageReceived>()
         val appListFailures =
             CopyOnWriteArrayList<StreamingConnectionEvent.AppListRequestFailed>()
+        val displayCatalogs =
+            CopyOnWriteArrayList<StreamingConnectionEvent.DisplayCatalogReceived>()
         val hostPingRequests = CopyOnWriteArrayList<StreamingConnectionEvent.HostPingRequest>()
         val events = CopyOnWriteArrayList<StreamingConnectionEvent>()
         val actorFatalFailure = AtomicReference<Throwable?>()
@@ -2009,6 +2073,9 @@ class StreamingQuicConnectionActorTest {
                         is StreamingConnectionEvent.HostInfoUpdated -> hostInfoUpdates.add(it)
                         is StreamingConnectionEvent.AppListPageReceived -> appListPages.add(it)
                         is StreamingConnectionEvent.AppListRequestFailed -> appListFailures.add(it)
+                        is StreamingConnectionEvent.DisplayCatalogReceived ->
+                            displayCatalogs.add(it)
+                        is StreamingConnectionEvent.DisplayCatalogRequestFailed -> Unit
                         is StreamingConnectionEvent.HostPingRequest -> hostPingRequests.add(it)
                         is StreamingConnectionEvent.Closed -> closed.set(it)
                         is StreamingConnectionEvent.Failed -> failed.set(it)
@@ -2344,6 +2411,7 @@ class StreamingQuicConnectionActorTest {
         var pingAction: ((Long) -> Unit)? = null
         var hostInfoResponse: HostInfoResponse? = null
         var appListPage: AppListPage? = null
+        var displayCatalogSnapshot: DisplayCatalogSnapshot? = null
 
         override fun encodeRequest(
             messageType: Int,
@@ -2409,6 +2477,15 @@ class StreamingQuicConnectionActorTest {
             require(responseFrame.size >= 24)
             return requireNotNull(appListPage) {
                 "Fake GET_APP_LIST response is unavailable"
+            }
+        }
+
+        override fun decodeGetDisplayListResponse(
+            responseFrame: ByteArray,
+        ): DisplayCatalogSnapshot {
+            require(responseFrame.size >= 24)
+            return requireNotNull(displayCatalogSnapshot) {
+                "Fake GET_DISPLAY_LIST response is unavailable"
             }
         }
     }

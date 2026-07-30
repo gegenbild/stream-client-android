@@ -1006,6 +1006,9 @@ class QuicSecurityRuntime private constructor(
                                 maximumEntries,
                             )
 
+                        override fun sendGetDisplayListRequest(): Long? =
+                            actor.sendGetDisplayListRequest()
+
                         override fun sendPingResponse(
                             correlationId: Long,
                             token: ByteArray,
