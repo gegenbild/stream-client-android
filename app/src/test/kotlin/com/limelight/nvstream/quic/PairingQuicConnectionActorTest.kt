@@ -94,6 +94,27 @@ class PairingQuicConnectionActorTest {
     }
 
     /**
+     * Verifies Pairing never accepts a TLS ticket event even if a transport violates its fixed
+     * no-resumption profile contract.
+     */
+    @Test
+    fun resumptionTicketEventFailsPairingClosed() {
+        val fixture = Fixture()
+        try {
+            assertTrue(fixture.actor.start())
+            assertTrue(waitUntil { fixture.transport.started.get() })
+            fixture.transport.emitResumptionTicket(byteArrayOf(1, 2, 3))
+
+            assertFailure(fixture, PairingConnectionFailure.PROTOCOL_FAILED)
+            assertNull(fixture.proofs.pending.get())
+            assertEquals(1, fixture.persistence.discardCalls.get())
+            assertEquals(0x1001L, fixture.transport.lastCloseCode.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
      * Verifies signing failure sends no partial Pair Control Lane bytes and deletes the candidate.
      */
     @Test
@@ -943,6 +964,20 @@ class PairingQuicConnectionActorTest {
                     status,
                 ),
             )
+        }
+
+        fun emitResumptionTicket(ticket: ByteArray) {
+            val event =
+                QuicTransportEvent.ResumptionTicket(
+                    generation,
+                    eventSequence.getAndIncrement().toLong(),
+                    ticket.clone(),
+                )
+            try {
+                listener.onEvent(event)
+            } finally {
+                event.clear()
+            }
         }
 
         fun emitData(

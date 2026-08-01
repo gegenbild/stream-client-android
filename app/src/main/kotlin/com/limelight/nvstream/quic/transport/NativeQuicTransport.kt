@@ -38,6 +38,8 @@ internal interface NativeQuicBindings {
         port: Int,
         profile: Int,
         expectedHostSpkiSha256: ByteArray,
+        resumptionTicket: ByteArray?,
+        earlyHello: ByteArray?,
     ): Boolean
 
     /**
@@ -194,7 +196,7 @@ class NativeQuicTransport internal constructor(
                 ArrayBlockingQueue(eventQueueCapacity),
                 threadFactory,
                 ThreadPoolExecutor.AbortPolicy(),
-        )
+            )
         generation = allocateGeneration()
         activeGeneration.set(generation)
         callbackProxy =
@@ -234,12 +236,32 @@ class NativeQuicTransport internal constructor(
         handle = createdHandle
     }
 
-    override fun start(config: QuicTransportConfig): Boolean {
+    override fun start(config: QuicTransportConfig): Boolean = startInternal(config, null)
+
+    override fun startWithEarlyAdmission(
+        config: QuicTransportConfig,
+        attempt: QuicEarlyAdmissionAttempt,
+    ): Boolean {
+        if (config.profile != QuicTransportProfile.STREAMING) {
+            return false
+        }
+        return startInternal(config, attempt)
+    }
+
+    /** Start one cold or pre-staged Early Admission native connection exactly once. */
+    private fun startInternal(
+        config: QuicTransportConfig,
+        attempt: QuicEarlyAdmissionAttempt?,
+    ): Boolean {
         if (!startAttempted.compareAndSet(false, true)) {
             return false
         }
         val pin = config.copyHostSpkiSha256()
+        var ticket: ByteArray? = null
+        var earlyHello: ByteArray? = null
         try {
+            ticket = attempt?.copyTicket()
+            earlyHello = attempt?.copyEarlyHello()
             synchronized(nativeCallLock) {
                 if (!isGenerationActive(generation)) {
                     return false
@@ -251,11 +273,15 @@ class NativeQuicTransport internal constructor(
                         config.port,
                         config.profile.nativeValue,
                         pin,
+                        ticket,
+                        earlyHello,
                     )
                 return accepted && isGenerationActive(generation)
             }
         } finally {
             Arrays.fill(pin, 0.toByte())
+            ticket?.let { Arrays.fill(it, 0.toByte()) }
+            earlyHello?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -695,7 +721,8 @@ class NativeQuicTransport internal constructor(
          *
          * @param status Must be [QuicNativeStatus.SUCCESS].
          * @param exporter Exact regular TLS exporter; ownership transfers to this method.
-         * @param peerSpkiSha256 Exact peer SPKI digest; ownership transfers to this method.
+         * @param peerSpkiSha256 Exact expected Host identity; ownership transfers here.
+         * @param resumed Whether TLS authenticated through the offered Host-bound PSK.
          * @param eventSeq Native-assigned connection event sequence.
          * @return Whether the bounded Kotlin dispatcher accepted the event.
          */
@@ -704,6 +731,7 @@ class NativeQuicTransport internal constructor(
             status: Int,
             exporter: ByteArray,
             peerSpkiSha256: ByteArray,
+            resumed: Boolean,
             eventSeq: Long,
         ): Boolean {
             var malformed = false
@@ -725,11 +753,52 @@ class NativeQuicTransport internal constructor(
                         eventSeq,
                         exporter.clone(),
                         peerSpkiSha256.clone(),
+                        resumed,
                     ),
                 )
             } finally {
                 Arrays.fill(exporter, 0.toByte())
                 Arrays.fill(peerSpkiSha256, 0.toByte())
+                if (malformed) {
+                    onProtocolFailure()
+                }
+            }
+        }
+
+        /**
+         * Submit one bounded opaque TLS resumption ticket.
+         *
+         * <p>Native and this callback both overwrite their temporary arrays. The serialized
+         * event remains process-local and has no authority until the Streaming actor reaches its
+         * complete admission READY state.
+         *
+         * @param ticket Nonempty bounded opaque MsQuic ticket; ownership transfers here.
+         * @param eventSeq Native-assigned connection event sequence.
+         * @return Whether the bounded Kotlin dispatcher accepted the event.
+         */
+        @Suppress("unused")
+        fun onResumptionTicket(
+            ticket: ByteArray,
+            eventSeq: Long,
+        ): Boolean {
+            var malformed = false
+            try {
+                if (ticket.isEmpty() || ticket.size > MAX_RESUMPTION_TICKET_BYTES) {
+                    malformed = true
+                    return false
+                }
+                if (isOwnerCloseStarted()) {
+                    return true
+                }
+                return submit(
+                    QuicTransportEvent.ResumptionTicket(
+                        generation,
+                        eventSeq,
+                        ticket.clone(),
+                    ),
+                )
+            } finally {
+                Arrays.fill(ticket, 0.toByte())
                 if (malformed) {
                     onProtocolFailure()
                 }
@@ -1166,6 +1235,7 @@ class NativeQuicTransport internal constructor(
                 VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
             )
         const val MAX_STREAM_CALLBACK_BYTES = 64 * 1024
+        const val MAX_RESUMPTION_TICKET_BYTES = 16 * 1024
         const val MAX_STREAM_SEND_BYTES = MAX_STREAM_CALLBACK_BYTES + 24
         const val RELIABLE_TOUCH_EDGE_FRAME_BYTES = 72
         const val TOUCH_MOVE_DATAGRAM_BYTES = 40
@@ -1205,8 +1275,7 @@ class NativeQuicTransport internal constructor(
          * @param status Integer supplied by the native bridge.
          * @return Whether [status] belongs to [QuicNativeStatus].
          */
-        fun isKnownNativeStatus(status: Int): Boolean =
-            status in QuicNativeStatus.CANCELLED..QuicNativeStatus.SUCCESS
+        fun isKnownNativeStatus(status: Int): Boolean = status in QuicNativeStatus.CANCELLED..QuicNativeStatus.SUCCESS
 
         @JvmStatic
         private external fun nativeCreate(
@@ -1221,6 +1290,8 @@ class NativeQuicTransport internal constructor(
             port: Int,
             profile: Int,
             expectedHostSpkiSha256: ByteArray,
+            resumptionTicket: ByteArray?,
+            earlyHello: ByteArray?,
         ): Boolean
 
         @JvmStatic
@@ -1303,6 +1374,8 @@ class NativeQuicTransport internal constructor(
                 port: Int,
                 profile: Int,
                 expectedHostSpkiSha256: ByteArray,
+                resumptionTicket: ByteArray?,
+                earlyHello: ByteArray?,
             ): Boolean =
                 nativeStart(
                     handle,
@@ -1310,6 +1383,8 @@ class NativeQuicTransport internal constructor(
                     port,
                     profile,
                     expectedHostSpkiSha256,
+                    resumptionTicket,
+                    earlyHello,
                 )
 
             override fun sendStream0(
@@ -1346,8 +1421,7 @@ class NativeQuicTransport internal constructor(
                     config.maximumPacketBytes,
                 )
 
-            override fun resetOpusAudioReceiver(handle: Long): Boolean =
-                nativeResetOpusAudioReceiver(handle)
+            override fun resetOpusAudioReceiver(handle: Long): Boolean = nativeResetOpusAudioReceiver(handle)
 
             override fun configureDirectInputSender(
                 handle: Long,

@@ -47,8 +47,7 @@ enum class QuicVideoRecoveryReason(
          * @param nativeValue Candidate stable JNI value.
          * @return Matching reason, or `null` when undefined.
          */
-        fun fromNativeValue(nativeValue: Int): QuicVideoRecoveryReason? =
-            entries.firstOrNull { it.nativeValue == nativeValue }
+        fun fromNativeValue(nativeValue: Int): QuicVideoRecoveryReason? = entries.firstOrNull { it.nativeValue == nativeValue }
     }
 }
 
@@ -178,6 +177,93 @@ class QuicTransportConfig(
 }
 
 /**
+ * Secret-owning input for one pre-start Streaming Early Hello attempt.
+ *
+ * <p>Both arrays remain process-memory-only and are defensively copied. Closing the value
+ * overwrites the retained opaque TLS ticket and canonical Early Hello. The caller must already
+ * have atomically removed the ticket from its volatile one-time store.
+ *
+ * @param resumptionTicket Nonempty bounded opaque MsQuic ticket.
+ * @param earlyHello Exact Control preface plus one canonical CLIENT_HELLO.
+ */
+class QuicEarlyAdmissionAttempt internal constructor(
+    resumptionTicket: ByteArray,
+    earlyHello: ByteArray,
+) : Closeable {
+    private var ticket = ByteArray(0)
+    private var hello = ByteArray(0)
+    private var closed = false
+
+    init {
+        require(
+            resumptionTicket.isNotEmpty() &&
+                resumptionTicket.size <= MAXIMUM_TICKET_BYTES,
+        ) {
+            "resumptionTicket must contain between 1 and $MAXIMUM_TICKET_BYTES bytes"
+        }
+        require(
+            earlyHello.size in MINIMUM_EARLY_HELLO_BYTES..MAXIMUM_EARLY_HELLO_BYTES,
+        ) {
+            "earlyHello must contain one bounded Control preface and CLIENT_HELLO"
+        }
+        var ticketCopy: ByteArray? = null
+        try {
+            val ownedTicket = resumptionTicket.clone()
+            ticketCopy = ownedTicket
+            val helloCopy = earlyHello.clone()
+            ticket = ownedTicket
+            hello = helloCopy
+            ticketCopy = null
+        } finally {
+            ticketCopy?.let { Arrays.fill(it, 0.toByte()) }
+        }
+    }
+
+    /** Return a temporary native-call copy of the opaque ticket. */
+    @Synchronized
+    internal fun copyTicket(): ByteArray {
+        check(!closed) {
+            "Early Admission attempt is closed"
+        }
+        return ticket.clone()
+    }
+
+    /** Return a temporary native-call copy of the exact Early Hello. */
+    @Synchronized
+    internal fun copyEarlyHello(): ByteArray {
+        check(!closed) {
+            "Early Admission attempt is closed"
+        }
+        return hello.clone()
+    }
+
+    /** Overwrite every retained secret or admission byte. */
+    @Synchronized
+    override fun close() {
+        if (closed) {
+            return
+        }
+        closed = true
+        Arrays.fill(ticket, 0.toByte())
+        Arrays.fill(hello, 0.toByte())
+        ticket = ByteArray(0)
+        hello = ByteArray(0)
+    }
+
+    private companion object {
+        const val MAXIMUM_TICKET_BYTES = 16 * 1024
+        const val CONTROL_PREFACE_BYTES = 16
+        const val CONTROL_ENVELOPE_BYTES = 24
+        const val MINIMUM_CLIENT_HELLO_PAYLOAD_BYTES = 35
+        const val MINIMUM_EARLY_HELLO_BYTES =
+            CONTROL_PREFACE_BYTES +
+                CONTROL_ENVELOPE_BYTES +
+                MINIMUM_CLIENT_HELLO_PAYLOAD_BYTES
+        const val MAXIMUM_EARLY_HELLO_BYTES = 138
+    }
+}
+
+/**
  * Immutable initial-profile H.264 DATAGRAM receive configuration.
  *
  * <p>The values are the exact Client-selected SESSION_READY limits and the exact identifiers from
@@ -223,8 +309,7 @@ class H264VideoReceiveConfig(
         }
         require(
             maximumVideoAccessUnitBytes in
-                VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES..
-                VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
+                VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES..VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
         ) {
             "maximumVideoAccessUnitBytes is outside the protocol range"
         }
@@ -342,6 +427,22 @@ interface QuicTransport : Closeable {
      * @return Whether the native backend accepted the asynchronous start.
      */
     fun start(config: QuicTransportConfig): Boolean
+
+    /**
+     * Start Streaming with one already-burned, pre-staged Early Hello attempt.
+     *
+     * <p>The default rejects the optional acceleration path. Production accepts this only for
+     * [QuicTransportProfile.STREAMING], consumes the ticket before native ConnectionStart, and
+     * never exposes these bytes to Pairing.
+     *
+     * @param config Exact Streaming route, profile, and Host identity pin.
+     * @param attempt Volatile opaque ticket and canonical Early Hello.
+     * @return Whether native startup accepted the connection attempt.
+     */
+    fun startWithEarlyAdmission(
+        config: QuicTransportConfig,
+        attempt: QuicEarlyAdmissionAttempt,
+    ): Boolean = false
 
     /**
      * Send bytes on the protocol-v1 reliable control stream.
@@ -474,13 +575,16 @@ sealed class QuicTransportEvent(
      * @param generation Process-local connection generation.
      * @param eventSeq Native event sequence.
      * @param exporter Exact 32-byte regular TLS exporter.
-     * @param peerSpkiSha256 Exact 32-byte digest observed and matched by native TLS validation.
+     * @param peerSpkiSha256 Exact expected 32-byte Host identity. A full handshake observes and
+     * matches it through certificate validation; a resumed handshake authenticates its bound PSK.
+     * @property resumed Whether TLS authenticated through the offered Host-bound PSK.
      */
     class HandshakeComplete internal constructor(
         generation: Long,
         eventSeq: Long,
         exporter: ByteArray,
         peerSpkiSha256: ByteArray,
+        val resumed: Boolean = false,
     ) : QuicTransportEvent(generation, eventSeq) {
         private val exporterBytes = exporter
         private val peerSpkiBytes = peerSpkiSha256
@@ -506,6 +610,51 @@ sealed class QuicTransportEvent(
 
         override val ownedByteCount: Int
             get() = exporterBytes.size + peerSpkiBytes.size
+    }
+
+    /**
+     * One opaque TLS ticket received after handshake completion.
+     *
+     * <p>The event carries no durable application authority. A Streaming actor may move it into
+     * the process ticket store only after exporter Proof plus CLIENT_HELLO admission reaches
+     * READY.
+     *
+     * @param generation Process-local connection generation.
+     * @param eventSeq Native event sequence shared with every transport event.
+     * @param ticket Nonempty bounded opaque MsQuic ticket.
+     */
+    class ResumptionTicket internal constructor(
+        generation: Long,
+        eventSeq: Long,
+        ticket: ByteArray,
+    ) : QuicTransportEvent(generation, eventSeq) {
+        private var ticketBytes = ticket
+
+        /** Copy the opaque ticket without transferring callback ownership. */
+        fun copyTicket(): ByteArray =
+            synchronized(this) {
+                ticketBytes.clone()
+            }
+
+        /** Transfer the sole callback-owned ticket to the in-module actor. */
+        internal fun takeTicket(): ByteArray =
+            synchronized(this) {
+                val owned = ticketBytes
+                ticketBytes = ByteArray(0)
+                owned
+            }
+
+        override fun clear() {
+            synchronized(this) {
+                Arrays.fill(ticketBytes, 0.toByte())
+            }
+        }
+
+        override val ownedByteCount: Int
+            get() =
+                synchronized(this) {
+                    ticketBytes.size
+                }
     }
 
     /**

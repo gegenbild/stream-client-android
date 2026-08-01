@@ -9,12 +9,20 @@ import com.limelight.nvstream.quic.transport.DirectInputSendConfig
 import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveConfig
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveLimits
+import com.limelight.nvstream.quic.transport.QuicEarlyAdmissionAttempt
 import com.limelight.nvstream.quic.transport.QuicNativeStatus
 import com.limelight.nvstream.quic.transport.QuicTransport
 import com.limelight.nvstream.quic.transport.QuicTransportConfig
 import com.limelight.nvstream.quic.transport.QuicTransportEvent
 import com.limelight.nvstream.quic.transport.QuicTransportListener
 import com.limelight.nvstream.quic.transport.QuicVideoRecoveryReason
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Arrays
@@ -25,18 +33,297 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import org.junit.Assert.assertArrayEquals
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Test
 
 /**
  * Exercises proof-first Streaming admission without loading JNI or Android Keystore.
  */
 class StreamingQuicConnectionActorTest {
+    /**
+     * Verifies accepted PSK resumption normalizes Hello-then-Proof responses while retaining a
+     * regular exporter Proof and never issuing a second logical CLIENT_HELLO.
+     */
+    @Test
+    fun acceptedResumptionUsesEarlyHelloAndProofOnlyAdmission() {
+        val tickets = VolatileEarlyAdmissionTicketStore()
+        val fixture = Fixture(earlyTicketStore = tickets)
+        val offered = byteArrayOf(21, 22, 23)
+        try {
+            assertTrue(tickets.replace(fixture.binding, offered))
+            assertArrayEquals(ByteArray(3), offered)
+            assertTrue(fixture.actor.start())
+            assertTrue(waitUntil { fixture.transport.earlyStarted.get() })
+            assertArrayEquals(byteArrayOf(21, 22, 23), fixture.transport.earlyTicket.get())
+            assertArrayEquals(fixture.codec.earlyHello, fixture.transport.earlyHello.get())
+
+            fixture.transport.emitHandshake(fixture.hostIdentity, resumed = true)
+            assertTrue(waitUntil { fixture.proofs.pending.get() != null })
+            fixture.transport.emitData(0, ByteArray(10) { 1 })
+            fixture.transport.emitData(10, ByteArray(88) { 1 })
+            fixture.awaitActor()
+            assertNull(fixture.ready.get())
+            assertTrue(fixture.transport.sends.isEmpty())
+            fixture.proofs.succeed(byteArrayOf(9, 8, 7))
+            assertTrue(waitUntil { fixture.transport.sends.size == 1 })
+            assertArrayEquals(
+                fixture.codec.proofOnlyBatch,
+                fixture.transport.sends
+                    .single()
+                    .data,
+            )
+            fixture.transport.emitData(98, ByteArray(24) { 2 })
+
+            assertTrue(waitUntil { fixture.ready.get() != null })
+            assertEquals(1, fixture.transport.promoteCalls.get())
+            assertNull(fixture.failed.get())
+            assertNull(tickets.take(fixture.binding))
+        } finally {
+            fixture.close()
+            tickets.close()
+        }
+    }
+
+    /**
+     * Verifies server-side Early Data rejection falls back on the same connection through
+     * MsQuic's 1-RTT retransmission and still sends only the regular exporter Proof afterward.
+     */
+    @Test
+    fun rejectedEarlyDataFallsBackOnSameConnectionWithoutHelloResend() {
+        val tickets = VolatileEarlyAdmissionTicketStore()
+        val fixture = Fixture(earlyTicketStore = tickets)
+        try {
+            assertTrue(tickets.replace(fixture.binding, byteArrayOf(31, 32)))
+            assertTrue(fixture.actor.start())
+            assertTrue(waitUntil { fixture.transport.earlyStarted.get() })
+            fixture.transport.emitHandshake(fixture.hostIdentity, resumed = false)
+            assertTrue(waitUntil { fixture.proofs.pending.get() != null })
+            fixture.proofs.succeed(byteArrayOf(9, 8, 7))
+            assertTrue(waitUntil { fixture.transport.sends.size == 1 })
+            assertArrayEquals(
+                fixture.codec.proofOnlyBatch,
+                fixture.transport.sends
+                    .single()
+                    .data,
+            )
+
+            fixture.transport.emitData(0, ByteArray(122))
+            assertTrue(waitUntil { fixture.ready.get() != null })
+            assertEquals(1, fixture.transport.promoteCalls.get())
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+            tickets.close()
+        }
+    }
+
+    /**
+     * Verifies TLS resumption alone does not imply Early Data acceptance: a resumed connection
+     * with a proof-first prefix follows the canonical retransmission fallback order.
+     */
+    @Test
+    fun resumedTlsWithRejectedEarlyDataUsesProofFirstResponseOrder() {
+        val tickets = VolatileEarlyAdmissionTicketStore()
+        val fixture = Fixture(earlyTicketStore = tickets)
+        try {
+            assertTrue(tickets.replace(fixture.binding, byteArrayOf(35, 36)))
+            assertTrue(fixture.actor.start())
+            assertTrue(waitUntil { fixture.transport.earlyStarted.get() })
+            fixture.transport.emitHandshake(fixture.hostIdentity, resumed = true)
+            assertTrue(waitUntil { fixture.proofs.pending.get() != null })
+            fixture.proofs.succeed(byteArrayOf(9, 8, 7))
+            assertTrue(waitUntil { fixture.transport.sends.size == 1 })
+            assertArrayEquals(
+                fixture.codec.proofOnlyBatch,
+                fixture.transport.sends
+                    .single()
+                    .data,
+            )
+
+            fixture.transport.emitData(0, ByteArray(122))
+            assertTrue(waitUntil { fixture.ready.get() != null })
+            assertEquals(1, fixture.transport.promoteCalls.get())
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+            tickets.close()
+        }
+    }
+
+    /**
+     * Verifies a fragmented proof-first response cannot begin while the Client Proof is still
+     * signing and then cross the local proof-send barrier before it is classified.
+     */
+    @Test
+    fun proofFirstResponseCannotBeginBeforeClientProofIsSent() {
+        val tickets = VolatileEarlyAdmissionTicketStore()
+        val fixture = Fixture(earlyTicketStore = tickets)
+        try {
+            assertTrue(tickets.replace(fixture.binding, byteArrayOf(37, 38)))
+            assertTrue(fixture.actor.start())
+            assertTrue(waitUntil { fixture.transport.earlyStarted.get() })
+            fixture.transport.emitHandshake(fixture.hostIdentity, resumed = true)
+            assertTrue(waitUntil { fixture.proofs.pending.get() != null })
+
+            fixture.transport.emitData(0, ByteArray(10))
+            fixture.awaitActor()
+            assertNull(fixture.failed.get())
+            fixture.proofs.succeed(byteArrayOf(9, 8, 7))
+            assertTrue(waitUntil { fixture.transport.sends.size == 1 })
+
+            fixture.transport.emitData(10, ByteArray(112))
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertEquals(0, fixture.transport.promoteCalls.get())
+            assertNull(fixture.ready.get())
+        } finally {
+            fixture.close()
+            tickets.close()
+        }
+    }
+
+    /**
+     * Verifies one coalesced Hello, Proof, and post-READY suffix is reordered and published at the
+     * exact physical stream offset without losing bytes.
+     */
+    @Test
+    fun helloFirstProofAndReadySuffixCanShareOneCallback() {
+        val tickets = VolatileEarlyAdmissionTicketStore()
+        val fixture = Fixture(earlyTicketStore = tickets)
+        try {
+            assertTrue(tickets.replace(fixture.binding, byteArrayOf(37, 38)))
+            assertTrue(fixture.actor.start())
+            assertTrue(waitUntil { fixture.transport.earlyStarted.get() })
+            fixture.transport.emitHandshake(fixture.hostIdentity, resumed = true)
+            assertTrue(waitUntil { fixture.proofs.pending.get() != null })
+            fixture.proofs.succeed(byteArrayOf(9, 8, 7))
+            assertTrue(waitUntil { fixture.transport.sends.size == 1 })
+
+            val combined = ByteArray(127) { 1 }
+            fixture.transport.emitData(0, combined)
+            assertTrue(waitUntil { fixture.ready.get() != null })
+            assertTrue(waitUntil { fixture.controlData.size == 1 })
+            assertEquals(122L, fixture.controlData.single().offset)
+            assertArrayEquals(ByteArray(5) { 1 }, fixture.controlData.single().copyData())
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+            tickets.close()
+        }
+    }
+
+    /**
+     * Verifies a non-resumed transport cannot claim a provisional Hello-first response order.
+     */
+    @Test
+    fun nonResumedTransportRejectsHelloFirstResponse() {
+        val tickets = VolatileEarlyAdmissionTicketStore()
+        val fixture = Fixture(earlyTicketStore = tickets)
+        try {
+            assertTrue(tickets.replace(fixture.binding, byteArrayOf(39, 40)))
+            assertTrue(fixture.actor.start())
+            assertTrue(waitUntil { fixture.transport.earlyStarted.get() })
+            fixture.transport.emitHandshake(fixture.hostIdentity, resumed = false)
+            assertTrue(waitUntil { fixture.proofs.pending.get() != null })
+            fixture.proofs.succeed(byteArrayOf(9, 8, 7))
+            assertTrue(waitUntil { fixture.transport.sends.size == 1 })
+
+            fixture.transport.emitData(0, ByteArray(122) { 1 })
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertNull(fixture.ready.get())
+        } finally {
+            fixture.close()
+            tickets.close()
+        }
+    }
+
+    /**
+     * Verifies a fresh TLS ticket has no cache authority before complete local admission and is
+     * destroyed instead of stored when the actor terminates early.
+     */
+    @Test
+    fun resumptionTicketIsCachedOnlyAfterReadyAndClearedOnTerminalPath() {
+        val tickets = VolatileEarlyAdmissionTicketStore()
+        val fixture = Fixture(earlyTicketStore = tickets)
+        try {
+            assertTrue(fixture.actor.start())
+            assertTrue(waitUntil { fixture.transport.started.get() })
+            fixture.transport.emitHandshake(fixture.hostIdentity)
+            assertTrue(waitUntil { fixture.proofs.pending.get() != null })
+            fixture.transport.emitResumptionTicket(byteArrayOf(41, 42, 43))
+            fixture.awaitActor()
+            assertNull(tickets.take(fixture.binding))
+
+            fixture.proofs.succeed(byteArrayOf(9, 8, 7))
+            assertTrue(waitUntil { fixture.transport.sends.size == 1 })
+            fixture.transport.emitData(0, ByteArray(122))
+            assertTrue(waitUntil { fixture.ready.get() != null })
+            val cached = requireNotNull(tickets.take(fixture.binding))
+            val cachedBytes = cached.takeBytes()
+            try {
+                assertArrayEquals(byteArrayOf(41, 42, 43), cachedBytes)
+            } finally {
+                Arrays.fill(cachedBytes, 0.toByte())
+                cached.close()
+            }
+
+            val terminalTickets = VolatileEarlyAdmissionTicketStore()
+            val terminalFixture = Fixture(earlyTicketStore = terminalTickets)
+            try {
+                assertTrue(terminalFixture.actor.start())
+                assertTrue(waitUntil { terminalFixture.transport.started.get() })
+                terminalFixture.transport.emitHandshake(terminalFixture.hostIdentity)
+                assertTrue(waitUntil { terminalFixture.proofs.pending.get() != null })
+                terminalFixture.transport.emitResumptionTicket(byteArrayOf(51, 52))
+                terminalFixture.awaitActor()
+                val pendingReference = pendingTicketReference(terminalFixture.actor)
+                assertArrayEquals(byteArrayOf(51, 52), pendingReference)
+                terminalFixture.actor.close()
+                assertTrue(waitUntil { terminalFixture.transport.closeCalls.get() == 1 })
+                assertTrue(waitUntil { pendingReference.all { it == 0.toByte() } })
+                assertNull(terminalTickets.take(terminalFixture.binding))
+            } finally {
+                terminalFixture.close()
+                terminalTickets.close()
+            }
+        } finally {
+            fixture.close()
+            tickets.close()
+        }
+    }
+
+    /**
+     * Verifies local pre-start rejection permanently burns the removed ticket and fails only this
+     * connection attempt instead of silently retrying with duplicate application data.
+     */
+    @Test
+    fun localEarlyStartFailureBurnsTicketAndFailsAttempt() {
+        val tickets = VolatileEarlyAdmissionTicketStore()
+        val fixture = Fixture(earlyTicketStore = tickets)
+        try {
+            assertTrue(tickets.replace(fixture.binding, byteArrayOf(61, 62)))
+            fixture.transport.acceptStart.set(false)
+            assertTrue(fixture.actor.start())
+            assertTrue(waitUntil { fixture.failed.get() != null })
+
+            assertEquals(
+                StreamingConnectionFailure.START_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertTrue(fixture.transport.earlyStarted.get())
+            assertNull(tickets.take(fixture.binding))
+            assertNull(fixture.proofs.pending.get())
+        } finally {
+            fixture.close()
+            tickets.close()
+        }
+    }
+
     /**
      * Verifies proof-first bytes, fragmented response handling, Host ID defense in depth, and
      * promotion only after both successful responses.
@@ -584,7 +871,9 @@ class StreamingQuicConnectionActorTest {
             assertEquals(0, fixture.transport.inputConfigureCalls.get())
             assertEquals(
                 ready.sessionWireId,
-                fixture.transport.configuredAudio.get()?.sessionWireId,
+                fixture.transport.configuredAudio
+                    .get()
+                    ?.sessionWireId,
             )
         } finally {
             fixture.close()
@@ -673,7 +962,12 @@ class StreamingQuicConnectionActorTest {
                 controlResponseFrame(0x0332, 5, byteArrayOf(1)),
             )
             assertTrue(waitUntil { fixture.requestIdrSuccesses.size == 1 })
-            assertEquals(QuicVideoRepair.IDR, fixture.requestIdrSuccesses.single().response.selectedRepair)
+            assertEquals(
+                QuicVideoRepair.IDR,
+                fixture.requestIdrSuccesses
+                    .single()
+                    .response.selectedRepair,
+            )
 
             assertEquals(5L, fixture.actor.requestIdr())
             assertEquals(5L, fixture.actor.requestIdr())
@@ -2483,7 +2777,12 @@ class StreamingQuicConnectionActorTest {
             assertEquals(3L, exactCorrelation.get())
             assertNull(oversizedCorrelation.get())
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
-            assertEquals(27, fixture.transport.sends.last().data.size)
+            assertEquals(
+                27,
+                fixture.transport.sends
+                    .last()
+                    .data.size,
+            )
             assertTrue(
                 fixture.controlCodec.encodedReferences[1].all {
                     it == 0.toByte()
@@ -2533,7 +2832,12 @@ class StreamingQuicConnectionActorTest {
             )
 
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
-            assertEquals(34, fixture.transport.sends.last().data.size)
+            assertEquals(
+                34,
+                fixture.transport.sends
+                    .last()
+                    .data.size,
+            )
             val accepted = fixture.controlCodec.encodedReferences[0]
             val acceptedSend =
                 fixture.transport.sends
@@ -2624,10 +2928,18 @@ class StreamingQuicConnectionActorTest {
             assertNull(nestedResult.get())
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
             assertEquals(1, fixture.controlCodec.requestCalls.get())
-            assertEquals(2L, fixture.transport.sends.last().tag)
+            assertEquals(
+                2L,
+                fixture.transport.sends
+                    .last()
+                    .tag,
+            )
             assertArrayEquals(
                 byteArrayOf(3),
-                fixture.transport.sends.last().data.copyOfRange(24, 25),
+                fixture.transport.sends
+                    .last()
+                    .data
+                    .copyOfRange(24, 25),
             )
             assertNull(fixture.failed.get())
         } finally {
@@ -2925,7 +3237,9 @@ class StreamingQuicConnectionActorTest {
             assertTrue(waitUntil { tagFixture.transport.sends.size == 4 })
             assertEquals(
                 listOf(2L, Long.MAX_VALUE, 3L),
-                tagFixture.transport.sends.drop(1).map { it.tag },
+                tagFixture.transport.sends
+                    .drop(1)
+                    .map { it.tag },
             )
             assertNull(tagFixture.failed.get())
         } finally {
@@ -3082,7 +3396,10 @@ class StreamingQuicConnectionActorTest {
             assertTrue(waitUntil { fixture.controlData.singleOrNull()?.fin == true })
             assertTrue(fixture.actor.finishControlStream())
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
-            val finTag = fixture.transport.sends.last().tag
+            val finTag =
+                fixture.transport.sends
+                    .last()
+                    .tag
             fixture.transport.emitSendComplete(finTag)
             fixture.transport.emitClosed()
 
@@ -3108,7 +3425,11 @@ class StreamingQuicConnectionActorTest {
             assertTrue(waitUntil { fixture.controlData.singleOrNull()?.fin == true })
             assertTrue(fixture.actor.finishControlStream())
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
-            fixture.transport.emitSendComplete(fixture.transport.sends.last().tag)
+            fixture.transport.emitSendComplete(
+                fixture.transport.sends
+                    .last()
+                    .tag,
+            )
             fixture.transport.closeFailure = IllegalStateException("release failed")
 
             fixture.transport.emitClosed()
@@ -3210,7 +3531,11 @@ class StreamingQuicConnectionActorTest {
             assertTrue(waitUntil { fixture.controlData.singleOrNull()?.fin == true })
             assertTrue(fixture.actor.finishControlStream())
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
-            fixture.transport.emitSendComplete(fixture.transport.sends.last().tag)
+            fixture.transport.emitSendComplete(
+                fixture.transport.sends
+                    .last()
+                    .tag,
+            )
             fixture.proofs.cancelGenerationAction = {
                 cleanupEntered.countDown()
                 releaseCleanup.await(5, TimeUnit.SECONDS)
@@ -3338,7 +3663,12 @@ class StreamingQuicConnectionActorTest {
             assertTrue(closeReturned.await(5, TimeUnit.SECONDS))
             closer.join(5_000)
             assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
-            assertEquals(2L, fixture.transport.sends.last().tag)
+            assertEquals(
+                2L,
+                fixture.transport.sends
+                    .last()
+                    .tag,
+            )
             assertTrue(
                 fixture.controlCodec.encodedReferences.single().all {
                     it == 0.toByte()
@@ -3360,6 +3690,8 @@ class StreamingQuicConnectionActorTest {
         clientCapabilityBits: Long = 0x7f,
         hostCapabilityBits: Long = 0x7f,
         observedAcl: Long = 0x7f,
+        earlyTicketStore: EarlyAdmissionTicketStore =
+            UnavailableEarlyAdmissionTicketStore,
     ) {
         val hostId = ByteArray(16) { (it + 1).toByte() }
         val hostIdentity = ByteArray(32) { (it + 33).toByte() }
@@ -3439,37 +3771,79 @@ class StreamingQuicConnectionActorTest {
                 {
                     events.add(it)
                     when (it) {
-                        is StreamingConnectionEvent.Ready -> ready.set(it)
-                        is StreamingConnectionEvent.ControlData -> controlData.add(it)
-                        is StreamingConnectionEvent.HostInfoUpdated -> hostInfoUpdates.add(it)
-                        is StreamingConnectionEvent.AppListPageReceived -> appListPages.add(it)
-                        is StreamingConnectionEvent.AppListRequestFailed -> appListFailures.add(it)
-                        is StreamingConnectionEvent.DisplayCatalogReceived ->
+                        is StreamingConnectionEvent.Ready -> {
+                            ready.set(it)
+                        }
+
+                        is StreamingConnectionEvent.ControlData -> {
+                            controlData.add(it)
+                        }
+
+                        is StreamingConnectionEvent.HostInfoUpdated -> {
+                            hostInfoUpdates.add(it)
+                        }
+
+                        is StreamingConnectionEvent.AppListPageReceived -> {
+                            appListPages.add(it)
+                        }
+
+                        is StreamingConnectionEvent.AppListRequestFailed -> {
+                            appListFailures.add(it)
+                        }
+
+                        is StreamingConnectionEvent.DisplayCatalogReceived -> {
                             displayCatalogs.add(it)
-                        is StreamingConnectionEvent.DisplayCatalogRequestFailed -> Unit
-                        is StreamingConnectionEvent.StartSessionSucceeded ->
+                        }
+
+                        is StreamingConnectionEvent.DisplayCatalogRequestFailed -> {
+                            Unit
+                        }
+
+                        is StreamingConnectionEvent.StartSessionSucceeded -> {
                             startSessionSuccesses.add(it)
-                        is StreamingConnectionEvent.StartSessionRequestFailed ->
+                        }
+
+                        is StreamingConnectionEvent.StartSessionRequestFailed -> {
                             startSessionFailures.add(it)
-                        is StreamingConnectionEvent.SessionReadySucceeded ->
+                        }
+
+                        is StreamingConnectionEvent.SessionReadySucceeded -> {
                             sessionReadySuccesses.add(it)
-                        is StreamingConnectionEvent.SessionReadyRequestFailed ->
+                        }
+
+                        is StreamingConnectionEvent.SessionReadyRequestFailed -> {
                             sessionReadyFailures.add(it)
-                        is StreamingConnectionEvent.RequestIdrSucceeded ->
+                        }
+
+                        is StreamingConnectionEvent.RequestIdrSucceeded -> {
                             requestIdrSuccesses.add(it)
-                        is StreamingConnectionEvent.RequestIdrRequestFailed ->
+                        }
+
+                        is StreamingConnectionEvent.RequestIdrRequestFailed -> {
                             requestIdrFailures.add(it)
+                        }
+
                         is StreamingConnectionEvent.VideoAccessUnit -> {
                             videoAccessUnitBytes.add(it.copyAccessUnit())
                             videoAccessUnits.add(it)
                         }
+
                         is StreamingConnectionEvent.AudioPcmBlock -> {
                             audioPcmBlockValues.add(it.copyInterleavedPcm())
                             audioPcmBlocks.add(it)
                         }
-                        is StreamingConnectionEvent.HostPingRequest -> hostPingRequests.add(it)
-                        is StreamingConnectionEvent.Closed -> closed.set(it)
-                        is StreamingConnectionEvent.Failed -> failed.set(it)
+
+                        is StreamingConnectionEvent.HostPingRequest -> {
+                            hostPingRequests.add(it)
+                        }
+
+                        is StreamingConnectionEvent.Closed -> {
+                            closed.set(it)
+                        }
+
+                        is StreamingConnectionEvent.Failed -> {
+                            failed.set(it)
+                        }
                     }
                     if (it is StreamingConnectionEvent.Ready) {
                         try {
@@ -3503,6 +3877,7 @@ class StreamingQuicConnectionActorTest {
                             visibility,
                         )
                     },
+                earlyTicketStore = earlyTicketStore,
                 actorQueueCapacity = actorQueueCapacity,
                 connectionTimeoutMillis = connectionTimeoutMillis,
                 admissionTimeoutMillis = timeoutMillis,
@@ -3604,6 +3979,9 @@ class StreamingQuicConnectionActorTest {
         override val generation: Long = 77
         lateinit var listener: QuicTransportListener
         val started = AtomicBoolean(false)
+        val earlyStarted = AtomicBoolean(false)
+        val earlyTicket = AtomicReference<ByteArray?>()
+        val earlyHello = AtomicReference<ByteArray?>()
         val closeCalls = AtomicInteger()
         val promoteCalls = AtomicInteger()
         val videoConfigureCalls = AtomicInteger()
@@ -3629,6 +4007,7 @@ class StreamingQuicConnectionActorTest {
         var sendFailure: Throwable? = null
         var closeFailure: Throwable? = null
         val acceptSends = AtomicBoolean(true)
+        val acceptStart = AtomicBoolean(true)
         val acceptVideoConfiguration = AtomicBoolean(true)
         val acceptAudioConfiguration = AtomicBoolean(true)
         val acceptAudioReset = AtomicBoolean(true)
@@ -3641,7 +4020,28 @@ class StreamingQuicConnectionActorTest {
             assertEquals(47989, config.port)
             started.set(true)
             startAction?.invoke()
-            return true
+            return acceptStart.get()
+        }
+
+        override fun startWithEarlyAdmission(
+            config: QuicTransportConfig,
+            attempt: QuicEarlyAdmissionAttempt,
+        ): Boolean {
+            assertEquals("host.example", config.host)
+            assertEquals(47989, config.port)
+            val ticketCopy = attempt.copyTicket()
+            val helloCopy = attempt.copyEarlyHello()
+            try {
+                earlyTicket.set(ticketCopy.clone())
+                earlyHello.set(helloCopy.clone())
+            } finally {
+                Arrays.fill(ticketCopy, 0.toByte())
+                Arrays.fill(helloCopy, 0.toByte())
+            }
+            earlyStarted.set(true)
+            started.set(true)
+            startAction?.invoke()
+            return acceptStart.get()
         }
 
         override fun sendStream0(
@@ -3711,15 +4111,33 @@ class StreamingQuicConnectionActorTest {
             close(0x1000)
         }
 
-        fun emitHandshake(pin: ByteArray) {
+        fun emitHandshake(
+            pin: ByteArray,
+            resumed: Boolean = false,
+        ) {
             listener.onEvent(
                 QuicTransportEvent.HandshakeComplete(
                     generation,
                     1,
                     ByteArray(32) { (it + 11).toByte() },
                     pin.clone(),
+                    resumed,
                 ),
             )
+        }
+
+        fun emitResumptionTicket(ticket: ByteArray) {
+            val event =
+                QuicTransportEvent.ResumptionTicket(
+                    generation,
+                    8_000,
+                    ticket.clone(),
+                )
+            try {
+                listener.onEvent(event)
+            } finally {
+                event.clear()
+            }
         }
 
         fun emitSendComplete(
@@ -3911,6 +4329,8 @@ class StreamingQuicConnectionActorTest {
         val admissionHash = ByteArray(32) { (it + 5).toByte() }
         val admission = byteArrayOf(2, 4, 6, 8)
         val batch = byteArrayOf(1, 3, 5, 7, 9)
+        val earlyHello = ByteArray(75) { (it + 17).toByte() }
+        val proofOnlyBatch = byteArrayOf(11, 13, 15)
         val lastRequest = AtomicReference<StreamingAdmissionRequest>()
         val lastSoftwareVersionReference = AtomicReference(ByteArray(0))
         var prepareAction: ((ByteArray) -> Unit)? = null
@@ -3938,6 +4358,31 @@ class StreamingQuicConnectionActorTest {
             assertArrayEquals(byteArrayOf(9, 8, 7), proofPayload)
             assertArrayEquals(admission, admissionRequest)
             return batch.clone()
+        }
+
+        override fun assembleEarlyHello(admissionRequest: ByteArray): ByteArray {
+            assertArrayEquals(admission, admissionRequest)
+            return earlyHello.clone()
+        }
+
+        override fun assembleProofAfterEarlyHello(
+            scheme: CredentialScheme,
+            proofPayload: ByteArray,
+            admissionRequest: ByteArray,
+        ): ByteArray {
+            assertEquals(CredentialScheme.ECDSA_P256_SHA256, scheme)
+            assertArrayEquals(byteArrayOf(9, 8, 7), proofPayload)
+            assertArrayEquals(admission, admissionRequest)
+            return proofOnlyBatch.clone()
+        }
+
+        override fun classifyResponseFirstEnvelope(responseEnvelope: ByteArray): StreamingAdmissionResponseOrder {
+            assertEquals(24, responseEnvelope.size)
+            return if (responseEnvelope[0] == 1.toByte()) {
+                StreamingAdmissionResponseOrder.HELLO_FIRST
+            } else {
+                StreamingAdmissionResponseOrder.PROOF_FIRST
+            }
         }
 
         override fun decodeResponse(responseBytes: ByteArray): StreamingAdmissionResponse {
@@ -4125,27 +4570,21 @@ class StreamingQuicConnectionActorTest {
             }
         }
 
-        override fun decodeGetDisplayListResponse(
-            responseFrame: ByteArray,
-        ): DisplayCatalogSnapshot {
+        override fun decodeGetDisplayListResponse(responseFrame: ByteArray): DisplayCatalogSnapshot {
             require(responseFrame.size >= 24)
             return requireNotNull(displayCatalogSnapshot) {
                 "Fake GET_DISPLAY_LIST response is unavailable"
             }
         }
 
-        override fun decodeStartSessionResponse(
-            responseFrame: ByteArray,
-        ): StartSessionResponse {
+        override fun decodeStartSessionResponse(responseFrame: ByteArray): StartSessionResponse {
             require(responseFrame.size >= 24)
             return requireNotNull(startSessionResponse) {
                 "Fake START_SESSION response is unavailable"
             }
         }
 
-        override fun decodeRequestIdrResponse(
-            responseFrame: ByteArray,
-        ): RequestIdrResponse {
+        override fun decodeRequestIdrResponse(responseFrame: ByteArray): RequestIdrResponse {
             require(responseFrame.size >= 24)
             val correlationId =
                 ByteBuffer
@@ -4297,6 +4736,13 @@ class StreamingQuicConnectionActorTest {
             actor.javaClass.getDeclaredField("executor").run {
                 isAccessible = true
                 get(actor) as Executor
+            }
+
+        /** Return the actor-owned pending ticket solely to verify terminal zeroization. */
+        fun pendingTicketReference(actor: StreamingQuicConnectionActor): ByteArray =
+            actor.javaClass.getDeclaredField("pendingResumptionTicket").run {
+                isAccessible = true
+                get(actor) as ByteArray
             }
 
         fun setPrivateLong(

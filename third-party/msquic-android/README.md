@@ -6,14 +6,23 @@ legacy `root` and `nonRoot_game` four-ABI variants.
 
 ## Pinned inputs
 
-- MsQuic source: `microsoft/msquic` commit
-  `1739655ec833da2f338b61b8c904e147699246ab`
+- MsQuic source: `0WD0/msquic` branch `sunshine-psk-dhe`, commit
+  `5895bf3e1bc35a4f0701b4054b7bc3369ca4dd95`
 - CLOG submodule: `6a08c15cccbd9129d64732cd017828c5715825f7`
 - OpenSSL submodule: `1d6826bf9fd513d1e277f76633401395a6a1cada`
 - Android NDK: `27.3.13750724` (r27d)
 - Android ABI and API floor: `arm64-v8a`, API 21
 - ELF maximum/common page size: 16 KiB
 - TLS provider: bundled OpenSSL
+
+The pinned source commit is the audited `1739655e` upstream snapshot plus the
+fork's PSK-DHE hardening commit. It clears and verifies both OpenSSL TLS 1.3
+no-DHE options, so every resumed connection combines its PSK with a fresh
+(EC)DHE exchange before Artemis promotes the connection for normal 1-RTT use.
+TLS 1.3 Early Data itself does not gain forward secrecy from that later
+exchange. Artemis therefore limits Streaming 0-RTT to a non-secret,
+replay-safe, side-effect-free Early Hello and keeps admission provisional until
+the resumed handshake and regular exporter-bound Client Proof both succeed.
 
 The two patches in `patches/` are intentionally kept outside the MsQuic
 submodule. The build script applies them to a temporary detached worktree:

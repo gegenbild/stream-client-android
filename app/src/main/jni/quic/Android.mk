@@ -10,6 +10,7 @@ LOCAL_SRC_FILES := native_quic_client.cpp \
                    native_quic_audio_receiver.cpp \
                    native_quic_security.cpp \
                    native_quic_video_reassembler.cpp \
+                   ../moonlight-core/moonlight-common-c/src/protocol/control.c \
                    ../moonlight-core/moonlight-common-c/src/protocol/input.c \
                    ../moonlight-core/moonlight-common-c/src/protocol/media.c \
                    ../moonlight-core/moonlight-common-c/src/protocol/wire.c

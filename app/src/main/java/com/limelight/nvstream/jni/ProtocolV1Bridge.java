@@ -33,6 +33,12 @@ public final class ProtocolV1Bridge {
      */
     public static final int PROFILE_STREAMING = 2;
 
+    /** First response envelope is the canonical empty CLIENT_PROOF success. */
+    public static final int STREAMING_ADMISSION_FIRST_PROOF = 1;
+
+    /** First response envelope is the canonical CLIENT_HELLO success. */
+    public static final int STREAMING_ADMISSION_FIRST_HELLO = 2;
+
     /**
      * Protocol-v1 PING request/response message type.
      */
@@ -263,6 +269,20 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Assemble the exact pre-start Streaming Early Hello.
+     *
+     * <p>The shared codec revalidates the canonical correlation-2 CLIENT_HELLO and prepends only
+     * the connection Control Lane preface. No proof, padding, or later Control message is added.
+     *
+     * @param admissionRequest Canonical CLIENT_HELLO returned by
+     *     {@link #encodeStreamingAdmission(long, byte[])}.
+     * @return Exact 16-byte preface followed by the unchanged complete CLIENT_HELLO.
+     */
+    public static byte[] assembleEarlyStreamingHello(byte[] admissionRequest) {
+        return nativeAssembleEarlyStreamingHello(admissionRequest);
+    }
+
+    /**
      * Assemble the exact proof-first stream-zero admission batch for a full
      * handshake.
      *
@@ -300,6 +320,23 @@ public final class ProtocolV1Bridge {
     public static PairingAdmissionResponse decodePairingAdmissionResponse(
             byte[] responseBytes) {
         return nativeDecodePairingAdmissionResponse(responseBytes);
+    }
+
+    /**
+     * Classify one complete first Streaming admission response envelope.
+     *
+     * <p>The shared decoder accepts only either an empty successful CLIENT_PROOF response bound
+     * to correlation 1 or a fixed-length successful CLIENT_HELLO response bound to correlation 2.
+     * This narrow prefix classifier lets the client distinguish accepted Early Data from a
+     * resumed TLS connection whose Early Data was rejected, without trusting TLS resumption alone.
+     *
+     * @param envelopeBytes Exact 24-byte first response envelope.
+     * @return {@link #STREAMING_ADMISSION_FIRST_PROOF} or
+     *     {@link #STREAMING_ADMISSION_FIRST_HELLO}.
+     * @throws IllegalArgumentException If the envelope is malformed or has any other shape.
+     */
+    public static int classifyStreamingAdmissionFirstEnvelope(byte[] envelopeBytes) {
+        return nativeClassifyStreamingAdmissionFirstEnvelope(envelopeBytes);
     }
 
     /**
@@ -813,6 +850,8 @@ public final class ProtocolV1Bridge {
             long capabilityBits,
             byte[] softwareVersionUtf8);
 
+    private static native byte[] nativeAssembleEarlyStreamingHello(byte[] admissionRequest);
+
     private static native byte[] nativeAssembleProofFirstAdmission(
             int profile,
             int scheme,
@@ -821,6 +860,9 @@ public final class ProtocolV1Bridge {
 
     private static native PairingAdmissionResponse nativeDecodePairingAdmissionResponse(
             byte[] responseBytes);
+
+    private static native int nativeClassifyStreamingAdmissionFirstEnvelope(
+            byte[] envelopeBytes);
 
     private static native StreamingAdmissionResponse nativeDecodeStreamingAdmissionResponse(
             byte[] responseBytes);

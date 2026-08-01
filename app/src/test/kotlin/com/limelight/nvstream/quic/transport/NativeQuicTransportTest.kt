@@ -1,10 +1,5 @@
 package com.limelight.nvstream.quic.transport
 
-import java.util.Collections
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,11 +8,135 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Exercises the Kotlin/native QUIC ownership boundary without loading JNI.
  */
 class NativeQuicTransportTest {
+    /**
+     * Verifies invalid Early Admission inputs are rejected before any caller bytes are copied or
+     * modified by construction.
+     */
+    @Test
+    fun earlyAdmissionAttemptValidatesBeforeCloning() {
+        val ticket = byteArrayOf(1, 2, 3)
+        val shortHello = patternedBytes(74, 9)
+        try {
+            QuicEarlyAdmissionAttempt(ticket, shortHello)
+            fail("short Early Hello should be rejected")
+        } catch (_: IllegalArgumentException) {
+            // Expected validation before construction takes ownership.
+        }
+        assertArrayEquals(byteArrayOf(1, 2, 3), ticket)
+        assertArrayEquals(patternedBytes(74, 9), shortHello)
+    }
+
+    /**
+     * Verifies Streaming alone can pre-stage one Early Hello and every temporary native-call
+     * array is overwritten without modifying the caller-owned attempt.
+     */
+    @Test
+    fun earlyAdmissionStartIsStreamingOnlyAndClearsNativeCopies() {
+        val bindings = FakeNativeQuicBindings()
+        val transport = NativeQuicTransport({}, bindings)
+        val ticket = byteArrayOf(1, 2, 3)
+        val earlyHello = patternedBytes(75, 17)
+        val attempt = QuicEarlyAdmissionAttempt(ticket, earlyHello)
+        try {
+            val streamingConfig =
+                QuicTransportConfig(
+                    "host.example",
+                    47989,
+                    QuicTransportProfile.STREAMING,
+                    patternedBytes(32, 11),
+                )
+            assertTrue(transport.startWithEarlyAdmission(streamingConfig, attempt))
+            assertEquals(1, bindings.startCalls.get())
+            assertArrayEquals(ByteArray(3), bindings.lastTicketReference)
+            assertArrayEquals(ByteArray(75), bindings.lastEarlyHelloReference)
+            assertArrayEquals(ticket, attempt.copyTicket())
+            assertArrayEquals(earlyHello, attempt.copyEarlyHello())
+
+            val pairBindings = FakeNativeQuicBindings()
+            val pairTransport = NativeQuicTransport({}, pairBindings)
+            val pairAttempt = QuicEarlyAdmissionAttempt(ticket, earlyHello)
+            try {
+                val pairConfig =
+                    QuicTransportConfig(
+                        "host.example",
+                        47989,
+                        QuicTransportProfile.PAIRING,
+                        patternedBytes(32, 11),
+                    )
+                assertFalse(pairTransport.startWithEarlyAdmission(pairConfig, pairAttempt))
+                assertEquals(0, pairBindings.startCalls.get())
+            } finally {
+                pairAttempt.close()
+                pairTransport.close()
+            }
+        } finally {
+            attempt.close()
+            transport.close()
+        }
+    }
+
+    /**
+     * Verifies resumed identity metadata and the following bounded ticket retain strict callback
+     * sequence and independent zeroizing ownership.
+     */
+    @Test
+    fun resumedHandshakePrecedesOwnedResumptionTicket() {
+        val bindings = FakeNativeQuicBindings()
+        val events = Collections.synchronizedList(mutableListOf<QuicTransportEvent>())
+        val delivered = CountDownLatch(2)
+        val copiedTicket = AtomicReference<ByteArray>()
+        val transport =
+            NativeQuicTransport(
+                {
+                    events.add(it)
+                    if (it is QuicTransportEvent.ResumptionTicket) {
+                        copiedTicket.set(it.copyTicket())
+                    }
+                    delivered.countDown()
+                },
+                bindings,
+            )
+        val exporter = patternedBytes(32, 1)
+        val pin = patternedBytes(32, 33)
+        val ticket = byteArrayOf(7, 8, 9)
+        try {
+            assertTrue(transport.start(validConfig()))
+            assertTrue(
+                bindings.callback.onHandshakeComplete(
+                    QuicNativeStatus.SUCCESS,
+                    exporter,
+                    pin,
+                    true,
+                    1,
+                ),
+            )
+            assertTrue(bindings.callback.onResumptionTicket(ticket, 2))
+            assertArrayEquals(ByteArray(32), exporter)
+            assertArrayEquals(ByteArray(32), pin)
+            assertArrayEquals(ByteArray(3), ticket)
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+
+            assertTrue(events[0] is QuicTransportEvent.HandshakeComplete)
+            assertTrue((events[0] as QuicTransportEvent.HandshakeComplete).resumed)
+            assertTrue(events[1] is QuicTransportEvent.ResumptionTicket)
+            assertArrayEquals(byteArrayOf(7, 8, 9), copiedTicket.get())
+            val deliveredTicket = events[1] as QuicTransportEvent.ResumptionTicket
+            assertTrue(waitUntilCleared { deliveredTicket.copyTicket() })
+        } finally {
+            transport.close()
+        }
+    }
+
     /**
      * Verifies native event order, asynchronous single-thread delivery, generation stamping, and
      * byte ownership on every event shape.
@@ -42,10 +161,14 @@ class NativeQuicTransportTest {
                             copiedExporter.set(it.copyExporter())
                             copiedPeerSpki.set(it.copyPeerSpkiSha256())
                         }
+
                         is QuicTransportEvent.Stream0Data -> {
                             copiedStreamData.set(it.copyData())
                         }
-                        else -> Unit
+
+                        else -> {
+                            Unit
+                        }
                     }
                     delivered.countDown()
                 },
@@ -69,6 +192,7 @@ class NativeQuicTransportTest {
                     QuicNativeStatus.SUCCESS,
                     exporter,
                     peerSpki,
+                    false,
                     1,
                 ),
             )
@@ -161,6 +285,7 @@ class NativeQuicTransportTest {
                     QuicNativeStatus.SUCCESS,
                     exporter,
                     peerSpki,
+                    false,
                     1,
                 ),
             )
@@ -241,6 +366,7 @@ class NativeQuicTransportTest {
                     QuicNativeStatus.SUCCESS,
                     lateExporter,
                     latePeerSpki,
+                    false,
                     1,
                 ),
             )
@@ -292,6 +418,7 @@ class NativeQuicTransportTest {
                     QuicNativeStatus.SUCCESS,
                     laterExporter,
                     laterPeerSpki,
+                    false,
                     1,
                 ),
             )
@@ -418,6 +545,7 @@ class NativeQuicTransportTest {
                     QuicNativeStatus.SUCCESS,
                     exporter,
                     peerSpki,
+                    false,
                     1,
                 ),
             )
@@ -492,6 +620,7 @@ class NativeQuicTransportTest {
                             QuicNativeStatus.SUCCESS,
                             malformedExporter,
                             peerSpki,
+                            false,
                             2,
                         ),
                     )
@@ -551,6 +680,7 @@ class NativeQuicTransportTest {
                     QuicNativeStatus.SUCCESS,
                     exporter,
                     peerSpki,
+                    false,
                     1,
                 ),
             )
@@ -632,6 +762,7 @@ class NativeQuicTransportTest {
                     QuicNativeStatus.SUCCESS,
                     lateExporter,
                     latePeerSpki,
+                    false,
                     3,
                 ),
             )
@@ -682,6 +813,7 @@ class NativeQuicTransportTest {
                             QuicNativeStatus.SUCCESS,
                             malformed,
                             peerSpki,
+                            false,
                             1,
                         ),
                     )
@@ -1350,11 +1482,15 @@ class NativeQuicTransportTest {
                             recoveries.add(it.reason)
                             recoveryDelivered.countDown()
                         }
+
                         is QuicTransportEvent.Closed -> {
                             terminal.set(it)
                             terminalDelivered.countDown()
                         }
-                        else -> Unit
+
+                        else -> {
+                            Unit
+                        }
                     }
                 },
                 bindings,
@@ -1569,8 +1705,14 @@ class NativeQuicTransportTest {
                             controlStarted.countDown()
                             releaseControl.await(5, TimeUnit.SECONDS)
                         }
-                        is QuicTransportEvent.VideoAccessUnit -> videoDelivered.countDown()
-                        else -> Unit
+
+                        is QuicTransportEvent.VideoAccessUnit -> {
+                            videoDelivered.countDown()
+                        }
+
+                        else -> {
+                            Unit
+                        }
                     }
                 },
                 bindings,
@@ -1686,6 +1828,8 @@ class NativeQuicTransportTest {
         var lastPort = 0
         var lastProfile = -1
         var lastPinReference: ByteArray? = null
+        var lastTicketReference: ByteArray? = null
+        var lastEarlyHelloReference: ByteArray? = null
         var lastDataReference: ByteArray? = null
         var lastFin = false
         var lastTag = 0L
@@ -1702,6 +1846,7 @@ class NativeQuicTransportTest {
         var closeAction: (() -> Unit)? = null
         var startAction: (() -> Unit)? = null
         val closeCalls = AtomicInteger()
+        val startCalls = AtomicInteger()
         val releaseCalls = AtomicInteger()
         val releaseCompleted = CountDownLatch(1)
 
@@ -1720,12 +1865,17 @@ class NativeQuicTransportTest {
             port: Int,
             profile: Int,
             expectedHostSpkiSha256: ByteArray,
+            resumptionTicket: ByteArray?,
+            earlyHello: ByteArray?,
         ): Boolean {
             assertEquals(0x12345678L, handle)
             lastHost = host
             lastPort = port
             lastProfile = profile
             lastPinReference = expectedHostSpkiSha256
+            lastTicketReference = resumptionTicket
+            lastEarlyHelloReference = earlyHello
+            startCalls.incrementAndGet()
             startAction?.invoke()
             return true
         }

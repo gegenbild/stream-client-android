@@ -956,7 +956,9 @@ class PairingQuicConnectionActor
             if (
                 event is QuicTransportEvent.VideoAccessUnit ||
                 event is QuicTransportEvent.VideoRecoveryRequired ||
-                event is QuicTransportEvent.AudioPcmBlock
+                event is QuicTransportEvent.AudioPcmBlock ||
+                event is QuicTransportEvent.ResumptionTicket ||
+                (event is QuicTransportEvent.HandshakeComplete && event.resumed)
             ) {
                 if (!submitActor {
                         fail(PairingConnectionFailure.PROTOCOL_FAILED, null)
@@ -1002,6 +1004,10 @@ class PairingQuicConnectionActor
 
                     is QuicTransportEvent.AudioPcmBlock -> {
                         error("Audio event passed the Pairing profile guard")
+                    }
+
+                    is QuicTransportEvent.ResumptionTicket -> {
+                        error("resumption ticket passed the Pairing profile guard")
                     }
                 }
             if (!submitActor {

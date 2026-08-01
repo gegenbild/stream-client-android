@@ -25,6 +25,16 @@
 #define PROTOCOL_PROFILE_STREAMING 2
 
 /**
+ * @brief First Streaming response is canonical CLIENT_PROOF success.
+ */
+#define STREAMING_ADMISSION_FIRST_PROOF 1
+
+/**
+ * @brief First Streaming response is canonical CLIENT_HELLO success.
+ */
+#define STREAMING_ADMISSION_FIRST_HELLO 2
+
+/**
  * @brief First Client request correlation identifier on stream zero.
  */
 #define CLIENT_PROOF_CORRELATION_ID UINT64_C(1)
@@ -1466,6 +1476,86 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeStreamingAdmission(
   return output;
 }
 
+/**
+ * @brief Assemble one exact Control-prefaced Streaming Early Hello.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param admission_request_input Canonical preface-free CLIENT_HELLO request.
+ * @return Newly owned exact Early Hello, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeAssembleEarlyStreamingHello(
+    JNIEnv *env, jclass clazz, jbyteArray admission_request_input) {
+  uint8_t admission_request
+      [MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
+       MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_REQUEST_PAYLOAD_MAX];
+  uint8_t encoded[MOONLIGHT_PROTOCOL_V1_EARLY_HELLO_SIZE_MAX];
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolV1ClientHelloRequest request;
+  MoonlightProtocolV1LanePreface preface;
+  size_t admission_request_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(admission_request, 0, sizeof(admission_request));
+  memset(encoded, 0, sizeof(encoded));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(&request, 0, sizeof(request));
+  memset(&preface, 0, sizeof(preface));
+
+  if (!copy_bounded(env, admission_request_input, admission_request,
+                    sizeof(admission_request), &admission_request_size,
+                    "CLIENT_HELLO exceeds the Early Hello maximum")) {
+    goto cleanup;
+  }
+  if (admission_request_size < MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+    throw_illegal_argument(env, "CLIENT_HELLO is truncated");
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      admission_request, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, &envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK ||
+      envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_HELLO ||
+      envelope.flags != 0 || envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id != ADMISSION_CORRELATION_ID ||
+      envelope.payload_length != admission_request_size -
+                                     MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+    throw_illegal_argument(env,
+                           "Early Hello must contain canonical CLIENT_HELLO");
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeClientHelloRequest(
+      admission_request + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      envelope.payload_length, &request);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "Early CLIENT_HELLO payload", result);
+    goto cleanup;
+  }
+
+  preface.kind = MOONLIGHT_PROTOCOL_V1_LANE_CONTROL;
+  result = MoonlightProtocolV1EncodeLanePreface(
+      &preface, encoded, MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "Early Hello Control preface", result);
+    goto cleanup;
+  }
+  memcpy(encoded + MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE,
+         admission_request, admission_request_size);
+  output = create_byte_array(
+      env, encoded,
+      MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE + admission_request_size);
+
+cleanup:
+  secure_clear(admission_request, sizeof(admission_request));
+  secure_clear(encoded, sizeof(encoded));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(&request, sizeof(request));
+  secure_clear(&preface, sizeof(preface));
+  return output;
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeAssembleProofFirstAdmission(
     JNIEnv *env, jclass clazz, jint profile, jint credential_scheme,
@@ -1714,6 +1804,63 @@ cleanup:
   secure_clear(response_bytes, sizeof(response_bytes));
   secure_clear(&response, sizeof(response));
   return output;
+}
+
+/**
+ * @brief Classify the exact first Streaming admission response envelope.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param envelope_input Exact 24-byte preface-free response envelope.
+ * @return Proof-first or Hello-first selector, or zero with an exception pending.
+ */
+JNIEXPORT jint JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeClassifyStreamingAdmissionFirstEnvelope(
+    JNIEnv *env, jclass clazz, jbyteArray envelope_input) {
+  uint8_t envelope_bytes[MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE];
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolResult result;
+  jint classification = 0;
+  (void)clazz;
+  memset(envelope_bytes, 0, sizeof(envelope_bytes));
+  memset(&envelope, 0, sizeof(envelope));
+
+  if (!copy_exact(env, envelope_input, envelope_bytes, sizeof(envelope_bytes),
+                  "Streaming response prefix must be one exact envelope")) {
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      envelope_bytes, sizeof(envelope_bytes),
+      MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, &envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "Streaming response prefix", result);
+    goto cleanup;
+  }
+  if (envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK) {
+    throw_illegal_argument(env,
+                           "Streaming response prefix is not a success response");
+    goto cleanup;
+  }
+  if (envelope.message_type == MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_PROOF &&
+      envelope.payload_length == 0 &&
+      envelope.correlation_id == CLIENT_PROOF_CORRELATION_ID) {
+    classification = STREAMING_ADMISSION_FIRST_PROOF;
+  } else if (
+      envelope.message_type == MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_HELLO &&
+      envelope.payload_length ==
+          MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_RESPONSE_PAYLOAD_SIZE &&
+      envelope.correlation_id == ADMISSION_CORRELATION_ID) {
+    classification = STREAMING_ADMISSION_FIRST_HELLO;
+  } else {
+    throw_illegal_argument(env,
+                           "Streaming response prefix has an invalid admission order");
+  }
+
+cleanup:
+  secure_clear(envelope_bytes, sizeof(envelope_bytes));
+  secure_clear(&envelope, sizeof(envelope));
+  return classification;
 }
 
 JNIEXPORT jobject JNICALL

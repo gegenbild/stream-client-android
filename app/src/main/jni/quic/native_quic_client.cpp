@@ -36,6 +36,7 @@
 #include <vector>
 
 #include <moonlight/protocol/input.h>
+#include <moonlight/protocol/control.h>
 #include <moonlight/protocol/wire.h>
 
 #include "native_quic_audio_receiver.h"
@@ -77,6 +78,8 @@ constexpr std::size_t MAX_HOST_BYTES =
     1024; ///< Defensive JNI Host input limit.
 constexpr std::size_t MAX_CERTIFICATE_BYTES =
     64 * 1024; ///< Portable leaf DER input cap.
+constexpr std::size_t MAX_RESUMPTION_TICKET_BYTES =
+    16 * 1024; ///< Volatile opaque client ticket copy ceiling.
 constexpr std::size_t MAX_NATIVE_HANDLES =
     64; ///< Process-wide Java-owned connection cap.
 constexpr std::size_t MAX_RELIABLE_INPUT_FRAME_BYTES =
@@ -98,7 +101,8 @@ constexpr char STREAMING_ALPN[] =
 constexpr char REGULAR_EXPORTER_LABEL[] =
     "EXPORTER-Sunshine-Client-Auth-v1"; ///< Exact regular TLS exporter label.
 constexpr char PINNED_MSQUIC_GIT_HASH[] =
-    "1739655ec833da2f338b61b8c904e147699246ab"; ///< Validated exporter ABI
+    "5895bf3e1bc35a4f0701b4054b7bc3369ca4dd95"; ///< Validated exporter and
+                                                ///< resumption ABI
                                                 ///< build.
 constexpr QUIC_REGISTRATION_CONFIG REGISTRATION_CONFIG{
     "Artemis",
@@ -141,7 +145,9 @@ enum class receive_result_e {
  */
 struct callback_methods_t {
   jmethodID verify_certificate{}; ///< `verifyPeerCertificate(byte[], byte[])`.
-  jmethodID handshake{}; ///< `onHandshakeComplete(int, byte[], byte[], long)`.
+  jmethodID handshake{}; ///< `onHandshakeComplete(int, byte[], byte[], bool,
+                         ///< long)`.
+  jmethodID resumption_ticket{}; ///< `onResumptionTicket(byte[], long)`.
   jmethodID
       stream_data{}; ///< `onStream0Data(long, byte[], boolean, boolean, long)`.
   jmethodID video_access_unit{}; ///< `onVideoAccessUnit(byte[], boolean, long,
@@ -158,6 +164,7 @@ struct callback_methods_t {
  * @brief Identifies the asynchronous operation owning one send context.
  */
 enum class send_kind_e {
+  early_hello,    ///< Sole pre-start Streaming Early Hello.
   control,        ///< Bidirectional Control Lane stream send.
   reliable_input, ///< Unidirectional Reliable Input Lane stream send.
   input_datagram, ///< Coalescible real-time input DATAGRAM send.
@@ -183,6 +190,37 @@ struct send_context_t {
     if (!storage.empty()) {
       secure_erase(storage);
     }
+  }
+};
+
+/**
+ * @brief One already-burned pre-start Streaming resumption attempt.
+ */
+struct early_admission_start_t {
+  std::vector<std::uint8_t> ticket; ///< Opaque MsQuic TLS ticket.
+  std::vector<std::uint8_t> hello;  ///< Exact Control preface and CLIENT_HELLO.
+
+  /** @brief Construct empty startup ownership. */
+  early_admission_start_t() = default;
+
+  /** @brief Move sole startup ownership. */
+  early_admission_start_t(early_admission_start_t &&) noexcept = default;
+
+  /** @brief Move sole startup ownership. */
+  early_admission_start_t &
+  operator=(early_admission_start_t &&) noexcept = default;
+
+  /** @brief Early ticket ownership cannot be copied. */
+  early_admission_start_t(const early_admission_start_t &) = delete;
+
+  /** @brief Early ticket ownership cannot be copied. */
+  early_admission_start_t &
+  operator=(const early_admission_start_t &) = delete;
+
+  /** @brief Overwrite ticket and Hello bytes when startup releases them. */
+  ~early_admission_start_t() {
+    secure_erase(ticket);
+    secure_erase(hello);
   }
 };
 
@@ -549,6 +587,47 @@ bool valid_touch_move_datagram(
 }
 
 /**
+ * @brief Validate the sole exact pre-start Streaming Early Hello shape.
+ *
+ * @param bytes Candidate Control preface plus one complete CLIENT_HELLO.
+ * @return Whether shared codecs accept the exact bounded canonical sequence.
+ */
+bool valid_early_hello(std::span<const std::uint8_t> bytes) noexcept {
+  if (bytes.size() < MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE +
+                         MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE ||
+      bytes.size() > MOONLIGHT_PROTOCOL_V1_EARLY_HELLO_SIZE_MAX) {
+    return false;
+  }
+  MoonlightProtocolV1LanePreface preface{};
+  if (MoonlightProtocolV1DecodeLanePreface(
+          bytes.data(), MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE,
+          &preface) != MOONLIGHT_PROTOCOL_RESULT_OK ||
+      preface.kind != MOONLIGHT_PROTOCOL_V1_LANE_CONTROL ||
+      preface.session_wire_id != 0) {
+    return false;
+  }
+  const std::size_t envelope_offset = MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE;
+  MoonlightProtocolV1MessageEnvelope envelope{};
+  if (MoonlightProtocolV1DecodeMessageEnvelope(
+          bytes.data() + envelope_offset,
+          MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+          MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
+          &envelope) != MOONLIGHT_PROTOCOL_RESULT_OK ||
+      envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_HELLO ||
+      envelope.flags != 0 || envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id != 2 ||
+      envelope.payload_length != bytes.size() - envelope_offset -
+                                     MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+    return false;
+  }
+  MoonlightProtocolV1ClientHelloRequest hello{};
+  return MoonlightProtocolV1DecodeClientHelloRequest(
+             bytes.data() + envelope_offset +
+                 MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+             envelope.payload_length, &hello) == MOONLIGHT_PROTOCOL_RESULT_OK;
+}
+
+/**
  * @brief One instance-owned native MsQuic client.
  */
 class native_connection_t
@@ -607,10 +686,13 @@ public:
    * @param port UDP destination port.
    * @param profile Pairing or streaming profile.
    * @param expected_spki Exact Host SPKI SHA-256 pin.
+   * @param early_admission Burned Streaming ticket and exact Early Hello, when
+   * attempting resumption.
    * @return Whether MsQuic accepted the asynchronous connection attempt.
    */
   bool start(std::string host, std::uint16_t port, std::int32_t profile,
-             const spki_sha256_t &expected_spki) noexcept {
+             const spki_sha256_t &expected_spki,
+             std::optional<early_admission_start_t> early_admission) noexcept {
     {
       std::lock_guard lg{state_lock_};
       if (phase_ != phase_e::created || released_) {
@@ -622,7 +704,11 @@ public:
     }
 
     const std::string_view alpn = alpn_for_profile(profile);
-    if (!valid_host_text(host) || port == 0 || alpn.empty()) {
+    if (!valid_host_text(host) || port == 0 || alpn.empty() ||
+        (early_admission.has_value() &&
+         (profile != PROFILE_STREAMING || early_admission->ticket.empty() ||
+          early_admission->ticket.size() > MAX_RESUMPTION_TICKET_BYTES ||
+          !valid_early_hello(early_admission->hello)))) {
       fail_unstarted();
       return false;
     }
@@ -701,6 +787,57 @@ public:
       callback_cookie_ = cookie;
       connection_ = connection;
       ++active_native_calls_;
+    }
+
+    if (early_admission.has_value()) {
+      if (QUIC_FAILED(api->SetParam(
+              connection, QUIC_PARAM_CONN_RESUMPTION_TICKET,
+              static_cast<std::uint32_t>(early_admission->ticket.size()),
+              early_admission->ticket.data()))) {
+        fail_open_without_worker();
+        return false;
+      }
+
+      HQUIC early_stream = nullptr;
+      if (QUIC_FAILED(api->StreamOpen(connection, QUIC_STREAM_OPEN_FLAG_0_RTT,
+                                      stream_callback, cookie,
+                                      &early_stream)) ||
+          !early_stream) {
+        fail_open_without_worker();
+        return false;
+      }
+      std::unique_ptr<send_context_t> early_context{
+          new (std::nothrow) send_context_t};
+      if (!early_context) {
+        api->StreamClose(early_stream);
+        fail_open_without_worker();
+        return false;
+      }
+      early_context->storage = std::move(early_admission->hello);
+      early_context->buffer.Length =
+          static_cast<std::uint32_t>(early_context->storage.size());
+      early_context->buffer.Buffer = early_context->storage.data();
+      early_context->kind = send_kind_e::early_hello;
+      {
+        std::lock_guard lg{state_lock_};
+        stream0_ = early_stream;
+        stream0_opened_ = true;
+        early_admission_attempted_ = true;
+      }
+      send_context_t *const submitted = early_context.release();
+      const QUIC_STATUS early_status = api->StreamSend(
+          early_stream, &submitted->buffer, 1,
+          QUIC_SEND_FLAG_ALLOW_0_RTT | QUIC_SEND_FLAG_START, submitted);
+      if (QUIC_FAILED(early_status)) {
+        std::unique_ptr<send_context_t> rejected{submitted};
+        {
+          std::lock_guard lg{state_lock_};
+          stream0_ = nullptr;
+        }
+        api->StreamClose(early_stream);
+        fail_open_without_worker();
+        return false;
+      }
     }
 
     try {
@@ -1683,12 +1820,13 @@ private:
    * boundary.
    *
    * @param exporter Exact regular exporter bytes.
-   * @param peer_spki Verified peer identity.
+   * @param peer_spki Certificate-verified or PSK-bound expected peer identity.
+   * @param resumed Whether the Host-bound PSK authenticated TLS.
    * @return Whether the CallbackProxy accepted the event.
    */
   bool
   dispatch_handshake(const std::array<std::uint8_t, EXPORTER_SIZE> &exporter,
-                     const spki_sha256_t &peer_spki) noexcept {
+                     const spki_sha256_t &peer_spki, bool resumed) noexcept {
     scoped_jni_env_t scope{vm_};
     JNIEnv *const env = scope.get();
     if (!env) {
@@ -1724,6 +1862,7 @@ private:
         accepted = env->CallBooleanMethod(callback_, methods_.handshake,
                                           static_cast<jint>(STATUS_SUCCESS),
                                           exporter_array, spki_array,
+                                          resumed ? JNI_TRUE : JNI_FALSE,
                                           sequence) == JNI_TRUE;
         if (env->ExceptionCheck()) {
           env->ExceptionClear();
@@ -1733,6 +1872,55 @@ private:
     }
     env->DeleteLocalRef(exporter_array);
     env->DeleteLocalRef(spki_array);
+    return accepted;
+  }
+
+  /**
+   * @brief Copy and dispatch one bounded opaque client resumption ticket.
+   *
+   * @param ticket MsQuic callback bytes valid only for the current callback.
+   * @return Whether the serialized CallbackProxy accepted ownership.
+   */
+  bool dispatch_resumption_ticket(
+      std::span<const std::uint8_t> ticket) noexcept {
+    scoped_jni_env_t scope{vm_};
+    JNIEnv *const env = scope.get();
+    if (!env || ticket.empty() ||
+        ticket.size() > MAX_RESUMPTION_TICKET_BYTES ||
+        ticket.size() >
+            static_cast<std::size_t>(std::numeric_limits<jsize>::max())) {
+      return false;
+    }
+    jbyteArray array = env->NewByteArray(static_cast<jsize>(ticket.size()));
+    if (!array || env->ExceptionCheck()) {
+      env->ExceptionClear();
+      env->DeleteLocalRef(array);
+      return false;
+    }
+    scoped_jbyte_array_t array_guard{env, array};
+    env->SetByteArrayRegion(array, 0, static_cast<jsize>(ticket.size()),
+                            reinterpret_cast<const jbyte *>(ticket.data()));
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return false;
+    }
+
+    bool accepted = false;
+    {
+      std::lock_guard<std::recursive_mutex> callback_lg{callback_lock_};
+      if (!closed_dispatched_) {
+        const jlong sequence = next_event_sequence_++;
+        accepted = env->CallBooleanMethod(callback_, methods_.resumption_ticket,
+                                          array, sequence) == JNI_TRUE;
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          accepted = false;
+        }
+      }
+    }
+    if (accepted) {
+      array_guard.relinquish_bytes();
+    }
     return accepted;
   }
 
@@ -2068,9 +2256,14 @@ private:
   void handle_connected(
       HQUIC connection,
       const decltype(QUIC_CONNECTION_EVENT{}.CONNECTED) &connected) noexcept {
+    // Hold the shared callback gate from the beginning of CONNECTED processing
+    // until the accepted Handshake event and its receive/ticket barrier are
+    // committed. Stream callbacks may run concurrently with connection
+    // callbacks; without this gate they could publish Data ahead of Handshake.
+    std::lock_guard<std::recursive_mutex> callback_lg{callback_lock_};
     const std::string_view expected_alpn = alpn_for_profile(profile_);
-    if (connected.SessionResumed ||
-        connected.NegotiatedAlpnLength != expected_alpn.size() ||
+    const bool resumed = connected.SessionResumed != FALSE;
+    if (connected.NegotiatedAlpnLength != expected_alpn.size() ||
         !connected.NegotiatedAlpn ||
         !std::equal(expected_alpn.begin(), expected_alpn.end(),
                     connected.NegotiatedAlpn)) {
@@ -2082,13 +2275,15 @@ private:
     bool invalid_state = false;
     {
       std::lock_guard lg{state_lock_};
-      invalid_state = phase_ == phase_e::closing || phase_ == phase_e::closed ||
-                      connection_ != connection ||
-                      !peer_certificate_verified_ ||
-                      handshake_exporter_attempted_;
+      invalid_state =
+          phase_ == phase_e::closing || phase_ == phase_e::closed ||
+          connection_ != connection || handshake_exporter_attempted_ ||
+          (resumed &&
+           (profile_ != PROFILE_STREAMING || !early_admission_attempted_)) ||
+          (!resumed && !peer_certificate_verified_);
       if (!invalid_state) {
         handshake_exporter_attempted_ = true;
-        peer_spki = peer_spki_;
+        peer_spki = resumed ? expected_spki_ : peer_spki_;
       }
     }
     if (invalid_state) {
@@ -2111,7 +2306,7 @@ private:
       phase_ = phase_e::awaiting_promotion;
       handshake_delivered_ = true;
     }
-    if (!dispatch_handshake(exporter, peer_spki)) {
+    if (!dispatch_handshake(exporter, peer_spki, resumed)) {
       begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
     }
   }
@@ -2290,10 +2485,41 @@ private:
       begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
       break;
 
-    case QUIC_CONNECTION_EVENT_RESUMPTION_TICKET_RECEIVED:
-      // Tickets are intentionally neither copied nor supplied to a later
-      // connection.
+    case QUIC_CONNECTION_EVENT_RESUMPTION_TICKET_RECEIVED: {
+      bool valid_ticket_event = false;
+      bool accepted = false;
+      {
+        // Serialize the barrier test with Handshake publication so a ticket can
+        // never consume an earlier event sequence or race this state field.
+        std::lock_guard<std::recursive_mutex> callback_lg{callback_lock_};
+        {
+          std::lock_guard state_lg{state_lock_};
+          valid_ticket_event =
+              profile_ == PROFILE_STREAMING && handshake_delivered_ &&
+              phase_ != phase_e::closing && phase_ != phase_e::closed;
+        }
+        valid_ticket_event =
+            valid_ticket_event &&
+            event.RESUMPTION_TICKET_RECEIVED.ResumptionTicket &&
+            event.RESUMPTION_TICKET_RECEIVED.ResumptionTicketLength != 0 &&
+            event.RESUMPTION_TICKET_RECEIVED.ResumptionTicketLength <=
+                MAX_RESUMPTION_TICKET_BYTES;
+        if (valid_ticket_event) {
+          accepted = dispatch_resumption_ticket(std::span<const std::uint8_t>{
+              event.RESUMPTION_TICKET_RECEIVED.ResumptionTicket,
+              event.RESUMPTION_TICKET_RECEIVED.ResumptionTicketLength,
+          });
+        }
+      }
+      if (!valid_ticket_event) {
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+        break;
+      }
+      if (!accepted) {
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
+      }
       break;
+    }
 
     case QUIC_CONNECTION_EVENT_DATAGRAM_STATE_CHANGED:
       handle_datagram_state_changed(event.DATAGRAM_STATE_CHANGED.SendEnabled !=
@@ -2389,11 +2615,17 @@ private:
       return receive_result_e::protocol_failure;
     }
 
+    // CONNECTED and every post-handshake callback share this outer gate. The
+    // recursive dispatch lock below therefore cannot assign Data an event
+    // sequence until Handshake was accepted and the state barrier was opened.
+    std::lock_guard<std::recursive_mutex> callback_lg{callback_lock_};
     const bool fin = (event.Flags & QUIC_RECEIVE_FLAG_FIN) != 0;
     const bool early_data = (event.Flags & QUIC_RECEIVE_FLAG_0_RTT) != 0;
     {
       std::lock_guard lg{state_lock_};
-      if (!handshake_delivered_ || stream0_receive_fin_delivered_ ||
+      if (!handshake_delivered_ || phase_ == phase_e::closing ||
+          phase_ == phase_e::closed || cleanup_started_ ||
+          stream0_receive_fin_delivered_ ||
           event.AbsoluteOffset != stream0_next_receive_offset_) {
         return receive_result_e::protocol_failure;
       }
@@ -2451,7 +2683,18 @@ private:
     case QUIC_STREAM_EVENT_SEND_COMPLETE: {
       std::unique_ptr<send_context_t> context{
           static_cast<send_context_t *>(event.SEND_COMPLETE.ClientContext)};
-      if (!context || context->kind != send_kind_e::control) {
+      if (!context) {
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+        break;
+      }
+      if (context->kind == send_kind_e::early_hello) {
+        // The pre-start logical Hello has no actor-visible send tag. MsQuic
+        // retransmits the same STREAM range with 1-RTT protection when early
+        // data is rejected, so completion must never trigger an application
+        // resend or masquerade as Client Proof completion.
+        break;
+      }
+      if (context->kind != send_kind_e::control) {
         begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
         break;
       }
@@ -2775,6 +3018,8 @@ private:
   bool handshake_exporter_attempted_{}; ///< Regular exporter has its single
                                         ///< allowed attempt.
   bool handshake_delivered_{}; ///< Handshake callback admission barrier opened.
+  bool early_admission_attempted_{}; ///< Ticket and Early Hello were staged
+                                     ///< before ConnectionStart.
   bool stream0_opened_{}; ///< Stream 0 was allocated and cannot be recreated.
   bool input_stream_opened_{};     ///< Reliable Input Lane was allocated once.
   bool input_preface_submitted_{}; ///< First input send included its preface.
@@ -2934,7 +3179,8 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
   }
   callback_methods_t methods{
       env->GetMethodID(callback_class, "verifyPeerCertificate", "([B[B)I"),
-      env->GetMethodID(callback_class, "onHandshakeComplete", "(I[B[BJ)Z"),
+      env->GetMethodID(callback_class, "onHandshakeComplete", "(I[B[BZJ)Z"),
+      env->GetMethodID(callback_class, "onResumptionTicket", "([BJ)Z"),
       env->GetMethodID(callback_class, "onStream0Data", "(J[BZZJ)Z"),
       env->GetMethodID(callback_class, "onVideoAccessUnit", "([BZJJJ)Z"),
       env->GetMethodID(callback_class, "onVideoRecoveryRequired", "(IJ)Z"),
@@ -2945,6 +3191,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
   env->DeleteLocalRef(callback_class);
   if (env->ExceptionCheck() || !methods.verify_certificate ||
       !methods.handshake || !methods.stream_data ||
+      !methods.resumption_ticket ||
       !methods.video_access_unit || !methods.video_recovery_required ||
       !methods.audio_pcm_block || !methods.send_complete || !methods.closed) {
     return 0;
@@ -2980,12 +3227,16 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
  * @param port UDP destination port in the range 1 through 65535.
  * @param profile Pairing zero or streaming one.
  * @param expected_spki_sha256 Exact 32-byte Host SPKI identity.
+ * @param resumption_ticket Optional burned opaque Streaming ticket.
+ * @param early_hello Optional exact Control preface and CLIENT_HELLO paired
+ * with `resumption_ticket`.
  * @return Whether the asynchronous MsQuic attempt was accepted.
  */
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeStart(
     JNIEnv *env, jclass clazz, jlong handle, jstring host, jint port,
-    jint profile, jbyteArray expected_spki_sha256) {
+    jint profile, jbyteArray expected_spki_sha256, jbyteArray resumption_ticket,
+    jbyteArray early_hello) {
   (void)clazz;
   using namespace artemis::quic;
   auto connection = resolve_handle(static_cast<std::int64_t>(handle));
@@ -2994,6 +3245,40 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeStart(
       env->GetArrayLength(expected_spki_sha256) !=
           static_cast<jsize>(SPKI_SHA256_SIZE)) {
     return JNI_FALSE;
+  }
+  const bool has_early_admission = resumption_ticket != nullptr;
+  if (has_early_admission != (early_hello != nullptr) ||
+      (has_early_admission && profile != PROFILE_STREAMING)) {
+    return JNI_FALSE;
+  }
+
+  std::optional<early_admission_start_t> early_admission;
+  if (has_early_admission) {
+    const jsize ticket_size = env->GetArrayLength(resumption_ticket);
+    const jsize hello_size = env->GetArrayLength(early_hello);
+    if (ticket_size <= 0 ||
+        ticket_size > static_cast<jsize>(MAX_RESUMPTION_TICKET_BYTES) ||
+        hello_size <= 0 ||
+        hello_size >
+            static_cast<jsize>(MOONLIGHT_PROTOCOL_V1_EARLY_HELLO_SIZE_MAX)) {
+      return JNI_FALSE;
+    }
+    try {
+      early_admission.emplace();
+      early_admission->ticket.resize(static_cast<std::size_t>(ticket_size));
+      early_admission->hello.resize(static_cast<std::size_t>(hello_size));
+    } catch (...) {
+      return JNI_FALSE;
+    }
+    env->GetByteArrayRegion(
+        resumption_ticket, 0, ticket_size,
+        reinterpret_cast<jbyte *>(early_admission->ticket.data()));
+    env->GetByteArrayRegion(
+        early_hello, 0, hello_size,
+        reinterpret_cast<jbyte *>(early_admission->hello.data()));
+    if (env->ExceptionCheck() || !valid_early_hello(early_admission->hello)) {
+      return JNI_FALSE;
+    }
   }
 
   spki_sha256_t pin{};
@@ -3023,7 +3308,8 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeStart(
   env->ReleaseStringUTFChars(host, host_chars);
   return connection->start(std::move(host_copy),
                            static_cast<std::uint16_t>(port),
-                           static_cast<std::int32_t>(profile), pin)
+                           static_cast<std::int32_t>(profile), pin,
+                           std::move(early_admission))
              ? JNI_TRUE
              : JNI_FALSE;
 }

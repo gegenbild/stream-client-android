@@ -11,7 +11,7 @@ readonly REPOSITORY_ROOT
 readonly DEFAULT_LIBRARY="${REPOSITORY_ROOT}/app/src/nonRoot_quic/jniLibs/arm64-v8a/libmsquic.so"
 readonly LIBRARY_PATH="${1:-${DEFAULT_LIBRARY}}"
 readonly HASH_MODE="${2:-}"
-readonly EXPECTED_SHA256="06618f3d273d2c584c6cc75cd89a61f5e067b85fdf5543a95e44c62c10b66c12"
+readonly EXPECTED_SHA256="26bd13aa2153c563193e54f4223fb2e4248a92edd929e73e996219b263b19705"
 
 fail() {
     echo "error: $*" >&2

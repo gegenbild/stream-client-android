@@ -240,6 +240,14 @@ public class ClientCredentialInstrumentedTest {
             byte[] streamingAdmission = ProtocolV1Bridge.encodeStreamingAdmission(
                     0,
                     "Artemis/20.2.6".getBytes(StandardCharsets.UTF_8));
+            byte[] earlyStreamingHello =
+                    ProtocolV1Bridge.assembleEarlyStreamingHello(streamingAdmission);
+            assertEquals(16 + streamingAdmission.length, earlyStreamingHello.length);
+            assertEquals(0x53535131, ByteBuffer.wrap(earlyStreamingHello).getInt());
+            assertEquals(0x10, earlyStreamingHello[4] & 0xff);
+            assertArrayEquals(
+                    streamingAdmission,
+                    Arrays.copyOfRange(earlyStreamingHello, 16, earlyStreamingHello.length));
             byte[] streamingAdmissionHash =
                     MessageDigest.getInstance("SHA-256").digest(streamingAdmission);
             byte[] streamingPayload = new ClientProofSigner(manager)
@@ -260,6 +268,14 @@ public class ClientCredentialInstrumentedTest {
                             streamingBatch.length - streamingAdmission.length,
                             streamingBatch.length));
             byte[] encodedStreamingResponse = successfulStreamingResponse(hostId);
+            assertEquals(
+                    ProtocolV1Bridge.STREAMING_ADMISSION_FIRST_PROOF,
+                    ProtocolV1Bridge.classifyStreamingAdmissionFirstEnvelope(
+                            Arrays.copyOfRange(encodedStreamingResponse, 0, 24)));
+            assertEquals(
+                    ProtocolV1Bridge.STREAMING_ADMISSION_FIRST_HELLO,
+                    ProtocolV1Bridge.classifyStreamingAdmissionFirstEnvelope(
+                            Arrays.copyOfRange(encodedStreamingResponse, 24, 48)));
             StreamingAdmissionResponse streamingResponse =
                     ProtocolV1Bridge.decodeStreamingAdmissionResponse(
                             encodedStreamingResponse);
@@ -276,6 +292,7 @@ public class ClientCredentialInstrumentedTest {
             }
             Arrays.fill(encodedStreamingResponse, (byte) 0);
             Arrays.fill(streamingBatch, (byte) 0);
+            Arrays.fill(earlyStreamingHello, (byte) 0);
             Arrays.fill(streamingPayload, (byte) 0);
             Arrays.fill(streamingAdmissionHash, (byte) 0);
             Arrays.fill(streamingAdmission, (byte) 0);

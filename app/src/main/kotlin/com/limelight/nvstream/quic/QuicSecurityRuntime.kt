@@ -208,6 +208,7 @@ internal interface PairedHostEndpointDirectory {
  * @param pairingPersistence Cross-resource activation coordinator.
  * @param pairingProofScheduler Pairing proof scheduler adapter.
  * @param streamingProofScheduler Streaming proof scheduler sharing the same bounded worker.
+ * @param earlyTicketStore Process-memory-only single-use Streaming ticket store.
  * @param actorFactory Unstarted Pairing actor factory.
  * @param endpointDirectory Read-only trusted reconnect endpoint directory.
  * @param streamingSessions Runtime-owned Streaming actor lifecycle manager.
@@ -222,6 +223,7 @@ class QuicSecurityRuntime private constructor(
     private val pairingPersistence: AndroidPairingSecurityPersistence?,
     private val pairingProofScheduler: ClientProofQueuePairingScheduler?,
     private val streamingProofScheduler: ClientProofQueueScheduler?,
+    private val earlyTicketStore: EarlyAdmissionTicketStore,
     private val actorFactory: PairingSessionActorFactory,
     private val endpointDirectory: PairedHostEndpointDirectory?,
     private val streamingSessions: StreamingSessionRuntime,
@@ -350,9 +352,7 @@ class QuicSecurityRuntime private constructor(
      * @throws IllegalStateException If the process runtime is closed.
      */
     @JvmOverloads
-    fun listPairedHostEndpoints(
-        maximumResults: Int = DEFAULT_MAXIMUM_PAIRED_HOST_RESULTS,
-    ): List<PairedHostEndpoint> {
+    fun listPairedHostEndpoints(maximumResults: Int = DEFAULT_MAXIMUM_PAIRED_HOST_RESULTS): List<PairedHostEndpoint> {
         check(!closed.get()) {
             "QUIC security runtime is closed"
         }
@@ -586,7 +586,9 @@ class QuicSecurityRuntime private constructor(
                                 )
                         }
 
-                        else -> existingRoute
+                        else -> {
+                            existingRoute
+                        }
                     }
                 val selectedPort =
                     if (route.source == PairingRouteSource.PAIRED_ENDPOINT) {
@@ -732,6 +734,13 @@ class QuicSecurityRuntime private constructor(
         }
         try {
             streamingSessions.close()
+        } catch (failure: Throwable) {
+            if (isFatal(failure)) {
+                fatalFailure = appendRuntimeFailure(fatalFailure, failure)
+            }
+        }
+        try {
+            earlyTicketStore.close()
         } catch (failure: Throwable) {
             if (isFatal(failure)) {
                 fatalFailure = appendRuntimeFailure(fatalFailure, failure)
@@ -916,13 +925,12 @@ class QuicSecurityRuntime private constructor(
             val persistence = AndroidPairingSecurityPersistence(store, manager)
             val pairingProofScheduler = ClientProofQueuePairingScheduler(queue)
             val streamingProofScheduler = ClientProofQueueScheduler(queue)
+            val earlyTicketStore = VolatileEarlyAdmissionTicketStore()
             val endpointDirectory =
                 object : PairedHostEndpointDirectory {
-                    override fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint? =
-                        store.loadEndpointByHostId(hostId)
+                    override fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint? = store.loadEndpointByHostId(hostId)
 
-                    override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> =
-                        store.listEndpoints(maximumResults)
+                    override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> = store.listEndpoints(maximumResults)
                 }
             val actorFactory =
                 PairingSessionActorFactory {
@@ -990,6 +998,7 @@ class QuicSecurityRuntime private constructor(
                                         visibility,
                                     )
                                 },
+                            earlyTicketStore = earlyTicketStore,
                         )
                     object : StreamingSessionActor {
                         override fun start(): Boolean = actor.start()
@@ -1008,28 +1017,19 @@ class QuicSecurityRuntime private constructor(
                                 maximumEntries,
                             )
 
-                        override fun sendGetDisplayListRequest(): Long? =
-                            actor.sendGetDisplayListRequest()
+                        override fun sendGetDisplayListRequest(): Long? = actor.sendGetDisplayListRequest()
 
-                        override fun sendStartSessionRequest(
-                            request: StartSessionRequest,
-                        ): Long? = actor.sendStartSessionRequest(request)
+                        override fun sendStartSessionRequest(request: StartSessionRequest): Long? = actor.sendStartSessionRequest(request)
 
-                        override fun sendSessionReadyRequest(
-                            request: SessionReadyRequest,
-                        ): Long? = actor.sendSessionReadyRequest(request)
+                        override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = actor.sendSessionReadyRequest(request)
 
                         override fun requestIdr(): Long? = actor.requestIdr()
 
-                        override fun requestFreshIdr(): Long? =
-                            actor.requestFreshIdr()
+                        override fun requestFreshIdr(): Long? = actor.requestFreshIdr()
 
-                        override fun confirmVideoRecovery(frameId: Long): Boolean =
-                            actor.confirmVideoRecovery(frameId)
+                        override fun confirmVideoRecovery(frameId: Long): Boolean = actor.confirmVideoRecovery(frameId)
 
-                        override fun sendDirectDisplayTouch(
-                            update: DirectDisplayTouchUpdate,
-                        ): DirectDisplayInputSubmitResult =
+                        override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
                             actor.sendDirectDisplayTouch(update)
 
                         override fun sendPingResponse(
@@ -1037,8 +1037,7 @@ class QuicSecurityRuntime private constructor(
                             token: ByteArray,
                         ): Boolean = actor.sendPingResponse(correlationId, token)
 
-                        override fun finishControlStream(): Boolean =
-                            actor.finishControlStream()
+                        override fun finishControlStream(): Boolean = actor.finishControlStream()
 
                         override fun closeForResourceLimit() {
                             actor.closeForResourceLimit()
@@ -1066,6 +1065,7 @@ class QuicSecurityRuntime private constructor(
                 persistence,
                 pairingProofScheduler,
                 streamingProofScheduler,
+                earlyTicketStore,
                 actorFactory,
                 endpointDirectory,
                 streamingSessions,
@@ -1083,6 +1083,7 @@ class QuicSecurityRuntime private constructor(
          * @param endpointDirectory Test trusted reconnect endpoint directory.
          * @param hostSecurityBindingLookup Test durable binding lookup.
          * @param streamingActorFactory Test Streaming actor boundary.
+         * @param earlyTicketStore Test volatile ticket store.
          * @param maximumStreamingCallbackEvents Per-session Streaming callback-event budget.
          * @param maximumStreamingControlBytes Per-session Streaming Control payload budget.
          * @return Test runtime.
@@ -1107,6 +1108,8 @@ class QuicSecurityRuntime private constructor(
                     ->
                     throw IllegalStateException("Streaming actor factory is unavailable")
                 },
+            earlyTicketStore: EarlyAdmissionTicketStore =
+                VolatileEarlyAdmissionTicketStore(),
             maximumStreamingCallbackEvents: Int =
                 StreamingSessionRuntime.DEFAULT_MAXIMUM_PENDING_CALLBACK_EVENTS,
             maximumStreamingControlBytes: Int =
@@ -1129,6 +1132,7 @@ class QuicSecurityRuntime private constructor(
                 null,
                 null,
                 null,
+                earlyTicketStore,
                 actorFactory,
                 endpointDirectory,
                 streamingSessions,
