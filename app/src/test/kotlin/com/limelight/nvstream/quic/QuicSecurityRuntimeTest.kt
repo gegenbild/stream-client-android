@@ -578,7 +578,11 @@ class QuicSecurityRuntimeTest {
             assertTrue(result is StreamingSessionStartResult.Started)
             assertEquals("current-endpoint.example", capturedRoute)
             assertEquals(48017, capturedPort)
-            assertEquals(1L shl 1, capturedCapabilities)
+            assertEquals(
+                StreamingAdmissionResponse.CAPABILITY_REALTIME_INPUT_DATAGRAM or
+                    StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+                capturedCapabilities,
+            )
             assertEquals("Artemis/${BuildConfig.VERSION_NAME}", capturedSoftwareVersion)
             (result as StreamingSessionStartResult.Started).handle.close()
             assertTrue(actorClosed)

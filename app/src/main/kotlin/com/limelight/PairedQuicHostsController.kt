@@ -831,6 +831,7 @@ internal class PairedQuicHostsController(
             is StreamingSessionEvent.RequestIdrSucceeded,
             is StreamingSessionEvent.RequestIdrRequestFailed,
             is StreamingSessionEvent.VideoAccessUnit,
+            is StreamingSessionEvent.AudioPcmBlock,
             -> Unit
         }
     }

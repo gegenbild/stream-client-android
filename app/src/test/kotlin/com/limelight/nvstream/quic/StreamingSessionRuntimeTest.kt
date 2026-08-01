@@ -4,6 +4,7 @@ import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
+import com.limelight.nvstream.quic.transport.OpusAudioReceiveLimits
 import com.limelight.nvstream.quic.transport.VideoReceiveLimits
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -39,7 +40,7 @@ class StreamingSessionRuntimeTest {
                 HOST_ID,
                 "[2001:DB8::7]",
                 47989,
-                0x3f,
+                0x7f,
                 version,
             )
         version.fill(0)
@@ -56,7 +57,7 @@ class StreamingSessionRuntimeTest {
             assertArrayEquals(HOST_ID, lookup.lastHostId)
             assertEquals("2001:db8::7", actor.routeHost)
             assertEquals(47989, actor.port)
-            assertEquals(0x3f, actor.capabilityBits)
+            assertEquals(0x7f, actor.capabilityBits)
             assertEquals("Artemis/test", actor.softwareVersion)
             assertTrue(actor.binding.contentEquals(testBinding()))
             assertEquals(1, actor.startCalls.get())
@@ -70,6 +71,7 @@ class StreamingSessionRuntimeTest {
             assertEquals(41L, handle.snapshot.generation)
             assertSame(response, handle.snapshot.response)
             assertNull(handle.snapshot.failure)
+            assertEquals(0x7f, handle.snapshot.negotiatedCapabilityBits)
             assertEquals(
                 listOf(StreamingSessionState.STARTING, StreamingSessionState.READY),
                 states.map { it.state },
@@ -80,6 +82,37 @@ class StreamingSessionRuntimeTest {
             assertEquals(StreamingSessionState.CLOSED, handle.snapshot.state)
             assertEquals(41L, handle.snapshot.generation)
             assertNull(handle.snapshot.response)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
+     * Verifies the runtime retains the exact actor-negotiated capability intersection instead of
+     * exposing the wider Host advertisement.
+     */
+    @Test
+    fun readyStateRetainsExactNegotiatedCapabilities() {
+        val factory = FakeStreamingActorFactory()
+        val runtime = runtime(MutableBindingLookup(testBinding()), factory)
+        try {
+            val handle = startedHandle(runtime.startStreamingSession(request()))
+            val actor = factory.actors.single()
+            val response = admissionResponse()
+            val negotiated =
+                response.capabilityBits and
+                    StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM.inv()
+
+            actor.ready(response, negotiated)
+
+            assertEquals(StreamingSessionState.READY, handle.snapshot.state)
+            assertSame(response, handle.snapshot.response)
+            assertEquals(negotiated, handle.snapshot.negotiatedCapabilityBits)
+            assertEquals(
+                0L,
+                handle.snapshot.negotiatedCapabilityBits and
+                    StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+            )
         } finally {
             runtime.close()
         }
@@ -195,6 +228,277 @@ class StreamingSessionRuntimeTest {
             assertArrayEquals(ByteArray(8), delivered.copyAccessUnit())
         } finally {
             runtime.close()
+        }
+    }
+
+    /**
+     * Verifies a PCM block has single-owner callback lifetime and is overwritten after delivery.
+     */
+    @Test
+    fun deliveredAudioPcmBlockIsClearedAfterListenerReturns() {
+        val observedPcm = AtomicReference<ShortArray>()
+        val retainedEvent = AtomicReference<StreamingSessionEvent.AudioPcmBlock>()
+        val factory = FakeStreamingActorFactory()
+        val runtime = runtime(MutableBindingLookup(testBinding()), factory)
+        try {
+            startedHandle(
+                runtime.startStreamingSession(request()) { event ->
+                    if (event is StreamingSessionEvent.AudioPcmBlock) {
+                        retainedEvent.set(event)
+                        observedPcm.set(event.copyInterleavedPcm())
+                    }
+                },
+            )
+            val actor = factory.actors.single()
+            actor.ready(admissionResponse())
+            val pcm =
+                ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) {
+                    (it + 1).toShort()
+                }
+
+            actor.audioPcmBlock(
+                pcm,
+                firstPcmSampleIndex = 1_920,
+                recoveredPacketCount = 1,
+                concealedPacketCount = 2,
+            )
+
+            assertArrayEquals(
+                ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK),
+                pcm,
+            )
+            assertArrayEquals(
+                ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) {
+                    (it + 1).toShort()
+                },
+                observedPcm.get(),
+            )
+            val delivered = retainedEvent.get()
+            assertEquals(HOST_ID_TEXT, delivered.hostId)
+            assertEquals(41L, delivered.generation)
+            assertEquals(1_920L, delivered.firstPcmSampleIndex)
+            assertEquals(1, delivered.recoveredPacketCount)
+            assertEquals(2, delivered.concealedPacketCount)
+            assertArrayEquals(
+                ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK),
+                delivered.copyInterleavedPcm(),
+            )
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
+     * Verifies a queued PCM burst retains only the oldest consumable and newest block, keeps an
+     * intervening Control callback ordered, exposes a sample-index reanchor gap, and clears drops.
+     */
+    @Test
+    fun queuedAudioBurstUsesNewestWinsWithoutMailboxFailure() {
+        val callbacks = ArrayDeque<Runnable>()
+        val publications = ArrayList<String>()
+        val observedPcm = ArrayList<ShortArray>()
+        val pcmReferences = ArrayList<ShortArray>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor(callbacks::addLast),
+            )
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request()) { event ->
+                        when (event) {
+                            is StreamingSessionEvent.AudioPcmBlock -> {
+                                publications.add("audio:${event.firstPcmSampleIndex}")
+                                observedPcm.add(event.copyInterleavedPcm())
+                            }
+                            is StreamingSessionEvent.ControlData -> publications.add("control")
+                            else -> Unit
+                        }
+                    },
+                )
+            val actor = factory.actors.single()
+            drain(callbacks)
+            actor.ready(admissionResponse())
+            drain(callbacks)
+            assertEquals(3L, handle.sendSessionReadyRequest(sessionReadyRequest()))
+
+            for (blockIndex in 0..1) {
+                val pcm =
+                    ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) {
+                        (blockIndex + 1).toShort()
+                    }
+                pcmReferences.add(pcm)
+                actor.audioPcmBlock(
+                    pcm,
+                    firstPcmSampleIndex =
+                        blockIndex.toLong() *
+                            OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL,
+                    recoveredPacketCount = blockIndex,
+                    concealedPacketCount = 0,
+                )
+            }
+            actor.control(122, byteArrayOf(9), false)
+            for (blockIndex in 2..9) {
+                val pcm =
+                    ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) {
+                        (blockIndex + 1).toShort()
+                    }
+                pcmReferences.add(pcm)
+                actor.audioPcmBlock(
+                    pcm,
+                    firstPcmSampleIndex =
+                        blockIndex.toLong() *
+                            OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL,
+                    recoveredPacketCount = blockIndex,
+                    concealedPacketCount = 0,
+                )
+            }
+
+            assertTrue(pcmReferences[0].any { it != 0.toShort() })
+            assertTrue(
+                pcmReferences.subList(1, 9).all { pcm ->
+                    pcm.all { it == 0.toShort() }
+                },
+            )
+            assertTrue(pcmReferences[9].any { it != 0.toShort() })
+            assertEquals(0, actor.resourceLimitCloseCalls.get())
+            assertEquals(StreamingSessionState.READY, handle.snapshot.state)
+
+            drain(callbacks)
+
+            assertEquals(
+                listOf(
+                    "audio:0",
+                    "control",
+                    "audio:${9L * OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL}",
+                ),
+                publications,
+            )
+            assertEquals(listOf(1.toShort(), 10.toShort()), observedPcm.map { it[0] })
+            assertTrue(
+                pcmReferences.all { pcm -> pcm.all { it == 0.toShort() } },
+            )
+            assertEquals(0, actor.resourceLimitCloseCalls.get())
+            assertEquals(StreamingSessionState.READY, handle.snapshot.state)
+        } finally {
+            runtime.close()
+            drain(callbacks)
+        }
+    }
+
+    /**
+     * Verifies Audio is dropped rather than terminating the session when the sole Audio callback is
+     * executing and a non-Audio callback occupies the remaining event slot.
+     */
+    @Test
+    fun audioWithoutReplaceableSlotDropsInsteadOfFailingMailbox() {
+        val callbacks = ArrayDeque<Runnable>()
+        val audioEntered = CountDownLatch(1)
+        val releaseAudio = CountDownLatch(1)
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor(callbacks::addLast),
+                pendingCallbackEvents = 2,
+                pendingControlBytes = OpusAudioReceiveLimits.PIPELINE_BYTES,
+            )
+        var drainThread: Thread? = null
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request()) { event ->
+                        if (event is StreamingSessionEvent.AudioPcmBlock) {
+                            audioEntered.countDown()
+                            releaseAudio.await(5, TimeUnit.SECONDS)
+                        }
+                    },
+                )
+            val actor = factory.actors.single()
+            drain(callbacks)
+            actor.ready(admissionResponse())
+            drain(callbacks)
+
+            val executingPcm =
+                ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 1 }
+            actor.audioPcmBlock(executingPcm, 0, 0, 0)
+            val drain = callbacks.removeFirst()
+            drainThread = Thread(drain, "runtime-audio-drain-test").apply(Thread::start)
+            assertTrue(audioEntered.await(5, TimeUnit.SECONDS))
+
+            actor.control(122, byteArrayOf(7), false)
+            val droppedPcm =
+                ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 2 }
+            actor.audioPcmBlock(
+                droppedPcm,
+                OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL.toLong(),
+                0,
+                0,
+            )
+
+            assertTrue(droppedPcm.all { it == 0.toShort() })
+            assertEquals(0, actor.resourceLimitCloseCalls.get())
+            assertEquals(StreamingSessionState.READY, handle.snapshot.state)
+            releaseAudio.countDown()
+            drainThread.join(5_000)
+            assertFalse(drainThread.isAlive)
+            assertTrue(executingPcm.all { it == 0.toShort() })
+        } finally {
+            releaseAudio.countDown()
+            drainThread?.join(5_000)
+            runtime.close()
+            drain(callbacks)
+        }
+    }
+
+    /**
+     * Verifies terminal replacement clears both retained PCM mailbox slots before the terminal
+     * callback is delivered.
+     */
+    @Test
+    fun terminalStateClearsQueuedAudioMailboxSlots() {
+        val callbacks = ArrayDeque<Runnable>()
+        val states = ArrayList<StreamingSessionSnapshot>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor(callbacks::addLast),
+            )
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request(), stateListener(states)),
+                )
+            val actor = factory.actors.single()
+            drain(callbacks)
+            actor.ready(admissionResponse())
+            drain(callbacks)
+            val first = ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 3 }
+            val second = ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 4 }
+            actor.audioPcmBlock(first, 0, 0, 0)
+            actor.audioPcmBlock(
+                second,
+                OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL.toLong(),
+                0,
+                0,
+            )
+
+            handle.close()
+
+            assertTrue(first.all { it == 0.toShort() })
+            assertTrue(second.all { it == 0.toShort() })
+            assertEquals(StreamingSessionState.CLOSED, handle.snapshot.state)
+            drain(callbacks)
+            assertEquals(StreamingSessionState.CLOSED, states.last().state)
+        } finally {
+            runtime.close()
+            drain(callbacks)
         }
     }
 
@@ -633,6 +937,19 @@ class StreamingSessionRuntimeTest {
                 false,
                 42,
                 7,
+            )
+            actor.audioPcmBlock(
+                ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 4 },
+                firstPcmSampleIndex = 0,
+                recoveredPacketCount = 0,
+                concealedPacketCount = 0,
+            )
+            actor.audioPcmBlock(
+                ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 5 },
+                firstPcmSampleIndex =
+                    OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL.toLong(),
+                recoveredPacketCount = 1,
+                concealedPacketCount = 0,
             )
             assertEquals(0, actor.resourceLimitCloseCalls.get())
 
@@ -1123,14 +1440,15 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
-     * Verifies the production byte budget admits the native two-frame publication plus one maximum
-     * Control callback and releases its immutable charges after decoder ownership transfer.
+     * Verifies the production byte budget admits two Video frames, two Audio blocks, and one
+     * maximum Control callback, then releases immutable charges after consumer ownership transfer.
      */
     @Test
-    fun twoMaximumVideosAndControlCanBeDeliveredAndBudgetReused() {
+    fun twoMaximumMediaWindowsAndControlCanBeDeliveredAndBudgetReused() {
         val callbacks = ArrayDeque<Runnable>()
         val events = ArrayList<StreamingSessionEvent>()
         val consumedVideoFrames = AtomicInteger()
+        val consumedAudioBlocks = AtomicInteger()
         val factory = FakeStreamingActorFactory()
         val runtime =
             runtime(
@@ -1147,6 +1465,10 @@ class StreamingSessionRuntimeTest {
                             val owned = event.takeAccessUnit()
                             owned.fill(0)
                             consumedVideoFrames.incrementAndGet()
+                        } else if (event is StreamingSessionEvent.AudioPcmBlock) {
+                            val owned = event.takeInterleavedPcm()
+                            owned.fill(0)
+                            consumedAudioBlocks.incrementAndGet()
                         }
                     },
                 )
@@ -1163,19 +1485,41 @@ class StreamingSessionRuntimeTest {
                     ByteArray(VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES) { 2 }
                 val second =
                     ByteArray(VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES) { 3 }
+                val firstAudio =
+                    ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 4 }
+                val secondAudio =
+                    ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 5 }
                 actor.control(122, control, false)
                 actor.videoAccessUnit(first, true, firstFrameId, 7)
                 actor.videoAccessUnit(second, false, firstFrameId + 1, 7)
+                actor.audioPcmBlock(
+                    firstAudio,
+                    firstPcmSampleIndex =
+                        firstFrameId * OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL,
+                    recoveredPacketCount = 0,
+                    concealedPacketCount = 0,
+                )
+                actor.audioPcmBlock(
+                    secondAudio,
+                    firstPcmSampleIndex =
+                        (firstFrameId + 1) *
+                            OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL,
+                    recoveredPacketCount = 1,
+                    concealedPacketCount = 0,
+                )
                 assertEquals(1, callbacks.size)
                 drain(callbacks)
                 assertArrayEquals(ByteArray(first.size), first)
                 assertArrayEquals(ByteArray(second.size), second)
+                assertArrayEquals(ShortArray(firstAudio.size), firstAudio)
+                assertArrayEquals(ShortArray(secondAudio.size), secondAudio)
             }
 
             emitMaximumBurst(41)
             emitMaximumBurst(43)
 
             assertEquals(4, consumedVideoFrames.get())
+            assertEquals(4, consumedAudioBlocks.get())
             assertEquals(0, actor.closeCalls.get())
             assertEquals(StreamingSessionState.READY, handle.snapshot.state)
         } finally {
@@ -1607,8 +1951,17 @@ class StreamingSessionRuntimeTest {
             resourceLimitCloseAction?.invoke()
         }
 
-        fun ready(response: StreamingAdmissionResponse) {
-            listener.onEvent(StreamingConnectionEvent.Ready(41, response))
+        fun ready(
+            response: StreamingAdmissionResponse,
+            negotiatedCapabilityBits: Long = response.capabilityBits,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.Ready(
+                    41,
+                    response,
+                    negotiatedCapabilityBits,
+                ),
+            )
         }
 
         fun fail(reason: StreamingConnectionFailure) {
@@ -1822,6 +2175,27 @@ class StreamingSessionRuntimeTest {
                 event.clearForDiscard()
             }
         }
+
+        fun audioPcmBlock(
+            interleavedPcm: ShortArray,
+            firstPcmSampleIndex: Long,
+            recoveredPacketCount: Int,
+            concealedPacketCount: Int,
+        ) {
+            val event =
+                StreamingConnectionEvent.AudioPcmBlock(
+                    41,
+                    interleavedPcm,
+                    firstPcmSampleIndex,
+                    recoveredPacketCount,
+                    concealedPacketCount,
+                )
+            try {
+                listener.onEvent(event)
+            } finally {
+                event.clearForDiscard()
+            }
+        }
     }
 
     private class RejectingCallbackExecutor(
@@ -1878,7 +2252,7 @@ class StreamingSessionRuntimeTest {
                 HOST_ID,
                 routeHost,
                 47989,
-                0x3f,
+                0x7f,
                 "Artemis/test".toByteArray(StandardCharsets.UTF_8),
             )
 
@@ -1899,7 +2273,7 @@ class StreamingSessionRuntimeTest {
 
         fun admissionResponse(): StreamingAdmissionResponse =
             StreamingAdmissionResponse(
-                0x3f,
+                0x7f,
                 HOST_ID,
                 65_536,
                 16_777_216,
@@ -1912,7 +2286,7 @@ class StreamingSessionRuntimeTest {
                 "Sunshine test".toByteArray(),
                 "2026.7.30".toByteArray(),
                 47989,
-                0x3f,
+                0x7f,
                 8,
                 5,
                 0x7f,

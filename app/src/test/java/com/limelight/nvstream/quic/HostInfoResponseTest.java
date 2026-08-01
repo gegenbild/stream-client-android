@@ -58,7 +58,7 @@ public final class HostInfoResponseTest {
                     displayName(),
                     softwareVersion(),
                     47989,
-                    0x3f,
+                    0x7f,
                     8,
                     3,
                     0x7f,
@@ -69,7 +69,7 @@ public final class HostInfoResponseTest {
         expectIllegalArgument(() -> response(new byte[15]));
         expectIllegalArgument(() -> responseWithPort(0));
         expectIllegalArgument(() -> responseWithPort(65536));
-        expectIllegalArgument(() -> responseWithCapabilities(0x40));
+        expectIllegalArgument(() -> responseWithCapabilities(0x80));
         expectIllegalArgument(() -> responseWithSessions(0, 0));
         expectIllegalArgument(() -> responseWithSessions(9, 0));
         expectIllegalArgument(() -> responseWithSessions(8, -1));
@@ -106,7 +106,7 @@ public final class HostInfoResponseTest {
                 displayName(),
                 softwareVersion(),
                 47989,
-                0x3f,
+                0x7f,
                 8,
                 3,
                 0x7f,
@@ -143,7 +143,7 @@ public final class HostInfoResponseTest {
     private static HostInfoResponse responseWithPort(int port) {
         return response(
                 3, hostId(), displayName(), softwareVersion(), port,
-                0x3f, 8, 3, 0x7f, 1, 2);
+                0x7f, 8, 3, 0x7f, 1, 2);
     }
 
     private static HostInfoResponse responseWithCapabilities(long capabilities) {
@@ -155,25 +155,25 @@ public final class HostInfoResponseTest {
     private static HostInfoResponse responseWithSessions(int maximum, int available) {
         return response(
                 3, hostId(), displayName(), softwareVersion(), 47989,
-                0x3f, maximum, available, 0x7f, 1, 2);
+                0x7f, maximum, available, 0x7f, 1, 2);
     }
 
     private static HostInfoResponse responseWithAcl(long acl) {
         return response(
                 3, hostId(), displayName(), softwareVersion(), 47989,
-                0x3f, 8, 3, acl, 1, 2);
+                0x7f, 8, 3, acl, 1, 2);
     }
 
     private static HostInfoResponse responseWithGeneration(long generation) {
         return response(
                 3, hostId(), displayName(), softwareVersion(), 47989,
-                0x3f, 8, 3, 0x7f, generation, 2);
+                0x7f, 8, 3, 0x7f, generation, 2);
     }
 
     private static HostInfoResponse responseWithVisibility(int visibility) {
         return response(
                 3, hostId(), displayName(), softwareVersion(), 47989,
-                0x3f, 8, 3, 0x7f, 1, visibility);
+                0x7f, 8, 3, 0x7f, 1, visibility);
     }
 
     private static HostInfoResponse responseWithText(
@@ -181,7 +181,7 @@ public final class HostInfoResponseTest {
             byte[] softwareVersion) {
         return response(
                 3, hostId(), displayName, softwareVersion, 47989,
-                0x3f, 8, 3, 0x7f, 1, 2);
+                0x7f, 8, 3, 0x7f, 1, 2);
     }
 
     private static byte[] hostId() {

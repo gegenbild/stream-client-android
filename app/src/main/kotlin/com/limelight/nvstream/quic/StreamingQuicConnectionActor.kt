@@ -9,6 +9,8 @@ import com.limelight.nvstream.quic.input.NativeDirectDisplayInputCodec
 import com.limelight.nvstream.quic.transport.DirectInputSendConfig
 import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
 import com.limelight.nvstream.quic.transport.NativeQuicTransport
+import com.limelight.nvstream.quic.transport.OpusAudioReceiveConfig
+import com.limelight.nvstream.quic.transport.OpusAudioReceiveLimits
 import com.limelight.nvstream.quic.transport.QuicNativeStatus
 import com.limelight.nvstream.quic.transport.QuicTransport
 import com.limelight.nvstream.quic.transport.QuicTransportConfig
@@ -525,11 +527,24 @@ sealed class StreamingConnectionEvent {
      *
      * @property generation Process-local transport generation.
      * @property response Validated Host capability and limit snapshot.
+     * @property negotiatedCapabilityBits Exact Client/Host capability intersection.
      */
     class Ready(
         val generation: Long,
         val response: StreamingAdmissionResponse,
-    ) : StreamingConnectionEvent()
+        val negotiatedCapabilityBits: Long,
+    ) : StreamingConnectionEvent() {
+        init {
+            require(
+                negotiatedCapabilityBits and
+                    StreamingAdmissionResponse.CAPABILITY_MASK.inv() == 0L &&
+                    negotiatedCapabilityBits and response.capabilityBits ==
+                    negotiatedCapabilityBits,
+            ) {
+                "negotiatedCapabilityBits must be a defined subset of Host capabilities"
+            }
+        }
+    }
 
     /**
      * Ordered application bytes received after Streaming admission.
@@ -775,6 +790,65 @@ sealed class StreamingConnectionEvent {
     }
 
     /**
+     * One ordered 20 ms fixed-profile Opus decode result.
+     *
+     * <p>The signed PCM values are privately retained and overwritten if an owning runtime
+     * discards the event. Audio may be published only after the correlated SESSION_READY success.
+     *
+     * @property generation Process-local transport generation.
+     * @property firstPcmSampleIndex First per-channel sample represented by this block.
+     * @property recoveredPacketCount Number of packets reconstructed from parity.
+     * @property concealedPacketCount Number of 5 ms intervals decoded with Opus PLC.
+     * @constructor Adopt one independently owned fixed-profile PCM block.
+     * @param interleavedPcm Exact 48 kHz signed stereo PCM values.
+     */
+    class AudioPcmBlock internal constructor(
+        val generation: Long,
+        interleavedPcm: ShortArray,
+        val firstPcmSampleIndex: Long,
+        val recoveredPacketCount: Int,
+        val concealedPacketCount: Int,
+    ) : StreamingConnectionEvent() {
+        private var retainedPcm = interleavedPcm
+
+        /** Number of privately retained signed PCM values. */
+        val size: Int
+            get() =
+                synchronized(this) {
+                    retainedPcm.size
+                }
+
+        /**
+         * Copy the complete interleaved PCM block.
+         *
+         * @return Independently owned signed stereo PCM values.
+         */
+        fun copyInterleavedPcm(): ShortArray =
+            synchronized(this) {
+                retainedPcm.clone()
+            }
+
+        /**
+         * Transfer the sole PCM owner to the in-module session runtime.
+         *
+         * @return Original PCM array, or empty after a prior transfer.
+         */
+        internal fun takeInterleavedPcm(): ShortArray =
+            synchronized(this) {
+                val owned = retainedPcm
+                retainedPcm = ShortArray(0)
+                owned
+            }
+
+        /** Overwrite retained PCM when this event cannot be published. */
+        internal fun clearForDiscard() {
+            synchronized(this) {
+                Arrays.fill(retainedPcm, 0.toShort())
+            }
+        }
+    }
+
+    /**
      * One canonical Host-initiated PING request in the Host correlation namespace.
      *
      * @property generation Process-local transport generation.
@@ -997,6 +1071,30 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
             }
         }
 
+        class AudioPcmBlock(
+            pcm: ShortArray,
+            val firstPcmSampleIndex: Long,
+            val recoveredPacketCount: Int,
+            val concealedPacketCount: Int,
+        ) : OwnedTransportEvent() {
+            private var retainedPcm = pcm
+
+            /** Exact original byte reservation released after actor processing. */
+            val reservedByteCount = Math.multiplyExact(pcm.size, Short.SIZE_BYTES)
+
+            /** Transfer the sole PCM owner into a published connection event. */
+            fun takeInterleavedPcm(): ShortArray {
+                val owned = retainedPcm
+                retainedPcm = ShortArray(0)
+                return owned
+            }
+
+            /** Overwrite PCM values not transferred to the next owner. */
+            fun clearPcm() {
+                Arrays.fill(retainedPcm, 0.toShort())
+            }
+        }
+
         data object VideoRecoveryRequired : OwnedTransportEvent()
 
         class Closed(
@@ -1012,10 +1110,53 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
                 }
                 is Data -> Arrays.fill(bytes, 0.toByte())
                 is VideoAccessUnit -> clearBytes()
+                is AudioPcmBlock -> clearPcm()
                 is VideoRecoveryRequired,
                 is SendComplete,
                 is Closed,
                 -> Unit
+            }
+        }
+    }
+
+    /**
+     * One replaceable Audio slot submitted to the serialized actor executor.
+     *
+     * <p>A slot becomes immutable as soon as execution starts. While it remains queued, a newer PCM
+     * block may replace it and move the same task to the executor tail, preserving the relative
+     * order of every surviving transport event.
+     *
+     * @param initialEvent First PCM block owned by this slot.
+     */
+    private inner class AudioTransferTask(
+        initialEvent: OwnedTransportEvent.AudioPcmBlock,
+    ) : Runnable {
+        @Volatile
+        var executionStarted = false
+        var retainedEvent: OwnedTransportEvent.AudioPcmBlock? = initialEvent
+
+        override fun run() {
+            executionStarted = true
+            val event =
+                synchronized(audioTransferLock) {
+                    val retained = retainedEvent ?: return
+                    retainedEvent = null
+                    retained
+                }
+            try {
+                if (closeRequested.get()) {
+                    closeOnActor()
+                } else {
+                    handleAudioPcmBlock(event)
+                }
+            } finally {
+                event.clear()
+                synchronized(audioTransferLock) {
+                    check(pendingAudioTransferTasks.remove(this)) {
+                        "Executing Audio transfer lost its ownership record"
+                    }
+                    releaseOwnedAudioBytes(event.reservedByteCount)
+                }
             }
         }
     }
@@ -1104,6 +1245,9 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
     private val closeRequested = AtomicBoolean(false)
     private val requestedCloseCode = AtomicLong(NORMAL_CLOSE_CODE)
     private val pendingOwnedVideoBytes = AtomicLong(0)
+    private val pendingOwnedAudioBytes = AtomicLong(0)
+    private val audioTransferLock = Any()
+    private val pendingAudioTransferTasks = ArrayDeque<AudioTransferTask>()
     private val maximumPendingOwnedVideoBytes = AtomicLong(0)
     private val maximumAcceptedVideoAccessUnitBytes = AtomicLong(0)
     private val terminalPublicationLock = Any()
@@ -1148,6 +1292,8 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
         ArrayDeque<StreamingConnectionEvent.VideoAccessUnit>()
     private var deferredVideoBytes = 0
     private var maximumDeferredVideoBytes = 0
+    private val deferredAudioPcmBlocks =
+        ArrayDeque<StreamingConnectionEvent.AudioPcmBlock>()
 
     init {
         require(actorQueueCapacity in 1..MAX_ACTOR_QUEUE_CAPACITY) {
@@ -2018,6 +2164,10 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
         if (event.generation != transport.generation || closeRequested.get()) {
             return
         }
+        if (event is QuicTransportEvent.AudioPcmBlock) {
+            transferAudioPcmBlock(event)
+            return
+        }
         val owned =
             when (event) {
                 is QuicTransportEvent.HandshakeComplete ->
@@ -2064,6 +2214,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
                         throw failure
                     }
                 }
+                is QuicTransportEvent.AudioPcmBlock -> return
             }
         if (!submitActor {
                 try {
@@ -2076,15 +2227,94 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
                     owned.clear()
                     if (owned is OwnedTransportEvent.VideoAccessUnit) {
                         releaseOwnedVideoBytes(owned.reservedByteCount)
+                    } else if (owned is OwnedTransportEvent.AudioPcmBlock) {
+                        releaseOwnedAudioBytes(owned.reservedByteCount)
                     }
                 }
             }) {
             owned.clear()
             if (owned is OwnedTransportEvent.VideoAccessUnit) {
                 releaseOwnedVideoBytes(owned.reservedByteCount)
+            } else if (owned is OwnedTransportEvent.AudioPcmBlock) {
+                releaseOwnedAudioBytes(owned.reservedByteCount)
             }
             cancelOutsideActor()
         }
+    }
+
+    /**
+     * Transfer one native PCM callback through a fixed two-slot newest-wins actor handoff.
+     *
+     * <p>The oldest slot may already be executing and is never retracted. When both slots are
+     * occupied, the newest still-queued slot is overwritten and moved to the actor-queue tail. If
+     * no queued slot can be replaced, the incoming Audio block is securely discarded; Audio alone
+     * never terminates an otherwise healthy stream. Video retains its independent fail-closed byte
+     * and queue protection.
+     *
+     * @param event Native callback-owned fixed-profile PCM block.
+     */
+    private fun transferAudioPcmBlock(event: QuicTransportEvent.AudioPcmBlock) {
+        val byteCount = event.ownedByteCount
+        if (byteCount != AUDIO_PCM_BLOCK_BYTES) {
+            if (!submitActor {
+                    fail(
+                        StreamingConnectionFailure.MEDIA_PIPELINE_OVERFLOW,
+                        null,
+                    )
+                }
+            ) {
+                cancelOutsideActor()
+            }
+            return
+        }
+
+        val owned =
+            OwnedTransportEvent.AudioPcmBlock(
+                event.takeInterleavedPcm(),
+                event.firstPcmSampleIndex,
+                event.recoveredPacketCount,
+                event.concealedPacketCount,
+            )
+        val discarded = ArrayList<OwnedTransportEvent.AudioPcmBlock>(2)
+        synchronized(audioTransferLock) {
+            if (closeRequested.get()) {
+                discarded.add(owned)
+            } else if (tryReserveOwnedAudioBytes(byteCount)) {
+                val task = AudioTransferTask(owned)
+                pendingAudioTransferTasks.addLast(task)
+                try {
+                    executor.execute(task)
+                } catch (_: RejectedExecutionException) {
+                    check(pendingAudioTransferTasks.remove(task))
+                    task.retainedEvent = null
+                    releaseOwnedAudioBytes(byteCount)
+                    discarded.add(owned)
+                }
+            } else {
+                val replaceable =
+                    pendingAudioTransferTasks.lastOrNull { task ->
+                        !task.executionStarted && task.retainedEvent != null
+                    }
+                if (replaceable == null || !executor.remove(replaceable)) {
+                    discarded.add(owned)
+                } else {
+                    val previous = requireNotNull(replaceable.retainedEvent)
+                    replaceable.retainedEvent = owned
+                    check(pendingAudioTransferTasks.remove(replaceable))
+                    pendingAudioTransferTasks.addLast(replaceable)
+                    discarded.add(previous)
+                    try {
+                        executor.execute(replaceable)
+                    } catch (_: RejectedExecutionException) {
+                        check(pendingAudioTransferTasks.remove(replaceable))
+                        replaceable.retainedEvent = null
+                        releaseOwnedAudioBytes(byteCount)
+                        discarded.add(owned)
+                    }
+                }
+            }
+        }
+        discarded.forEach(OwnedTransportEvent.AudioPcmBlock::clearPcm)
     }
 
     private fun handleTransportEvent(event: OwnedTransportEvent) {
@@ -2092,6 +2322,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
             is OwnedTransportEvent.Handshake -> handleHandshake(event)
             is OwnedTransportEvent.Data -> handleData(event)
             is OwnedTransportEvent.VideoAccessUnit -> handleVideoAccessUnit(event)
+            is OwnedTransportEvent.AudioPcmBlock -> handleAudioPcmBlock(event)
             is OwnedTransportEvent.VideoRecoveryRequired ->
                 handleVideoRecoveryRequired()
             is OwnedTransportEvent.SendComplete -> handleSendComplete(event)
@@ -2151,6 +2382,63 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
         check(remaining >= 0) {
             "Streaming actor Video byte budget underflow"
         }
+    }
+
+    /**
+     * Retain one fixed PCM block until the actor task releases its owned copy.
+     *
+     * @param byteCount Exact interleaved PCM byte count.
+     * @return Whether the fixed two-block transfer budget accepted the block.
+     */
+    private fun tryReserveOwnedAudioBytes(byteCount: Int): Boolean {
+        val maximumBytes = OpusAudioReceiveLimits.PIPELINE_BYTES.toLong()
+        if (byteCount != AUDIO_PCM_BLOCK_BYTES) {
+            return false
+        }
+        while (true) {
+            val current = pendingOwnedAudioBytes.get()
+            if (byteCount.toLong() > maximumBytes - current) {
+                return false
+            }
+            if (pendingOwnedAudioBytes.compareAndSet(current, current + byteCount)) {
+                return true
+            }
+        }
+    }
+
+    /**
+     * Release one actor-transfer Audio reservation.
+     *
+     * @param byteCount Exact previously reserved byte count.
+     */
+    private fun releaseOwnedAudioBytes(byteCount: Int) {
+        val remaining = pendingOwnedAudioBytes.addAndGet(-byteCount.toLong())
+        check(remaining >= 0) {
+            "Streaming actor Audio byte budget underflow"
+        }
+    }
+
+    /**
+     * Remove, release, and overwrite every Audio transfer that has not begun actor execution.
+     *
+     * <p>An executing slot remains owned by its task and clears itself in `finally`. This method is
+     * safe from either the actor terminal path or the external cancellation fallback.
+     */
+    private fun clearPendingAudioTransfers() {
+        val discarded = ArrayList<OwnedTransportEvent.AudioPcmBlock>()
+        synchronized(audioTransferLock) {
+            val iterator = pendingAudioTransferTasks.iterator()
+            while (iterator.hasNext()) {
+                val task = iterator.next()
+                if (!task.executionStarted && executor.remove(task)) {
+                    task.retainedEvent?.let(discarded::add)
+                    task.retainedEvent = null
+                    iterator.remove()
+                    releaseOwnedAudioBytes(AUDIO_PCM_BLOCK_BYTES)
+                }
+            }
+        }
+        discarded.forEach(OwnedTransportEvent.AudioPcmBlock::clearPcm)
     }
 
     /**
@@ -2255,6 +2543,91 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
         check(deferredVideoBytes == 0) {
             "Deferred Video byte budget underflow"
         }
+    }
+
+    /**
+     * Validate and publish or briefly defer one complete fixed-profile PCM block.
+     *
+     * <p>At most two pre-success blocks are retained. A newer block replaces the oldest one so a
+     * reliable SESSION_READY response delay cannot become persistent playback latency.
+     *
+     * @param event Actor-owned complete PCM block.
+     */
+    private fun handleAudioPcmBlock(event: OwnedTransportEvent.AudioPcmBlock) {
+        val audioNegotiated =
+            isCapabilityNegotiated(StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM)
+        if (
+            state != State.READY ||
+            !audioNegotiated ||
+            configuredSessionReadyRequest == null ||
+            event.firstPcmSampleIndex % OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL != 0L ||
+            (
+                directSessionState != DirectSessionState.READY_PENDING &&
+                    directSessionState != DirectSessionState.STREAMING
+            )
+        ) {
+            fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+            return
+        }
+        val published =
+            StreamingConnectionEvent.AudioPcmBlock(
+                transport.generation,
+                event.takeInterleavedPcm(),
+                event.firstPcmSampleIndex,
+                event.recoveredPacketCount,
+                event.concealedPacketCount,
+            )
+        if (directSessionState == DirectSessionState.READY_PENDING) {
+            if (
+                deferredAudioPcmBlocks.size >=
+                OpusAudioReceiveLimits.MAXIMUM_IN_FLIGHT_BLOCKS
+            ) {
+                deferredAudioPcmBlocks.removeFirst().clearForDiscard()
+            }
+            deferredAudioPcmBlocks.addLast(published)
+            return
+        }
+        val accepted = publishIfOpen(published)
+        published.clearForDiscard()
+        if (!accepted) {
+            fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+        }
+    }
+
+    /**
+     * Publish every pre-success PCM block after SESSION_READY success.
+     *
+     * @return Whether every deferred event reached the still-open listener.
+     */
+    private fun publishDeferredAudioPcmBlocks(): Boolean {
+        while (deferredAudioPcmBlocks.isNotEmpty()) {
+            val event = deferredAudioPcmBlocks.removeFirst()
+            val accepted = publishIfOpen(event)
+            event.clearForDiscard()
+            if (!accepted) {
+                clearDeferredAudioLocked()
+                return false
+            }
+        }
+        return true
+    }
+
+    /** Overwrite and discard every pre-success PCM block. */
+    private fun clearDeferredAudioLocked() {
+        while (deferredAudioPcmBlocks.isNotEmpty()) {
+            deferredAudioPcmBlocks.removeFirst().clearForDiscard()
+        }
+    }
+
+    /**
+     * Test one exact capability against the frozen Client/Host intersection.
+     *
+     * @param capability One defined capability bit.
+     * @return Whether both peers advertised the capability.
+     */
+    private fun isCapabilityNegotiated(capability: Long): Boolean {
+        val hostCapabilities = admittedHostCapabilities ?: return false
+        return capabilityBits and hostCapabilities and capability != 0L
     }
 
     private fun handleHandshake(event: OwnedTransportEvent.Handshake) {
@@ -2485,6 +2858,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
                     StreamingConnectionEvent.Ready(
                         transport.generation,
                         response,
+                        capabilityBits and response.capabilityBits,
                     ),
                 )
             ) {
@@ -2698,6 +3072,11 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
                     "REQUEST_IDR response status is not legal for this request"
                 }
             }
+            val resetAudioReceiver =
+                expectedResponse is PendingResponse.SessionReady &&
+                    isCapabilityNegotiated(
+                        StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+                    )
             synchronized(terminalPublicationLock) {
                 check(
                     pendingResponses.remove(envelope.correlationId) === expectedResponse,
@@ -2717,6 +3096,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
                         check(directSessionState == DirectSessionState.READY_PENDING) {
                             "SESSION_READY error arrived outside its pending state"
                         }
+                        clearDeferredAudioLocked()
                         clearDeferredVideoLocked()
                         directSessionState = DirectSessionState.STARTING
                     }
@@ -2742,6 +3122,11 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
                     }
 
                     else -> Unit
+                }
+            }
+            if (resetAudioReceiver) {
+                check(transport.resetOpusAudioReceiver()) {
+                    "Native Opus receiver rejected SESSION_READY retry reset"
                 }
             }
             val event =
@@ -2833,32 +3218,23 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
             check(envelope.payloadLength == 0) {
                 "SESSION_READY success payload must be empty"
             }
-            val hostCapabilities =
-                checkNotNull(admittedHostCapabilities) {
-                    "SESSION_READY success lost negotiated Host capabilities"
-                }
-            check(
-                capabilityBits and
-                    hostCapabilities and
-                    CAPABILITY_REALTIME_INPUT_DATAGRAM != 0L,
-            ) {
-                "Direct-display touch input was not negotiated"
-            }
-            check(
-                binding.observedAcl and
-                    HostSecurityBinding.ACL_PERMISSION_SEND_INPUT != 0L,
-            ) {
-                "The paired Principal does not authorize direct-display input"
-            }
-            check(
-                transport.configureDirectInputSender(
-                    DirectInputSendConfig(
-                        expectedResponse.request.sessionWireId,
-                        realtimeInputEnabled = true,
+            val inputNegotiated =
+                isCapabilityNegotiated(
+                    StreamingAdmissionResponse.CAPABILITY_REALTIME_INPUT_DATAGRAM,
+                ) &&
+                    binding.observedAcl and
+                    HostSecurityBinding.ACL_PERMISSION_SEND_INPUT != 0L
+            if (inputNegotiated) {
+                check(
+                    transport.configureDirectInputSender(
+                        DirectInputSendConfig(
+                            expectedResponse.request.sessionWireId,
+                            realtimeInputEnabled = true,
+                        ),
                     ),
-                ),
-            ) {
-                "Native direct-display input sender rejected SESSION_READY"
+                ) {
+                    "Native direct-display input sender rejected SESSION_READY"
+                }
             }
             synchronized(terminalPublicationLock) {
                 check(directSessionState == DirectSessionState.READY_PENDING) {
@@ -2870,7 +3246,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
                 ) {
                     "SESSION_READY correlation ownership changed"
                 }
-                directInputSenderReady = true
+                directInputSenderReady = inputNegotiated
                 nextInputSequence = FIRST_INPUT_SEQUENCE
                 directSessionState = DirectSessionState.STREAMING
             }
@@ -2885,7 +3261,9 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
             ) {
                 "SESSION_READY success lost its open actor"
             }
-            if (!publishDeferredVideoAccessUnits()) {
+            if (!publishDeferredAudioPcmBlocks() ||
+                !publishDeferredVideoAccessUnits()
+            ) {
                 fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
             }
             return
@@ -3298,7 +3676,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
             } else {
                 val receiverAccepted =
                     try {
-                        configureVideoReceiverIfRequiredLocked(pending)
+                        configureMediaReceiversIfRequiredLocked(pending)
                     } catch (failure: Throwable) {
                         submissionFailure = failure
                         false
@@ -3357,7 +3735,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
     }
 
     /**
-     * Install the exact H.264 receive context before the first SESSION_READY write.
+     * Install the exact negotiated media receive contexts before the first SESSION_READY write.
      *
      * <p>A legal retry may use a new immutable request object, but every wire-selected identifier
      * and packet limit must remain exactly equal because the native receiver is configured only
@@ -3366,7 +3744,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
      * @param pending Actor-owned outbound write.
      * @return Whether no receiver was needed or the exact receiver is active.
      */
-    private fun configureVideoReceiverIfRequiredLocked(
+    private fun configureMediaReceiversIfRequiredLocked(
         pending: PendingOutboundSend,
     ): Boolean {
         val ready = pending.expectedResponse as? PendingResponse.SessionReady ?: return true
@@ -3401,6 +3779,22 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
         maximumPendingOwnedVideoBytes.set(maximumPipelineBytes.toLong())
         maximumDeferredVideoBytes = maximumPipelineBytes
         if (!transport.configureH264VideoReceiver(config)) {
+            maximumAcceptedVideoAccessUnitBytes.set(0)
+            maximumPendingOwnedVideoBytes.set(0)
+            maximumDeferredVideoBytes = 0
+            return false
+        }
+        if (
+            isCapabilityNegotiated(
+                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+            ) &&
+            !transport.configureOpusAudioReceiver(
+                OpusAudioReceiveConfig(
+                    ready.request.sessionWireId,
+                    ready.request.completeDatagram,
+                ),
+            )
+        ) {
             maximumAcceptedVideoAccessUnitBytes.set(0)
             maximumPendingOwnedVideoBytes.set(0)
             maximumDeferredVideoBytes = 0
@@ -3452,6 +3846,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
         pendingOutboundBytes = 0
         outboundApiReady = false
         negotiatedMaximumControlPayload = 0
+        clearDeferredAudioLocked()
         clearDeferredVideoLocked()
         configuredSessionReadyRequest = null
         maximumAcceptedVideoAccessUnitBytes.set(0)
@@ -3736,6 +4131,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
         synchronized(terminalPublicationLock) {
             clearOutboundLocked()
         }
+        clearPendingAudioTransfers()
         return fatalFailure
     }
 
@@ -3774,6 +4170,7 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
         if (!ownsFallback) {
             return
         }
+        clearPendingAudioTransfers()
         var fatalFailure: Throwable? = null
         try {
             proofScheduler.cancelGeneration(transport.generation)
@@ -3982,7 +4379,8 @@ internal class StreamingQuicConnectionActor @JvmOverloads constructor(
         const val FIRST_CONTROL_CORRELATION_ID = 3L
         const val FIRST_INPUT_SEQUENCE = 1L
         const val MAX_INPUT_SEQUENCE = 0xffff_ffffL
-        const val CAPABILITY_REALTIME_INPUT_DATAGRAM = 1L shl 1
+        const val AUDIO_PCM_BLOCK_BYTES =
+            OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK * Short.SIZE_BYTES
         const val EXHAUSTED_CONTROL_CORRELATION_ID = 0L
         const val MAX_PENDING_OUTBOUND_SENDS = 8
         const val MAX_PENDING_RESPONSES = 8

@@ -16,6 +16,10 @@ import com.limelight.nvstream.quic.StreamingSessionHandle
 import com.limelight.nvstream.quic.StreamingSessionListener
 import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
+import com.limelight.nvstream.quic.StreamingAdmissionResponse
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioSink
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioStartResult
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
@@ -42,8 +46,8 @@ internal enum class DirectDisplayStreamState {
     /** The exact current screen is being proposed in START_SESSION. */
     NEGOTIATING_SESSION,
 
-    /** The accepted Video proposal is being created and started by the platform decoder. */
-    INITIALIZING_DECODER,
+    /** The negotiated Video decoder and optional Audio sink are being prepared. */
+    INITIALIZING_MEDIA,
 
     /** The accepted packet limits are being confirmed in SESSION_READY. */
     CONFIRMING_SESSION,
@@ -106,6 +110,12 @@ internal enum class DirectDisplayStreamFailure {
 
     /** The bounded Video pipeline rejected a complete access unit. */
     VIDEO_PIPELINE_FAILED,
+
+    /** Android could not initialize or continue the negotiated AudioTrack. */
+    AUDIO_PLAYBACK_FAILED,
+
+    /** The bounded Audio pipeline rejected a negotiated PCM block. */
+    AUDIO_PIPELINE_FAILED,
 
     /** No decoded selected-screen frame reached the Surface queue after one fresh-IDR attempt. */
     VIDEO_START_TIMEOUT,
@@ -194,7 +204,7 @@ internal data class DirectDisplayStreamModel(
 )
 
 /**
- * User Video preferences used by the first video-only direct-session profile.
+ * User Video preferences for the direct-session media profile.
  *
  * <p>The current Sunshine profile intentionally offers only H.264, SDR, and 4:2:0. Codec
  * expansion belongs in this policy object rather than in screen identity or Intent extras.
@@ -235,7 +245,7 @@ internal data class DirectDisplayVideoPreferences(
     }
 
     /**
-     * Construct the strict video-only START_SESSION request for one exact launch target.
+     * Construct the strict Video selection in START_SESSION for one exact launch target.
      *
      * @param target Exact picker handoff whose identity was freshly revalidated.
      * @return Immutable typed request.
@@ -304,6 +314,7 @@ internal class DirectDisplayStreamController(
     private val target: DirectDisplayLaunchTarget,
     private val videoPreferences: DirectDisplayVideoPreferences,
     private val videoConsumer: DirectDisplayVideoConsumer,
+    private val audioConsumer: DirectDisplayAudioSink,
     private val timeoutScheduler: DirectDisplayStreamTimeoutScheduler,
     private val onModelChanged: (DirectDisplayStreamModel) -> Unit,
 ) : Closeable {
@@ -314,6 +325,7 @@ internal class DirectDisplayStreamController(
     private var nextAttempt = 1L
     private var handle: StreamingSessionHandle? = null
     private var readyGeneration: Long? = null
+    private var negotiatedCapabilityBits: Long? = null
     private var catalogRequestPending = false
     private var catalogCorrelationId: Long? = null
     private var deferredCatalogEvent: StreamingSessionEvent? = null
@@ -323,6 +335,11 @@ internal class DirectDisplayStreamController(
     private var deferredStartEvent: StreamingSessionEvent? = null
     private var decoderConfigurationPending = false
     private var deferredDecoderConfiguration: AcceptedVideoConfiguration? = null
+    private var decoderConfigurationReady = false
+    private var audioNegotiated = false
+    private var audioStartPending = false
+    private var audioSinkStartAccepted = false
+    private var audioSinkPlaybackReady = false
     private var sessionReadyPending = false
     private var sessionReadyCorrelationId: Long? = null
     private var activeSessionReadyRequest: SessionReadyRequest? = null
@@ -552,6 +569,10 @@ internal class DirectDisplayStreamController(
                 handleVideoAccessUnit(eventAttempt, event)
             }
 
+            is StreamingSessionEvent.AudioPcmBlock -> {
+                handleAudioPcmBlock(eventAttempt, event)
+            }
+
             is StreamingSessionEvent.HostInfoUpdated,
             is StreamingSessionEvent.AppListPageReceived,
             is StreamingSessionEvent.AppListRequestFailed,
@@ -587,13 +608,25 @@ internal class DirectDisplayStreamController(
 
                     StreamingSessionState.READY -> {
                         val generation = snapshot.generation
+                        val capabilities = snapshot.negotiatedCapabilityBits
+                        val response = snapshot.response
                         if (generation == null ||
-                            (readyGeneration != null && readyGeneration != generation)
+                            response == null ||
+                            capabilities and
+                            StreamingAdmissionResponse.CAPABILITY_MASK.inv() != 0L ||
+                            capabilities and response.capabilityBits != capabilities ||
+                            (readyGeneration != null && readyGeneration != generation) ||
+                            (negotiatedCapabilityBits != null &&
+                                negotiatedCapabilityBits != capabilities)
                         ) {
                             handleToClose =
                                 failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
                         } else {
                             readyGeneration = generation
+                            negotiatedCapabilityBits = capabilities
+                            audioNegotiated =
+                                capabilities and
+                                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM != 0L
                             if (currentModel.state == DirectDisplayStreamState.CONNECTING) {
                                 currentModel =
                                     DirectDisplayStreamModel(
@@ -971,10 +1004,12 @@ internal class DirectDisplayStreamController(
                 activeStartRequest = null
                 currentModel =
                     currentModel.copy(
-                        state = DirectDisplayStreamState.INITIALIZING_DECODER,
+                        state = DirectDisplayStreamState.INITIALIZING_MEDIA,
                         acceptedVideo = event.response.video,
                     )
                 decoderConfigurationPending = true
+                decoderConfigurationReady = false
+                audioStartPending = audioNegotiated && !audioSinkStartAccepted
                 activeSessionReadyRequest = readyRequest
                 val currentHandle = handle
                 if (currentHandle == null) {
@@ -988,6 +1023,7 @@ internal class DirectDisplayStreamController(
                     generation,
                     readyRequest,
                     event.response.video,
+                    audioStartPending,
                 )
             }
 
@@ -1021,18 +1057,39 @@ internal class DirectDisplayStreamController(
     }
 
     /**
-     * Validate and queue asynchronous platform decoder initialization.
+     * Validate and queue asynchronous platform media initialization.
      *
-     * @param configure Exact decoder-configuration reservation.
+     * @param configure Exact media-configuration reservation.
      */
     private fun queueDecoderConfiguration(configure: DecoderConfigure) {
-        val result =
-            try {
-                videoConsumer.configure(configure.video)
-            } catch (failure: Throwable) {
-                if (failure is VirtualMachineError || failure is ThreadDeath) {
-                    throw failure
+        val audioResult =
+            if (configure.startAudio) {
+                try {
+                    audioConsumer.start()
+                } catch (failure: Throwable) {
+                    if (failure is VirtualMachineError || failure is ThreadDeath) {
+                        throw failure
+                    }
+                    DirectDisplayAudioStartResult.PLAYBACK_FAILED
                 }
+            } else {
+                null
+            }
+        val audioStartSucceeded =
+            audioResult == null ||
+                audioResult == DirectDisplayAudioStartResult.STARTED ||
+                audioResult == DirectDisplayAudioStartResult.UNCHANGED
+        val videoResult =
+            if (audioStartSucceeded) {
+                try {
+                    videoConsumer.configure(configure.video)
+                } catch (failure: Throwable) {
+                    if (failure is VirtualMachineError || failure is ThreadDeath) {
+                        throw failure
+                    }
+                    DirectDisplayVideoConfigureResult.CLOSED
+                }
+            } else {
                 DirectDisplayVideoConfigureResult.CLOSED
             }
         var handleToClose: StreamingSessionHandle? = null
@@ -1041,28 +1098,47 @@ internal class DirectDisplayStreamController(
         synchronized(lock) {
             if (!matchesLocked(configure.attempt, configure.handle, configure.generation) ||
                 !decoderConfigurationPending ||
+                audioStartPending != configure.startAudio ||
                 activeSessionReadyRequest !== configure.request ||
                 currentModel.acceptedVideo !== configure.video ||
-                currentModel.state != DirectDisplayStreamState.INITIALIZING_DECODER
+                currentModel.state != DirectDisplayStreamState.INITIALIZING_MEDIA
             ) {
                 return
             }
+            audioStartPending = false
             decoderConfigurationPending = false
-            if (result != DirectDisplayVideoConfigureResult.ACCEPTED) {
+            if (!audioStartSucceeded) {
+                deferredDecoderConfiguration = null
+                handleToClose =
+                    failLocked(DirectDisplayStreamFailure.AUDIO_PLAYBACK_FAILED)
+                published = currentModel
+            } else if (videoResult != DirectDisplayVideoConfigureResult.ACCEPTED) {
                 deferredDecoderConfiguration = null
                 handleToClose =
                     failLocked(DirectDisplayStreamFailure.VIDEO_DECODER_FAILED)
                 published = currentModel
             } else {
+                if (configure.startAudio) {
+                    audioSinkStartAccepted = true
+                }
                 val deferred = deferredDecoderConfiguration
                 deferredDecoderConfiguration = null
                 if (deferred != null) {
+                    if (deferred !== configure.video) {
+                        handleToClose =
+                            failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                        published = currentModel
+                    } else {
+                        decoderConfigurationReady = true
+                    }
+                }
+                if (handleToClose == null && decoderConfigurationReady) {
                     readySend =
                         reserveSessionReadyLocked(
                             configure.attempt,
                             configure.handle,
                             configure.generation,
-                            deferred,
+                            configure.video,
                         )
                     published = currentModel
                     if (currentModel.state == DirectDisplayStreamState.FAILED) {
@@ -1149,7 +1225,7 @@ internal class DirectDisplayStreamController(
             val generation = readyGeneration
             if (currentHandle == null ||
                 generation == null ||
-                currentModel.state != DirectDisplayStreamState.INITIALIZING_DECODER ||
+                currentModel.state != DirectDisplayStreamState.INITIALIZING_MEDIA ||
                 currentModel.acceptedVideo !== configuration ||
                 activeSessionReadyRequest == null
             ) {
@@ -1163,6 +1239,10 @@ internal class DirectDisplayStreamController(
                     published = currentModel
                 }
             } else {
+                if (decoderConfigurationReady) {
+                    return
+                }
+                decoderConfigurationReady = true
                 readySend =
                     reserveSessionReadyLocked(
                         attempt,
@@ -1170,7 +1250,11 @@ internal class DirectDisplayStreamController(
                         generation,
                         configuration,
                     )
-                published = currentModel
+                if (readySend != null ||
+                    currentModel.state == DirectDisplayStreamState.FAILED
+                ) {
+                    published = currentModel
+                }
                 if (currentModel.state == DirectDisplayStreamState.FAILED) {
                     handleToClose = detachedFailureHandle
                     detachedFailureHandle = null
@@ -1180,6 +1264,93 @@ internal class DirectDisplayStreamController(
         closeHandle(handleToClose)
         published?.let(::publishIfCurrent)
         readySend?.let(::queueSessionReady)
+    }
+
+    /**
+     * Continue one exact attempt after the session-owned AudioTrack started playback.
+     *
+     * <p>A callback racing the return of [DirectDisplayAudioSink.start] is retained by the
+     * persistent sink-readiness flag; SESSION_READY remains gated until both media calls have
+     * returned successfully.
+     */
+    fun onAudioPlaybackReady() {
+        var handleToClose: StreamingSessionHandle? = null
+        var readySend: ReadySend? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (closed) {
+                return
+            }
+            if (currentModel.state in
+                setOf(
+                    DirectDisplayStreamState.STOPPED,
+                    DirectDisplayStreamState.FAILED,
+                )
+            ) {
+                audioSinkStartAccepted = true
+                audioSinkPlaybackReady = true
+                return
+            }
+            val currentHandle = handle
+            val generation = readyGeneration
+            val configuration = currentModel.acceptedVideo
+            if (!audioNegotiated ||
+                currentHandle == null ||
+                generation == null ||
+                configuration == null ||
+                currentModel.state != DirectDisplayStreamState.INITIALIZING_MEDIA ||
+                activeSessionReadyRequest == null
+            ) {
+                handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                published = currentModel
+            } else if (!audioSinkPlaybackReady) {
+                audioSinkPlaybackReady = true
+                readySend =
+                    reserveSessionReadyLocked(
+                        attempt,
+                        currentHandle,
+                        generation,
+                        configuration,
+                    )
+                if (readySend != null ||
+                    currentModel.state == DirectDisplayStreamState.FAILED
+                ) {
+                    published = currentModel
+                }
+                if (currentModel.state == DirectDisplayStreamState.FAILED) {
+                    handleToClose = detachedFailureHandle
+                    detachedFailureHandle = null
+                }
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+        readySend?.let(::queueSessionReady)
+    }
+
+    /** Fail the current negotiated stream after a terminal AudioTrack failure. */
+    fun onAudioPlaybackFailure() {
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (closed ||
+                currentModel.state in
+                setOf(
+                    DirectDisplayStreamState.STOPPED,
+                    DirectDisplayStreamState.FAILED,
+                )
+            ) {
+                return
+            }
+            if (!audioNegotiated) {
+                handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+            } else {
+                handleToClose = failLocked(DirectDisplayStreamFailure.AUDIO_PLAYBACK_FAILED)
+            }
+            published = currentModel
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
     }
 
     /**
@@ -1201,14 +1372,21 @@ internal class DirectDisplayStreamController(
         if (!isCurrentLocked(eventAttempt) ||
             handle !== currentHandle ||
             readyGeneration != generation ||
-            currentModel.state != DirectDisplayStreamState.INITIALIZING_DECODER ||
+            currentModel.state != DirectDisplayStreamState.INITIALIZING_MEDIA ||
             currentModel.acceptedVideo !== configuration ||
-            request == null ||
-            decoderConfigurationPending ||
+            request == null
+        ) {
+            detachedFailureHandle = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+            return null
+        }
+        if (decoderConfigurationPending ||
+            !decoderConfigurationReady ||
+            audioStartPending ||
+            (audioNegotiated &&
+                (!audioSinkStartAccepted || !audioSinkPlaybackReady)) ||
             sessionReadyPending ||
             sessionReadyCorrelationId != null
         ) {
-            detachedFailureHandle = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
             return null
         }
         sessionReadyPending = true
@@ -1836,6 +2014,84 @@ internal class DirectDisplayStreamController(
     }
 
     /**
+     * Transfer one exact current-generation PCM block to bounded session playback.
+     *
+     * @param eventAttempt Attempt captured by the runtime listener.
+     * @param event Complete native-decoded fixed-profile PCM block.
+     */
+    private fun handleAudioPcmBlock(
+        eventAttempt: Long,
+        event: StreamingSessionEvent.AudioPcmBlock,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        val maySubmit =
+            synchronized(lock) {
+                if (!isCurrentLocked(eventAttempt) ||
+                    event.hostId != target.hostId ||
+                    event.generation != readyGeneration ||
+                    !audioNegotiated ||
+                    !audioSinkPlaybackReady ||
+                    (
+                        currentModel.state != DirectDisplayStreamState.WAITING_FOR_VIDEO &&
+                            currentModel.state != DirectDisplayStreamState.STREAMING
+                    )
+                ) {
+                    if (isCurrentLocked(eventAttempt)) {
+                        handleToClose =
+                            failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                        published = currentModel
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+        if (!maySubmit) {
+            return
+        }
+
+        val pcm = event.takeInterleavedPcm()
+        val result =
+            try {
+                audioConsumer.submitPcmBlock(pcm, event.firstPcmSampleIndex)
+            } catch (failure: Throwable) {
+                Arrays.fill(pcm, 0.toShort())
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    throw failure
+                }
+                DirectDisplayAudioSubmitResult.PLAYBACK_FAILED
+            }
+        if (result == DirectDisplayAudioSubmitResult.ACCEPTED ||
+            result == DirectDisplayAudioSubmitResult.ACCEPTED_AFTER_REANCHOR
+        ) {
+            return
+        }
+        synchronized(lock) {
+            if (isCurrentLocked(eventAttempt) &&
+                event.generation == readyGeneration
+            ) {
+                handleToClose =
+                    failLocked(
+                        if (result == DirectDisplayAudioSubmitResult.PLAYBACK_FAILED) {
+                            DirectDisplayStreamFailure.AUDIO_PLAYBACK_FAILED
+                        } else {
+                            DirectDisplayStreamFailure.AUDIO_PIPELINE_FAILED
+                        },
+                    )
+                published = currentModel
+            } else {
+                handleToClose = null
+                published = null
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+    }
+
+    /**
      * Confirm one key frame only after MediaCodec accepted its input buffer.
      *
      * <p>A false actor result is the normal outcome for an initial or periodic key frame when no
@@ -2036,6 +2292,7 @@ internal class DirectDisplayStreamController(
     private fun clearTransactionStateLocked() {
         cancelFirstFrameWatchdogLocked()
         readyGeneration = null
+        negotiatedCapabilityBits = null
         catalogRequestPending = false
         catalogCorrelationId = null
         deferredCatalogEvent = null
@@ -2045,6 +2302,9 @@ internal class DirectDisplayStreamController(
         deferredStartEvent = null
         decoderConfigurationPending = false
         deferredDecoderConfiguration = null
+        decoderConfigurationReady = false
+        audioNegotiated = false
+        audioStartPending = false
         sessionReadyPending = false
         sessionReadyCorrelationId = null
         activeSessionReadyRequest = null
@@ -2189,6 +2449,7 @@ internal class DirectDisplayStreamController(
      * @property generation Exact READY generation.
      * @property request Immutable exact-session readiness request.
      * @property video Exact accepted H.264 configuration.
+     * @property startAudio Whether this reservation owns the first AudioTrack start call.
      */
     private data class DecoderConfigure(
         val attempt: Long,
@@ -2196,6 +2457,7 @@ internal class DirectDisplayStreamController(
         val generation: Long,
         val request: SessionReadyRequest,
         val video: AcceptedVideoConfiguration,
+        val startAudio: Boolean,
     )
 
     /**

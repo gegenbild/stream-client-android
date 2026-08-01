@@ -296,9 +296,9 @@ class QuicSecurityRuntime private constructor(
      *
      * <p>The caller supplies only the cryptographic Host ID. This method resolves the current
      * route and port inside the runtime immediately before [startStreamingSession], preventing a
-     * UI endpoint snapshot from becoming the connection request. The default capability set is
-     * deliberately empty because this convenience path establishes only the authenticated
-     * protocol-v1 control transport; it does not claim media-stream support.
+     * UI endpoint snapshot from becoming the connection request. The default capability set
+     * advertises the direct-display real-time input and fixed low-latency Audio profiles used by
+     * the in-module streaming client; each remains active only when the Host also advertises it.
      *
      * @param hostId Exact 16-byte cryptographic Host ID.
      * @param listener Ordered state and promoted control-data listener on the callback executor.
@@ -1182,7 +1182,8 @@ class QuicSecurityRuntime private constructor(
 
         private val LOCALE_ROOT = Locale.ROOT
         private const val DEFAULT_STREAMING_CAPABILITY_BITS =
-            1L shl 1 // REALTIME_INPUT_DATAGRAM
+            StreamingAdmissionResponse.CAPABILITY_REALTIME_INPUT_DATAGRAM or
+                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM
         private const val STREAMING_SOFTWARE_NAME = "Artemis"
         private const val MAXIMUM_SESSIONS = 32
         private const val MAXIMUM_OBSERVERS_PER_SESSION = 8

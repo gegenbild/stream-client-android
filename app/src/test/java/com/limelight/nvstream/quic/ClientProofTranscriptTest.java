@@ -26,7 +26,7 @@ public class ClientProofTranscriptTest {
         assertEquals(ClientProofTranscript.PAIRING_SIZE, actual.length);
         assertArrayEquals(QuicTestData.fromHex(QuicTestData.PAIRING_GOLDEN_HEX), actual);
         assertEquals(
-                "8560db7ba379d25e7226e816ae9ac254596f680a0c225dcde664162a59905ca2",
+                "9cbe9648e2b917ff5e4f3850f84ab4fa942d5bea663d1bdf1bc79e7afb38d9f0",
                 QuicTestData.toHex(ClientProofTranscript.sha256(actual)));
     }
 
@@ -49,7 +49,7 @@ public class ClientProofTranscriptTest {
         assertEquals(ClientProofTranscript.STREAMING_SIZE, actual.length);
         assertArrayEquals(QuicTestData.fromHex(QuicTestData.STREAMING_GOLDEN_HEX), actual);
         assertEquals(
-                "f1f123206ae2e3256bc6cda1a282aef460793e6680917f52d8e8e041a445f112",
+                "c6ae10b145465f543e74c7849ef9e9ff2b33dbd9a090132f87767c735b6413f6",
                 QuicTestData.toHex(ClientProofTranscript.sha256(actual)));
     }
 

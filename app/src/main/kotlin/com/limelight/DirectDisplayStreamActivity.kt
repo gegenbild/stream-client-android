@@ -20,6 +20,9 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioFailure
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioListener
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioRenderer
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchBatch
 import com.limelight.nvstream.quic.input.DirectDisplayTouchMapper
@@ -63,12 +66,18 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
     private var gateway: PairedQuicHostsGateway? = null
     private var launchTarget: DirectDisplayLaunchTarget? = null
     private var videoPreferences: DirectDisplayVideoPreferences? = null
+    private var enableAudioFx = false
     private var controller: DirectDisplayStreamController? = null
     private var decoder: DirectDisplayVideoDecoder? = null
+    private var audioRenderer: DirectDisplayAudioRenderer? = null
     private var attemptGate: DirectDisplayStreamAttemptGate? = null
+    private val mediaRetirementCoordinator = DirectDisplayMediaRetirementCoordinator()
     private var activityStarted = false
     private var surfaceReady = false
     private var failureShown = false
+
+    @Volatile
+    private var activityDestroyed = false
 
     private val surfaceCallback =
         object : SurfaceHolder.Callback {
@@ -161,7 +170,9 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                     frameRate.first,
                     frameRate.second,
                     preferences.bitrate.toLong(),
-                )
+                ).also {
+                    enableAudioFx = preferences.enableAudioFx
+                }
             } catch (_: RuntimeException) {
                 failCreation(R.string.direct_display_stream_invalid_preferences)
                 return
@@ -216,7 +227,9 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
      */
     override fun onDestroy() {
         activityStarted = false
+        activityDestroyed = true
         stopActiveStream()
+        mediaRetirementCoordinator.close()
         timeoutHandler.removeCallbacksAndMessages(null)
         videoSurface.holder.removeCallback(surfaceCallback)
         gateway = null
@@ -229,7 +242,14 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
      * Construct one connection and one decoder only while a valid Surface is visible.
      */
     private fun startStreamIfReady() {
-        if (!activityStarted || controller != null || decoder != null) {
+        if (!activityStarted ||
+            activityDestroyed ||
+            isFinishing ||
+            mediaRetirementCoordinator.isRetirementInProgress ||
+            controller != null ||
+            decoder != null ||
+            audioRenderer != null
+        ) {
             return
         }
         val surface = videoSurface.holder.surface
@@ -319,19 +339,63 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                         codecConfigurationGeneration,
                     )
             }
+        val createdAudioRenderer =
+            try {
+                DirectDisplayAudioRenderer(
+                    this,
+                    enableAudioFx,
+                    object : DirectDisplayAudioListener {
+                        override fun onPlaybackReady() {
+                            createdAttemptGate.dispatch {
+                                attemptController?.onAudioPlaybackReady()
+                            }
+                        }
+
+                        override fun onTerminalFailure(failure: DirectDisplayAudioFailure) {
+                            LimeLog.warning(
+                                "Direct display audio failed: reason=${failure.reason}, " +
+                                    "cause=${failure.cause?.javaClass?.simpleName ?: "none"}",
+                            )
+                            createdAttemptGate.dispatch {
+                                attemptController?.onAudioPlaybackFailure()
+                            }
+                        }
+                    },
+                )
+            } catch (failure: Throwable) {
+                createdAttemptGate.detach()
+                retireMedia(null, createdDecoder)
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    throw failure
+                }
+                failCreation(R.string.direct_display_stream_unavailable)
+                return
+            }
         val createdController =
-            DirectDisplayStreamController(
-                currentGateway,
-                currentTarget,
-                currentPreferences,
-                videoConsumer,
-                timeoutScheduler,
-            ) { model ->
-                publishModel(createdAttemptGate, model)
+            try {
+                DirectDisplayStreamController(
+                    currentGateway,
+                    currentTarget,
+                    currentPreferences,
+                    videoConsumer,
+                    createdAudioRenderer,
+                    timeoutScheduler,
+                ) { model ->
+                    publishModel(createdAttemptGate, model)
+                }
+            } catch (failure: Throwable) {
+                createdAttemptGate.detach()
+                retireMedia(createdAudioRenderer, createdDecoder)
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    throw failure
+                }
+                failCreation(R.string.direct_display_stream_unavailable)
+                return
             }
         attemptController = createdController
         attemptGate = createdAttemptGate
         decoder = createdDecoder
+        audioRenderer = createdAudioRenderer
         controller = createdController
         if (!createdController.start()) {
             stopActiveStream()
@@ -340,7 +404,11 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
     }
 
     /**
-     * Synchronously stop network publication before releasing the render Surface decoder.
+     * Stop network publication, then retire AudioTrack and MediaCodec away from the main thread.
+     *
+     * <p>Audio and Video close concurrently on a fixed two-thread coordinator. No later attempt
+     * starts until both underlying workers actually terminate, so repeated Surface transitions
+     * cannot accumulate stale vendor calls or race new media ownership.
      */
     private fun stopActiveStream() {
         cancelActiveTouches()
@@ -349,10 +417,68 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
         activeAttemptGate?.detach()
         val activeController = controller
         controller = null
-        activeController?.close()
+        val activeAudioRenderer = audioRenderer
+        audioRenderer = null
         val activeDecoder = decoder
         decoder = null
-        activeDecoder?.close()
+        try {
+            activeController?.close()
+        } finally {
+            retireMedia(activeAudioRenderer, activeDecoder)
+        }
+    }
+
+    /**
+     * Transfer old media resources to the bounded retirement coordinator.
+     *
+     * @param renderer Attempt-owned AudioTrack renderer, when one was constructed.
+     * @param videoDecoder Attempt-owned MediaCodec decoder, when one was constructed.
+     */
+    private fun retireMedia(
+        renderer: DirectDisplayAudioRenderer?,
+        videoDecoder: DirectDisplayVideoDecoder?,
+    ) {
+        val targets = ArrayList<DirectDisplayMediaRetirementTarget>(2)
+        renderer?.let { ownedRenderer ->
+            targets.add(
+                DirectDisplayMediaRetirementTarget(
+                    description = "AudioTrack",
+                    requestClose = ownedRenderer::close,
+                    shutdownComplete = { ownedRenderer.isShutdownComplete },
+                ),
+            )
+        }
+        videoDecoder?.let { ownedDecoder ->
+            targets.add(
+                DirectDisplayMediaRetirementTarget(
+                    description = "MediaCodec",
+                    requestClose = ownedDecoder::close,
+                    shutdownComplete = { ownedDecoder.isShutdownComplete },
+                ),
+            )
+        }
+        if (targets.isEmpty()) {
+            return
+        }
+        mediaRetirementCoordinator.retire(targets, ::onMediaRetirementComplete)
+    }
+
+    /**
+     * Resume lifecycle evaluation after every old media worker has terminated.
+     */
+    private fun onMediaRetirementComplete() {
+        if (activityDestroyed) {
+            return
+        }
+        if (
+            !timeoutHandler.post {
+                if (!activityDestroyed) {
+                    startStreamIfReady()
+                }
+            }
+        ) {
+            LimeLog.warning("Direct display main looper rejected media-retirement completion")
+        }
     }
 
     /**
@@ -502,8 +628,8 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                     getString(R.string.direct_display_stream_status_negotiating)
                 }
 
-                DirectDisplayStreamState.INITIALIZING_DECODER -> {
-                    getString(R.string.direct_display_stream_status_initializing_decoder)
+                DirectDisplayStreamState.INITIALIZING_MEDIA -> {
+                    getString(R.string.direct_display_stream_status_initializing_media)
                 }
 
                 DirectDisplayStreamState.CONFIRMING_SESSION -> {
@@ -706,6 +832,14 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
 
             DirectDisplayStreamFailure.VIDEO_PIPELINE_FAILED -> {
                 getString(R.string.direct_display_stream_failure_video_pipeline)
+            }
+
+            DirectDisplayStreamFailure.AUDIO_PLAYBACK_FAILED -> {
+                getString(R.string.direct_display_stream_failure_audio_playback)
+            }
+
+            DirectDisplayStreamFailure.AUDIO_PIPELINE_FAILED -> {
+                getString(R.string.direct_display_stream_failure_audio_pipeline)
             }
 
             DirectDisplayStreamFailure.VIDEO_START_TIMEOUT -> {

@@ -27,7 +27,7 @@ public final class ClientProofTranscript {
 
     private static final byte PROOF_FORMAT = 1;
     private static final byte PROTOCOL_MAJOR = 1;
-    private static final short PROTOCOL_MINOR = 0;
+    private static final short PROTOCOL_MINOR = 1;
     private static final byte[] PAIRING_CONTEXT =
             "Sunshine-Pairing-Proof-v1".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] STREAMING_CONTEXT =

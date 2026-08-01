@@ -1142,6 +1142,51 @@ class NativeQuicTransportTest {
     }
 
     /**
+     * Verifies fixed Opus values cross the native boundary only after promotion and that reset
+     * retains the exact configured receiver binding.
+     */
+    @Test
+    fun opusAudioReceiverConfigurationAndResetAreBounded() {
+        val bindings = FakeNativeQuicBindings()
+        val transport = NativeQuicTransport({}, bindings)
+        val config = OpusAudioReceiveConfig(0xffff_ffffL, 1200)
+        try {
+            assertFalse(transport.configureOpusAudioReceiver(config))
+            assertFalse(transport.resetOpusAudioReceiver())
+            assertTrue(transport.start(validConfig()))
+            assertFalse(transport.configureOpusAudioReceiver(config))
+            assertTrue(transport.promote())
+            assertTrue(transport.configureOpusAudioReceiver(config))
+            assertEquals(config, bindings.lastAudioConfig)
+            assertEquals(1150, config.maximumPacketBytes)
+            assertFalse(transport.configureOpusAudioReceiver(config))
+            assertTrue(transport.resetOpusAudioReceiver())
+            assertEquals(1, bindings.audioResetCalls)
+        } finally {
+            transport.close()
+        }
+        assertFalse(transport.resetOpusAudioReceiver())
+    }
+
+    /** Verifies the aligned Audio coding-capacity and Opus packet ceilings. */
+    @Test
+    fun opusAudioReceiverConfigurationRejectsInvalidLimits() {
+        fun rejects(create: () -> Unit): Boolean =
+            try {
+                create()
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+
+        assertTrue(rejects { OpusAudioReceiveConfig(0, 1200) })
+        assertTrue(rejects { OpusAudioReceiveConfig(1, 551) })
+        assertTrue(rejects { OpusAudioReceiveConfig(1, 65_536) })
+        assertEquals(510, OpusAudioReceiveConfig(1, 552).maximumPacketBytes)
+        assertEquals(1150, OpusAudioReceiveConfig(1, 1188).maximumPacketBytes)
+    }
+
+    /**
      * Verifies direct input configuration is post-promotion, retryable after native rejection,
      * exact-once after acceptance, and validates the complete unsigned session range.
      */
@@ -1230,6 +1275,59 @@ class NativeQuicTransportTest {
             fail("reliable-only direct touch should be rejected")
         } catch (_: IllegalArgumentException) {
             // Expected before a partial input sender can reach native transport.
+        }
+    }
+
+    /**
+     * Verifies decoded PCM transfers once into the shared event sequence and malformed Audio
+     * metadata clears the JNI array before fail-close.
+     */
+    @Test
+    fun opusAudioPcmCallbackOwnsClearsAndValidatesSamples() {
+        val bindings = FakeNativeQuicBindings()
+        val delivered = CountDownLatch(1)
+        val copied = AtomicReference<ShortArray>()
+        val retained = AtomicReference<QuicTransportEvent.AudioPcmBlock>()
+        val transport =
+            NativeQuicTransport(
+                {
+                    if (it is QuicTransportEvent.AudioPcmBlock) {
+                        retained.set(it)
+                        copied.set(it.copyInterleavedPcm())
+                        delivered.countDown()
+                    }
+                },
+                bindings,
+            )
+        val pcm = ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { it.toShort() }
+        try {
+            assertTrue(transport.start(validConfig()))
+            assertTrue(transport.promote())
+            assertTrue(
+                transport.configureOpusAudioReceiver(
+                    OpusAudioReceiveConfig(1, 1200),
+                ),
+            )
+            assertTrue(bindings.callback.onAudioPcmBlock(pcm, 960, 2, 1, 1))
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+            assertArrayEquals(
+                ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { it.toShort() },
+                copied.get(),
+            )
+            assertEquals(960L, retained.get().firstPcmSampleIndex)
+            assertEquals(2, retained.get().recoveredPacketCount)
+            assertEquals(1, retained.get().concealedPacketCount)
+            assertTrue(waitUntil { retained.get().copyInterleavedPcm().all { it == 0.toShort() } })
+            assertTrue(waitUntil { pcm.all { it == 0.toShort() } })
+
+            val malformed = ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 7 }
+            assertFalse(bindings.callback.onAudioPcmBlock(malformed, 1920, 3, 2, 2))
+            assertArrayEquals(ShortArray(malformed.size), malformed)
+            assertEquals(1, bindings.closeCalls.get())
+            assertEquals(1, bindings.releaseCalls.get())
+            assertEquals(0x1001L, bindings.lastCloseCode)
+        } finally {
+            transport.close()
         }
     }
 
@@ -1592,6 +1690,8 @@ class NativeQuicTransportTest {
         var lastFin = false
         var lastTag = 0L
         var lastVideoConfig: H264VideoReceiveConfig? = null
+        var lastAudioConfig: OpusAudioReceiveConfig? = null
+        var audioResetCalls = 0
         var lastDirectInputConfig: DirectInputSendConfig? = null
         var lastReliableInputReference: ByteArray? = null
         var lastInputDatagramReference: ByteArray? = null
@@ -1654,6 +1754,21 @@ class NativeQuicTransportTest {
         ): Boolean {
             assertEquals(0x12345678L, handle)
             lastVideoConfig = config
+            return true
+        }
+
+        override fun configureOpusAudioReceiver(
+            handle: Long,
+            config: OpusAudioReceiveConfig,
+        ): Boolean {
+            assertEquals(0x12345678L, handle)
+            lastAudioConfig = config
+            return true
+        }
+
+        override fun resetOpusAudioReceiver(handle: Long): Boolean {
+            assertEquals(0x12345678L, handle)
+            ++audioResetCalls
             return true
         }
 

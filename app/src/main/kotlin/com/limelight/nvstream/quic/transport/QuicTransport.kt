@@ -96,6 +96,37 @@ internal object VideoReceiveLimits {
 }
 
 /**
+ * Fixed protocol-v1 Opus Audio ownership limits shared by transport and runtime pipelines.
+ *
+ * <p>Audio is always 48 kHz interleaved stereo. One FEC block represents 20 ms and the native
+ * reorder window retains at most two blocks, so every serialized callback boundary reserves
+ * exactly two complete PCM blocks in addition to its Control headroom.
+ */
+internal object OpusAudioReceiveLimits {
+    /** Fixed decoded sample rate in hertz. */
+    const val SAMPLE_RATE_HZ = 48_000
+
+    /** Fixed interleaved decoded channel count. */
+    const val CHANNEL_COUNT = 2
+
+    /** Per-channel samples represented by one 5 ms Opus packet. */
+    const val PACKET_SAMPLES_PER_CHANNEL = 240
+
+    /** Per-channel samples represented by one complete 20 ms Audio block. */
+    const val BLOCK_SAMPLES_PER_CHANNEL = 960
+
+    /** Signed interleaved PCM values delivered for one complete Audio block. */
+    const val PCM_VALUES_PER_BLOCK = BLOCK_SAMPLES_PER_CHANNEL * CHANNEL_COUNT
+
+    /** Number of complete PCM blocks retained by the serialized callback boundary. */
+    const val MAXIMUM_IN_FLIGHT_BLOCKS = 2
+
+    /** Total serialized callback ownership needed for the fixed Audio window. */
+    const val PIPELINE_BYTES =
+        PCM_VALUES_PER_BLOCK * Short.SIZE_BYTES * MAXIMUM_IN_FLIGHT_BLOCKS
+}
+
+/**
  * Immutable connection parameters consumed by a [QuicTransport].
  *
  * <p>The expected Host identity is the SHA-256 digest of the exact DER
@@ -211,6 +242,60 @@ class H264VideoReceiveConfig(
 }
 
 /**
+ * Immutable fixed-profile Opus Audio DATAGRAM receive configuration.
+ *
+ * <p>The protocol profile always enables both four data and two parity shards, decodes 5 ms
+ * packets at 48 kHz stereo, and emits one 20 ms PCM block at a time. [maximumPacketBytes] is the
+ * deterministic protocol `P_sel` derived from [completeDatagram]; two additional length-prefix
+ * bytes fit its aligned coding shard by construction.
+ *
+ * @property sessionWireId Exact nonzero unsigned Stream Session wire identifier.
+ * @property completeDatagram Exact maximum complete QUIC DATAGRAM payload.
+ */
+class OpusAudioReceiveConfig(
+    val sessionWireId: Long,
+    val completeDatagram: Int,
+) {
+    /** Deterministic immutable maximum meaningful Opus packet size for [completeDatagram]. */
+    val maximumPacketBytes: Int = maximumPacketBytesFor(completeDatagram)
+
+    init {
+        require(sessionWireId in 1..UNSIGNED_INT_MAX) {
+            "sessionWireId must be a nonzero unsigned 32-bit value"
+        }
+        require(completeDatagram in MINIMUM_COMPLETE_DATAGRAM..UNSIGNED_SHORT_MAX) {
+            "completeDatagram is outside the Audio protocol range"
+        }
+    }
+
+    internal companion object {
+        const val UNSIGNED_INT_MAX = 0xffff_ffffL
+        const val UNSIGNED_SHORT_MAX = 0xffff
+        const val CODING_SHARD_ALIGNMENT = 16
+        const val AUDIO_DATAGRAM_HEADER_BYTES = 36
+        const val PACKET_LENGTH_BYTES = 2
+        const val MINIMUM_COMPLETE_DATAGRAM = 552
+        const val MAXIMUM_PACKET_BYTES = 1150
+
+        /**
+         * Derive protocol-v1 `P_sel` from the Client-selected complete DATAGRAM limit.
+         *
+         * @param completeDatagram Valid `D_ready` selected for SESSION_READY.
+         * @return `min(1150, floor((D_ready - 36) / 16) * 16 - 2)`.
+         */
+        fun maximumPacketBytesFor(completeDatagram: Int): Int {
+            require(completeDatagram in MINIMUM_COMPLETE_DATAGRAM..UNSIGNED_SHORT_MAX) {
+                "completeDatagram is outside the Audio protocol range"
+            }
+            val codingCapacity =
+                ((completeDatagram - AUDIO_DATAGRAM_HEADER_BYTES) / CODING_SHARD_ALIGNMENT) *
+                    CODING_SHARD_ALIGNMENT
+            return minOf(MAXIMUM_PACKET_BYTES, codingCapacity - PACKET_LENGTH_BYTES)
+        }
+    }
+}
+
+/**
  * Immutable sender binding for one authenticated direct-display input session.
  *
  * <p>The native transport installs this binding only after the correlated SESSION_READY success.
@@ -295,6 +380,25 @@ interface QuicTransport : Closeable {
      * @return Whether the receiver became active for this connection.
      */
     fun configureH264VideoReceiver(config: H264VideoReceiveConfig): Boolean = false
+
+    /**
+     * Atomically install the fixed 48 kHz stereo Opus Audio DATAGRAM receiver.
+     *
+     * <p>The receiver may be configured exactly once after Streaming admission promotion. Both
+     * Audio data and parity channels are always required; decoded blocks join the same serialized
+     * event sequence as Control and Video callbacks.
+     *
+     * @param config Exact active Stream Session and negotiated Audio packet limits.
+     * @return Whether the receiver became active for this connection.
+     */
+    fun configureOpusAudioReceiver(config: OpusAudioReceiveConfig): Boolean = false
+
+    /**
+     * Drop retained Audio shards and reset the instance-owned Opus decoder timeline.
+     *
+     * @return Whether a configured live receiver was reset.
+     */
+    fun resetOpusAudioReceiver(): Boolean = false
 
     /**
      * Bind the sole post-SESSION_READY Reliable Input Lane and input DATAGRAM sender.
@@ -513,6 +617,61 @@ sealed class QuicTransportEvent(
     }
 
     /**
+     * One ordered 20 ms fixed-profile Opus decode result.
+     *
+     * @param generation Process-local connection generation.
+     * @param eventSeq Native event sequence shared with every Control and Video event.
+     * @param interleavedPcm Exact 48 kHz signed stereo PCM values; ownership transfers here.
+     * @property firstPcmSampleIndex First per-channel sample index represented by this block.
+     * @property recoveredPacketCount Number of its four packets reconstructed from parity.
+     * @property concealedPacketCount Number of its four 5 ms intervals decoded with Opus PLC.
+     */
+    class AudioPcmBlock internal constructor(
+        generation: Long,
+        eventSeq: Long,
+        interleavedPcm: ShortArray,
+        val firstPcmSampleIndex: Long,
+        val recoveredPacketCount: Int,
+        val concealedPacketCount: Int,
+    ) : QuicTransportEvent(generation, eventSeq) {
+        private var pcmValues = interleavedPcm
+
+        /**
+         * Copy the complete interleaved PCM block.
+         *
+         * @return Independently owned signed stereo PCM values.
+         */
+        fun copyInterleavedPcm(): ShortArray =
+            synchronized(this) {
+                pcmValues.clone()
+            }
+
+        /**
+         * Transfer the sole callback-owned PCM block to an in-module consumer.
+         *
+         * @return Original PCM array, or empty after a prior transfer.
+         */
+        internal fun takeInterleavedPcm(): ShortArray =
+            synchronized(this) {
+                val owned = pcmValues
+                pcmValues = ShortArray(0)
+                owned
+            }
+
+        override fun clear() {
+            synchronized(this) {
+                Arrays.fill(pcmValues, 0.toShort())
+            }
+        }
+
+        override val ownedByteCount: Int
+            get() =
+                synchronized(this) {
+                    Math.multiplyExact(pcmValues.size, Short.SIZE_BYTES)
+                }
+    }
+
+    /**
      * Native completion for one previously accepted reliable-stream send.
      *
      * @property tag Opaque caller tag supplied to [QuicTransport.sendStream0].
@@ -554,7 +713,7 @@ sealed class QuicTransportEvent(
     internal abstract fun clear()
 
     /**
-     * Number of byte-array payload bytes retained until delivery or discard.
+     * Number of array payload bytes retained until delivery or discard.
      */
     internal abstract val ownedByteCount: Int
 }

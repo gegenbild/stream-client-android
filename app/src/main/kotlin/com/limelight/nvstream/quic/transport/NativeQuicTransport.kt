@@ -64,6 +64,19 @@ internal interface NativeQuicBindings {
     ): Boolean
 
     /**
+     * Install one exact fixed-profile Opus Audio receive context.
+     */
+    fun configureOpusAudioReceiver(
+        handle: Long,
+        config: OpusAudioReceiveConfig,
+    ): Boolean
+
+    /**
+     * Reset one configured Opus Audio receiver and its decode timeline.
+     */
+    fun resetOpusAudioReceiver(handle: Long): Boolean
+
+    /**
      * Bind one active direct-display input sender after SESSION_READY.
      */
     fun configureDirectInputSender(
@@ -149,6 +162,7 @@ class NativeQuicTransport internal constructor(
     private val promotionSucceeded = AtomicBoolean(false)
     private val inputSenderConfigured = AtomicBoolean(false)
     private val realtimeInputEnabled = AtomicBoolean(false)
+    private val opusAudioReceiverConfigured = AtomicBoolean(false)
     private val maximumVideoAccessUnitBytes = AtomicInteger(0)
     private val nativeCallLock = Any()
     private val listenerDeliveryLock = Any()
@@ -196,6 +210,7 @@ class NativeQuicTransport internal constructor(
                 callbackByteBudget,
                 outboundSendBudget::complete,
                 maximumVideoAccessUnitBytes::get,
+                opusAudioReceiverConfigured::get,
                 listenerDeliveryLock,
                 { terminalDeliveryClaimed.compareAndSet(false, true) },
             )
@@ -307,11 +322,7 @@ class NativeQuicTransport internal constructor(
             if (!promotionSucceeded.get() || !isGenerationActive(generation)) {
                 false
             } else {
-                callbackByteBudget.raiseMaximum(
-                    VideoReceiveLimits.requiredPipelineBytes(
-                        config.maximumVideoAccessUnitBytes,
-                    ).toLong(),
-                )
+                raiseMediaEventByteBudget(config.maximumVideoAccessUnitBytes)
                 maximumVideoAccessUnitBytes.set(config.maximumVideoAccessUnitBytes)
                 val accepted = bindings.configureH264VideoReceiver(handle, config)
                 if (!accepted) {
@@ -322,6 +333,32 @@ class NativeQuicTransport internal constructor(
                 }
                 accepted && isGenerationActive(generation)
             }
+        }
+
+    override fun configureOpusAudioReceiver(config: OpusAudioReceiveConfig): Boolean =
+        synchronized(nativeCallLock) {
+            if (!promotionSucceeded.get() ||
+                opusAudioReceiverConfigured.get() ||
+                !isGenerationActive(generation)
+            ) {
+                false
+            } else {
+                raiseMediaEventByteBudget(maximumVideoAccessUnitBytes.get(), includeAudio = true)
+                opusAudioReceiverConfigured.set(true)
+                val accepted = bindings.configureOpusAudioReceiver(handle, config)
+                if (!accepted) {
+                    opusAudioReceiverConfigured.set(false)
+                }
+                accepted && isGenerationActive(generation)
+            }
+        }
+
+    override fun resetOpusAudioReceiver(): Boolean =
+        synchronized(nativeCallLock) {
+            promotionSucceeded.get() &&
+                opusAudioReceiverConfigured.get() &&
+                isGenerationActive(generation) &&
+                bindings.resetOpusAudioReceiver(handle)
         }
 
     override fun configureDirectInputSender(config: DirectInputSendConfig): Boolean =
@@ -415,6 +452,31 @@ class NativeQuicTransport internal constructor(
         callbackGeneration == generation &&
             activeGeneration.get() == callbackGeneration &&
             !closeStarted.get()
+
+    /**
+     * Raise the serialized callback budget to hold all configured native media windows.
+     *
+     * @param maximumAccessUnitBytes Active Video ceiling, or zero when Video is not configured.
+     * @param includeAudio Whether the fixed two-block Audio window must be included immediately.
+     */
+    private fun raiseMediaEventByteBudget(
+        maximumAccessUnitBytes: Int,
+        includeAudio: Boolean = opusAudioReceiverConfigured.get(),
+    ) {
+        val videoBytes =
+            if (maximumAccessUnitBytes == 0) {
+                VideoReceiveLimits.CONTROL_CALLBACK_HEADROOM_BYTES
+            } else {
+                VideoReceiveLimits.requiredPipelineBytes(maximumAccessUnitBytes)
+            }
+        val audioBytes =
+            if (includeAudio) {
+                OpusAudioReceiveLimits.PIPELINE_BYTES
+            } else {
+                0
+            }
+        callbackByteBudget.raiseMaximum(Math.addExact(videoBytes, audioBytes).toLong())
+    }
 
     /**
      * Fail-close after native supplies a malformed or out-of-sequence callback.
@@ -532,6 +594,7 @@ class NativeQuicTransport internal constructor(
         callbackProxy.invalidate()
         outboundSendBudget.clear()
         maximumVideoAccessUnitBytes.set(0)
+        opusAudioReceiverConfigured.set(false)
         executor.shutdown()
         discardQueuedEvents()
     }
@@ -592,6 +655,7 @@ class NativeQuicTransport internal constructor(
         private val byteBudget: OutstandingByteBudget,
         private val onSendComplete: (Long) -> Boolean,
         private val maximumVideoAccessUnitBytes: () -> Int,
+        private val isOpusAudioReceiverConfigured: () -> Boolean,
         private val listenerDeliveryLock: Any,
         private val claimTerminalDelivery: () -> Boolean,
     ) {
@@ -809,6 +873,64 @@ class NativeQuicTransport internal constructor(
                     resolvedReason,
                 ),
             )
+        }
+
+        /**
+         * Submit one complete fixed-profile Opus decode result.
+         *
+         * @param interleavedPcm Exact 48 kHz signed stereo PCM; ownership transfers here.
+         * @param firstPcmSampleIndex Aligned first per-channel sample represented by the block.
+         * @param recoveredPacketCount Number of four packets reconstructed from Audio parity.
+         * @param concealedPacketCount Number of four intervals produced with Opus PLC.
+         * @param eventSeq Native-assigned sequence shared with every event type.
+         * @return Whether the bounded Kotlin dispatcher accepted the event.
+         */
+        @Suppress("unused")
+        fun onAudioPcmBlock(
+            interleavedPcm: ShortArray,
+            firstPcmSampleIndex: Long,
+            recoveredPacketCount: Int,
+            concealedPacketCount: Int,
+            eventSeq: Long,
+        ): Boolean {
+            var malformed = false
+            var transferred = false
+            try {
+                if (!isOpusAudioReceiverConfigured() ||
+                    interleavedPcm.size != OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK ||
+                    firstPcmSampleIndex < 0 ||
+                    firstPcmSampleIndex % OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL != 0L ||
+                    recoveredPacketCount !in 0..AUDIO_PACKETS_PER_BLOCK ||
+                    concealedPacketCount !in 0..AUDIO_PACKETS_PER_BLOCK ||
+                    recoveredPacketCount + concealedPacketCount > AUDIO_PACKETS_PER_BLOCK
+                ) {
+                    malformed = true
+                    return false
+                }
+                if (isOwnerCloseStarted()) {
+                    return true
+                }
+                val accepted =
+                    submit(
+                        QuicTransportEvent.AudioPcmBlock(
+                            generation,
+                            eventSeq,
+                            interleavedPcm,
+                            firstPcmSampleIndex,
+                            recoveredPacketCount,
+                            concealedPacketCount,
+                        ),
+                    )
+                transferred = accepted
+                return accepted
+            } finally {
+                if (!transferred) {
+                    Arrays.fill(interleavedPcm, 0.toShort())
+                }
+                if (malformed) {
+                    onProtocolFailure()
+                }
+            }
         }
 
         /**
@@ -1047,6 +1169,7 @@ class NativeQuicTransport internal constructor(
         const val MAX_STREAM_SEND_BYTES = MAX_STREAM_CALLBACK_BYTES + 24
         const val RELIABLE_TOUCH_EDGE_FRAME_BYTES = 72
         const val TOUCH_MOVE_DATAGRAM_BYTES = 40
+        const val AUDIO_PACKETS_PER_BLOCK = 4
         const val MAX_VIDEO_FRAME_ID = 0x7fff_ffffL
         const val UNSIGNED_INT_MAX = 0xffff_ffffL
         const val MAX_IN_FLIGHT_SEND_COUNT = 32
@@ -1121,6 +1244,17 @@ class NativeQuicTransport internal constructor(
             codecConfigurationGeneration: Long,
             maximumVideoAccessUnitBytes: Int,
         ): Boolean
+
+        @JvmStatic
+        private external fun nativeConfigureOpusAudioReceiver(
+            handle: Long,
+            sessionWireId: Long,
+            completeDatagram: Int,
+            maximumPacketBytes: Int,
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativeResetOpusAudioReceiver(handle: Long): Boolean
 
         @JvmStatic
         private external fun nativeConfigureDirectInputSender(
@@ -1200,6 +1334,20 @@ class NativeQuicTransport internal constructor(
                     config.codecConfigurationGeneration,
                     config.maximumVideoAccessUnitBytes,
                 )
+
+            override fun configureOpusAudioReceiver(
+                handle: Long,
+                config: OpusAudioReceiveConfig,
+            ): Boolean =
+                nativeConfigureOpusAudioReceiver(
+                    handle,
+                    config.sessionWireId,
+                    config.completeDatagram,
+                    config.maximumPacketBytes,
+                )
+
+            override fun resetOpusAudioReceiver(handle: Long): Boolean =
+                nativeResetOpusAudioReceiver(handle)
 
             override fun configureDirectInputSender(
                 handle: Long,

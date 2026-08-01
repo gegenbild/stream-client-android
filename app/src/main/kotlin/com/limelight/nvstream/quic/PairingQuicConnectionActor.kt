@@ -955,7 +955,8 @@ class PairingQuicConnectionActor
             }
             if (
                 event is QuicTransportEvent.VideoAccessUnit ||
-                event is QuicTransportEvent.VideoRecoveryRequired
+                event is QuicTransportEvent.VideoRecoveryRequired ||
+                event is QuicTransportEvent.AudioPcmBlock
             ) {
                 if (!submitActor {
                         fail(PairingConnectionFailure.PROTOCOL_FAILED, null)
@@ -997,6 +998,10 @@ class PairingQuicConnectionActor
 
                     is QuicTransportEvent.VideoRecoveryRequired -> {
                         error("Video recovery event passed the Pairing profile guard")
+                    }
+
+                    is QuicTransportEvent.AudioPcmBlock -> {
+                        error("Audio event passed the Pairing profile guard")
                     }
                 }
             if (!submitActor {

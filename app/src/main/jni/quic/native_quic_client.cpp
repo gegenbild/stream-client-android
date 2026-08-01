@@ -38,6 +38,7 @@
 #include <moonlight/protocol/input.h>
 #include <moonlight/protocol/wire.h>
 
+#include "native_quic_audio_receiver.h"
 #include "native_quic_security.h"
 #include "native_quic_send_budget.h"
 #include "native_quic_video_reassembler.h"
@@ -147,6 +148,8 @@ struct callback_methods_t {
                                  ///< long, long)`.
   jmethodID
       video_recovery_required{}; ///< `onVideoRecoveryRequired(int, long)`.
+  jmethodID audio_pcm_block{};   ///< `onAudioPcmBlock(short[], long, int, int,
+                                 ///< long)`.
   jmethodID send_complete{};     ///< `onStream0SendComplete(long, int, long)`.
   jmethodID closed{};            ///< `onClosed(int, long, long)`.
 };
@@ -321,6 +324,63 @@ private:
   JNIEnv *env_{};          ///< Environment owning the local reference.
   jbyteArray array_{};     ///< Adopted local array.
   bool erase_bytes_{true}; ///< Whether the Java storage remains native-owned.
+};
+
+/**
+ * @brief Own one local JNI short-array reference and conditionally erase its
+ * storage.
+ */
+class scoped_jshort_array_t {
+public:
+  /**
+   * @brief Adopt one local short-array reference.
+   *
+   * @param env Current JNI environment.
+   * @param array Local array reference to erase and delete.
+   */
+  scoped_jshort_array_t(JNIEnv *env, jshortArray array) noexcept
+      : env_{env}, array_{array} {}
+
+  /**
+   * @brief Transfer sample ownership to Java while retaining local-reference
+   * cleanup.
+   */
+  void relinquish_values() noexcept { erase_values_ = false; }
+
+  /**
+   * @brief Conditionally clear Java sample storage, then release its reference.
+   */
+  ~scoped_jshort_array_t() {
+    if (!env_ || !array_) {
+      return;
+    }
+    if (env_->ExceptionCheck()) {
+      env_->ExceptionClear();
+    }
+    if (erase_values_) {
+      const jsize length = env_->GetArrayLength(array_);
+      static constexpr std::array<jshort, 128> zeros{};
+      for (jsize offset = 0; offset < length;) {
+        const jsize chunk =
+            std::min<jsize>(length - offset, static_cast<jsize>(zeros.size()));
+        env_->SetShortArrayRegion(array_, offset, chunk, zeros.data());
+        if (env_->ExceptionCheck()) {
+          env_->ExceptionClear();
+          break;
+        }
+        offset += chunk;
+      }
+    }
+    env_->DeleteLocalRef(array_);
+  }
+
+  scoped_jshort_array_t(const scoped_jshort_array_t &) = delete;
+  scoped_jshort_array_t &operator=(const scoped_jshort_array_t &) = delete;
+
+private:
+  JNIEnv *env_{};           ///< Environment owning the local reference.
+  jshortArray array_{};     ///< Adopted local array.
+  bool erase_values_{true}; ///< Whether Java owns the decoded sample values.
 };
 
 /**
@@ -857,6 +917,74 @@ public:
       return false;
     }
     video_receiver_ = std::move(receiver);
+    return true;
+  }
+
+  /**
+   * @brief Atomically install one fixed-profile Opus Audio receiver.
+   *
+   * @param session_wire_id Exact nonzero Stream Session wire identifier.
+   * @param complete_datagram Exact selected complete-DATAGRAM limit.
+   * @param maximum_packet_bytes Exact selected meaningful Opus packet ceiling.
+   * @return Whether the receiver became active exactly once after promotion.
+   */
+  bool
+  configure_opus_audio_receiver(std::uint32_t session_wire_id,
+                                std::uint16_t complete_datagram,
+                                std::uint16_t maximum_packet_bytes) noexcept {
+    std::unique_ptr<audio_receiver_t> receiver;
+    try {
+      receiver = audio_receiver_t::create(
+          {
+              .context =
+                  {
+                      .session_wire_id = session_wire_id,
+                      .complete_datagram_limit = complete_datagram,
+                      .maximum_packet_bytes = maximum_packet_bytes,
+                      .enabled_channels =
+                          MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_DATA |
+                          MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_PARITY,
+                  },
+          },
+          [this](const decoded_audio_block_view_t &block) noexcept {
+            return dispatch_audio_pcm_block(block);
+          });
+    } catch (...) {
+      return false;
+    }
+    if (!receiver) {
+      return false;
+    }
+
+    std::lock_guard audio_lg{audio_lock_};
+    std::lock_guard state_lg{state_lock_};
+    if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
+        cleanup_started_ || close_requested_) {
+      return false;
+    }
+    if (audio_receiver_) {
+      return false;
+    }
+    audio_receiver_ = std::move(receiver);
+    return true;
+  }
+
+  /**
+   * @brief Drop retained Audio shards and reset the configured Opus decoder.
+   *
+   * @return Whether a live configured receiver was reset.
+   */
+  bool reset_opus_audio_receiver() noexcept {
+    std::lock_guard audio_lg{audio_lock_};
+    std::lock_guard state_lg{state_lock_};
+    if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
+        cleanup_started_ || close_requested_) {
+      return false;
+    }
+    if (!audio_receiver_) {
+      return false;
+    }
+    audio_receiver_->reset();
     return true;
   }
 
@@ -1720,6 +1848,62 @@ private:
   }
 
   /**
+   * @brief Dispatch one exact fixed-profile decoded Opus Audio block.
+   *
+   * @param block Borrowed native PCM and its ordered recovery metadata.
+   * @return Whether the bounded CallbackProxy accepted Java ownership.
+   */
+  bool
+  dispatch_audio_pcm_block(const decoded_audio_block_view_t &block) noexcept {
+    scoped_jni_env_t scope{vm_};
+    JNIEnv *const env = scope.get();
+    if (!env ||
+        block.interleaved_samples.size() != AUDIO_PCM_VALUES_PER_BLOCK ||
+        block.first_pcm_sample_index >
+            static_cast<std::uint64_t>(std::numeric_limits<jlong>::max())) {
+      return false;
+    }
+
+    jshortArray array =
+        env->NewShortArray(static_cast<jsize>(AUDIO_PCM_VALUES_PER_BLOCK));
+    if (!array || env->ExceptionCheck()) {
+      env->ExceptionClear();
+      env->DeleteLocalRef(array);
+      return false;
+    }
+    scoped_jshort_array_t array_guard{env, array};
+    env->SetShortArrayRegion(
+        array, 0, static_cast<jsize>(AUDIO_PCM_VALUES_PER_BLOCK),
+        reinterpret_cast<const jshort *>(block.interleaved_samples.data()));
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return false;
+    }
+
+    bool accepted = false;
+    {
+      std::lock_guard<std::recursive_mutex> callback_lg{callback_lock_};
+      if (!closed_dispatched_) {
+        const jlong sequence = next_event_sequence_++;
+        accepted = env->CallBooleanMethod(
+                       callback_, methods_.audio_pcm_block, array,
+                       static_cast<jlong>(block.first_pcm_sample_index),
+                       static_cast<jint>(block.recovered_packet_count),
+                       static_cast<jint>(block.concealed_packet_count),
+                       sequence) == JNI_TRUE;
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          accepted = false;
+        }
+      }
+    }
+    if (accepted) {
+      array_guard.relinquish_values();
+    }
+    return accepted;
+  }
+
+  /**
    * @brief Dispatch one coalesced bounded-reassembly recovery request.
    *
    * @param reason Stable reason supplied by the two-frame receiver.
@@ -1943,51 +2127,92 @@ private:
       return;
     }
 
-    video_reassembly_result_t result;
-    {
-      std::lock_guard video_lg{video_lock_};
-      if (!video_receiver_) {
-        result.status = video_reassembly_status_e::protocol_failure;
-      } else {
-        result = video_receiver_->consume(std::span<const std::uint8_t>{
-            buffer->Buffer,
-            buffer->Length,
-        });
+    const auto payload = std::span<const std::uint8_t>{
+        buffer->Buffer,
+        buffer->Length,
+    };
+    switch (
+        static_cast<MoonlightProtocolV1DatagramChannel>(buffer->Buffer[0])) {
+    case MOONLIGHT_PROTOCOL_V1_CHANNEL_VIDEO_DATA:
+    case MOONLIGHT_PROTOCOL_V1_CHANNEL_VIDEO_PARITY: {
+      video_reassembly_result_t result;
+      {
+        std::lock_guard video_lg{video_lock_};
+        if (!video_receiver_) {
+          result.status = video_reassembly_status_e::protocol_failure;
+        } else {
+          result = video_receiver_->consume(payload);
+        }
+      }
+
+      switch (result.status) {
+      case video_reassembly_status_e::accepted:
+      case video_reassembly_status_e::dropped:
+        return;
+      case video_reassembly_status_e::access_unit_ready: {
+        bool accepted = result.access_unit_count != 0 &&
+                        result.access_unit_count <= result.access_units.size();
+        for (std::size_t index = 0; index < result.access_unit_count &&
+                                    index < result.access_units.size();
+             ++index) {
+          if (accepted &&
+              !dispatch_video_access_unit(result.access_units[index])) {
+            accepted = false;
+          }
+          secure_erase(result.access_units[index].bytes);
+        }
+        if (!accepted) {
+          begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
+        }
+        return;
+      }
+      case video_reassembly_status_e::recovery_required:
+        if (!dispatch_video_recovery_required(result.recovery_reason)) {
+          begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
+        }
+        return;
+      case video_reassembly_status_e::protocol_failure:
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+        return;
+      case video_reassembly_status_e::resource_failure:
+      default:
+        begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_RESOURCE_LIMIT);
+        return;
       }
     }
 
-    switch (result.status) {
-    case video_reassembly_status_e::accepted:
-    case video_reassembly_status_e::dropped:
-      return;
-    case video_reassembly_status_e::access_unit_ready: {
-      bool accepted = result.access_unit_count != 0 &&
-                      result.access_unit_count <= result.access_units.size();
-      for (std::size_t index = 0; index < result.access_unit_count &&
-                                  index < result.access_units.size();
-           ++index) {
-        if (accepted &&
-            !dispatch_video_access_unit(result.access_units[index])) {
-          accepted = false;
+    case MOONLIGHT_PROTOCOL_V1_CHANNEL_AUDIO_DATA:
+    case MOONLIGHT_PROTOCOL_V1_CHANNEL_AUDIO_PARITY: {
+      audio_receive_result_t result;
+      {
+        std::lock_guard audio_lg{audio_lock_};
+        if (!audio_receiver_) {
+          result.status = audio_receive_status_e::protocol_failure;
+        } else {
+          result = audio_receiver_->consume(payload);
         }
-        secure_erase(result.access_units[index].bytes);
       }
-      if (!accepted) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
+
+      switch (result.status) {
+      case audio_receive_status_e::accepted:
+      case audio_receive_status_e::dropped:
+      case audio_receive_status_e::pcm_emitted:
+        return;
+      case audio_receive_status_e::protocol_failure:
+      case audio_receive_status_e::codec_failure:
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+        return;
+      case audio_receive_status_e::invalid_argument:
+      case audio_receive_status_e::output_rejected:
+      case audio_receive_status_e::resource_failure:
+      default:
+        begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_RESOURCE_LIMIT);
+        return;
       }
-      return;
     }
-    case video_reassembly_status_e::recovery_required:
-      if (!dispatch_video_recovery_required(result.recovery_reason)) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
-      }
-      return;
-    case video_reassembly_status_e::protocol_failure:
-      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      return;
-    case video_reassembly_status_e::resource_failure:
+
     default:
-      begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_RESOURCE_LIMIT);
+      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
       return;
     }
   }
@@ -2496,6 +2721,8 @@ private:
       send_lock_; ///< Serializes stream creation, FIN, and send submission.
   std::mutex video_lock_; ///< Serializes receiver configuration and DATAGRAM
                           ///< reassembly.
+  std::mutex audio_lock_; ///< Serializes Audio configuration, reset, decoding,
+                          ///< and PCM publication.
   std::recursive_mutex
       callback_lock_; ///< Serializes all Java event types, including reentry.
   phase_e phase_{phase_e::created}; ///< Current lifecycle phase.
@@ -2532,10 +2759,12 @@ private:
       MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES,
   }; ///< Independent coalescible MOVE ownership protected by `state_lock_`.
   std::unique_ptr<video_reassembler_t>
-      video_receiver_;     ///< Exact once-configured initial-profile receiver.
-  bool released_{};        ///< Java-owner lease was dropped.
-  bool close_requested_{}; ///< Any local or peer close was observed.
-  bool shutdown_sent_{};   ///< `ConnectionShutdown` was invoked.
+      video_receiver_; ///< Exact once-configured initial-profile receiver.
+  std::unique_ptr<audio_receiver_t>
+      audio_receiver_; ///< Exact once-configured fixed-profile Opus receiver.
+  bool released_{};    ///< Java-owner lease was dropped.
+  bool close_requested_{};     ///< Any local or peer close was observed.
+  bool shutdown_sent_{};       ///< `ConnectionShutdown` was invoked.
   bool start_call_returned_{}; ///< `ConnectionStart` can no longer race close.
   bool start_accepted_{};      ///< `ConnectionStart` accepted the asynchronous
                                ///< attempt.
@@ -2709,6 +2938,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
       env->GetMethodID(callback_class, "onStream0Data", "(J[BZZJ)Z"),
       env->GetMethodID(callback_class, "onVideoAccessUnit", "([BZJJJ)Z"),
       env->GetMethodID(callback_class, "onVideoRecoveryRequired", "(IJ)Z"),
+      env->GetMethodID(callback_class, "onAudioPcmBlock", "([SJIIJ)Z"),
       env->GetMethodID(callback_class, "onStream0SendComplete", "(JIJ)Z"),
       env->GetMethodID(callback_class, "onClosed", "(IJJ)Z"),
   };
@@ -2716,7 +2946,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
   if (env->ExceptionCheck() || !methods.verify_certificate ||
       !methods.handshake || !methods.stream_data ||
       !methods.video_access_unit || !methods.video_recovery_required ||
-      !methods.send_complete || !methods.closed) {
+      !methods.audio_pcm_block || !methods.send_complete || !methods.closed) {
     return 0;
   }
 
@@ -2915,6 +3145,64 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeConfigureH2
                      static_cast<std::uint32_t>(maximum_access_unit_bytes))
              ? JNI_TRUE
              : JNI_FALSE;
+}
+
+/**
+ * @brief Install one fixed-profile Opus Audio DATAGRAM receiver.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param session_wire_id Exact nonzero unsigned Stream Session wire identifier.
+ * @param complete_datagram Exact selected complete-DATAGRAM limit.
+ * @param maximum_packet_bytes Exact selected meaningful Opus packet ceiling.
+ * @return Whether the receiver became active exactly once after promotion.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeConfigureOpusAudioReceiver(
+    JNIEnv *env, jclass clazz, jlong handle, jlong session_wire_id,
+    jint complete_datagram, jint maximum_packet_bytes) {
+  (void)env;
+  (void)clazz;
+  using namespace artemis::quic;
+  constexpr jlong MAX_UNSIGNED_INT =
+      static_cast<jlong>(std::numeric_limits<std::uint32_t>::max());
+  if (session_wire_id <= 0 || session_wire_id > MAX_UNSIGNED_INT ||
+      complete_datagram <= 0 ||
+      complete_datagram >
+          static_cast<jint>(std::numeric_limits<std::uint16_t>::max()) ||
+      maximum_packet_bytes <= 0 ||
+      maximum_packet_bytes >
+          static_cast<jint>(MOONLIGHT_PROTOCOL_V1_AUDIO_PACKET_MAX)) {
+    return JNI_FALSE;
+  }
+
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  return connection && connection->configure_opus_audio_receiver(
+                           static_cast<std::uint32_t>(session_wire_id),
+                           static_cast<std::uint16_t>(complete_datagram),
+                           static_cast<std::uint16_t>(maximum_packet_bytes))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+/**
+ * @brief Reset retained Audio shards and the configured Opus decoder.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @return Whether a live configured receiver was reset.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeResetOpusAudioReceiver(
+    JNIEnv *env, jclass clazz, jlong handle) {
+  (void)env;
+  (void)clazz;
+  using namespace artemis::quic;
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  return connection && connection->reset_opus_audio_receiver() ? JNI_TRUE
+                                                               : JNI_FALSE;
 }
 
 /**

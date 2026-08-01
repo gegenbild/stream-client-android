@@ -7,6 +7,8 @@ import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.transport.DirectInputSendConfig
 import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
+import com.limelight.nvstream.quic.transport.OpusAudioReceiveConfig
+import com.limelight.nvstream.quic.transport.OpusAudioReceiveLimits
 import com.limelight.nvstream.quic.transport.QuicNativeStatus
 import com.limelight.nvstream.quic.transport.QuicTransport
 import com.limelight.nvstream.quic.transport.QuicTransportConfig
@@ -85,7 +87,7 @@ class StreamingQuicConnectionActorTest {
                     "Sunshine test".toByteArray(),
                     "2026.7.30".toByteArray(),
                     47989,
-                    0x3f,
+                    0x7f,
                     8,
                     5,
                     0x3f,
@@ -325,14 +327,20 @@ class StreamingQuicConnectionActorTest {
                     DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
                 )
             val sendCountAtVideoConfiguration = AtomicInteger(-1)
+            val sendCountAtAudioConfiguration = AtomicInteger(-1)
             fixture.transport.configureVideoAction = {
                 sendCountAtVideoConfiguration.set(fixture.transport.sends.size)
+            }
+            fixture.transport.configureAudioAction = {
+                sendCountAtAudioConfiguration.set(fixture.transport.sends.size)
             }
             assertEquals(4L, fixture.actor.sendSessionReadyRequest(ready))
             assertNull(fixture.actor.sendSessionReadyRequest(ready))
             assertTrue(waitUntil { fixture.transport.sends.size == 3 })
             assertEquals(1, fixture.transport.videoConfigureCalls.get())
+            assertEquals(1, fixture.transport.audioConfigureCalls.get())
             assertEquals(2, sendCountAtVideoConfiguration.get())
+            assertEquals(2, sendCountAtAudioConfiguration.get())
             val configuredVideo = requireNotNull(fixture.transport.configuredVideo.get())
             assertEquals(response.sessionWireId, configuredVideo.sessionWireId)
             assertEquals(response.mediaEpoch, configuredVideo.mediaEpoch)
@@ -346,6 +354,10 @@ class StreamingQuicConnectionActorTest {
                 response.video.codecConfigurationGeneration,
                 configuredVideo.codecConfigurationGeneration,
             )
+            val configuredAudio = requireNotNull(fixture.transport.configuredAudio.get())
+            assertEquals(response.sessionWireId, configuredAudio.sessionWireId)
+            assertEquals(ready.completeDatagram, configuredAudio.completeDatagram)
+            assertEquals(958, configuredAudio.maximumPacketBytes)
             assertEquals(1, fixture.controlCodec.sessionReadyRequestCalls.get())
             assertTrue(fixture.controlCodec.sessionReadyRequests.single() === ready)
 
@@ -546,39 +558,44 @@ class StreamingQuicConnectionActorTest {
     }
 
     /**
-     * Verifies a Host that omitted the atomic direct-input capability cannot activate input after
-     * SESSION_READY, even when the Client advertised it.
+     * Verifies a Host that omitted the atomic direct-input capability still starts a video/audio
+     * session while leaving touch unavailable.
      */
     @Test
-    fun sessionReadyFailsClosedWithoutHostDirectInputCapability() {
+    fun sessionReadySucceedsWithoutHostDirectInputCapability() {
         val fixture =
             Fixture(
-                hostCapabilityBits = 0x3fL and (1L shl 1).inv(),
+                hostCapabilityBits = 0x7fL and (1L shl 1).inv(),
             )
         try {
-            fixture.advanceToSessionReadyResponse()
+            val ready = fixture.advanceToSessionReadyResponse()
             fixture.emitNextDirectControlFrame(
                 controlResponseFrame(0x0321, 4, ByteArray(0)),
             )
 
-            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertTrue(waitUntil { fixture.sessionReadySuccesses.size == 1 })
+            assertNull(fixture.failed.get())
             assertEquals(
-                StreamingConnectionFailure.PROTOCOL_FAILED,
-                requireNotNull(fixture.failed.get()).reason,
+                DirectDisplayInputSubmitResult.NOT_READY,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.DOWN),
+                ),
             )
             assertEquals(0, fixture.transport.inputConfigureCalls.get())
-            assertTrue(fixture.sessionReadySuccesses.isEmpty())
+            assertEquals(
+                ready.sessionWireId,
+                fixture.transport.configuredAudio.get()?.sessionWireId,
+            )
         } finally {
             fixture.close()
         }
     }
 
     /**
-     * Verifies durable authorization must include SEND_INPUT at SESSION_READY and that missing
-     * permission fails before native sender configuration.
+     * Verifies missing durable SEND_INPUT authorization disables input without blocking media.
      */
     @Test
-    fun sessionReadyFailsClosedWithoutSendInputAuthorization() {
+    fun sessionReadySucceedsWithoutSendInputAuthorization() {
         val fixture =
             Fixture(
                 observedAcl =
@@ -590,13 +607,15 @@ class StreamingQuicConnectionActorTest {
                 controlResponseFrame(0x0321, 4, ByteArray(0)),
             )
 
-            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertTrue(waitUntil { fixture.sessionReadySuccesses.size == 1 })
+            assertNull(fixture.failed.get())
             assertEquals(
-                StreamingConnectionFailure.PROTOCOL_FAILED,
-                requireNotNull(fixture.failed.get()).reason,
+                DirectDisplayInputSubmitResult.NOT_READY,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.DOWN),
+                ),
             )
             assertEquals(0, fixture.transport.inputConfigureCalls.get())
-            assertTrue(fixture.sessionReadySuccesses.isEmpty())
         } finally {
             fixture.close()
         }
@@ -1017,6 +1036,303 @@ class StreamingQuicConnectionActorTest {
     }
 
     /**
+     * Verifies negotiated fixed Audio keeps only the two newest pre-success PCM blocks, publishes
+     * them after SESSION_READY in timeline order, and overwrites every transferred buffer.
+     */
+    @Test
+    fun audioPcmBlocksUseBoundedNewestQueueUntilSessionReadySuccess() {
+        val fixture = Fixture()
+        try {
+            fixture.advanceToSessionReadyResponse()
+            assertEquals(1, fixture.transport.audioConfigureCalls.get())
+
+            for (blockIndex in 0..2) {
+                fixture.transport.emitAudioPcmBlock(
+                    ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) {
+                        (blockIndex + 1).toShort()
+                    },
+                    firstPcmSampleIndex =
+                        blockIndex.toLong() *
+                            OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL,
+                    recoveredPacketCount = blockIndex,
+                    concealedPacketCount = 2 - blockIndex,
+                )
+                fixture.awaitActor()
+            }
+
+            assertTrue(fixture.audioPcmBlocks.isEmpty())
+            assertTrue(
+                fixture.transport.emittedAudioPcmReferences[0]
+                    .all { it == 0.toShort() },
+            )
+            assertTrue(
+                fixture.transport.emittedAudioPcmReferences
+                    .subList(1, 3)
+                    .all { pcm -> pcm.any { it != 0.toShort() } },
+            )
+
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0321, 4, ByteArray(0)),
+            )
+
+            assertTrue(waitUntil { fixture.audioPcmBlocks.size == 2 })
+            assertEquals(
+                listOf(
+                    OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL.toLong(),
+                    2L * OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL,
+                ),
+                fixture.audioPcmBlocks.map { it.firstPcmSampleIndex },
+            )
+            assertEquals(
+                listOf(1, 2),
+                fixture.audioPcmBlocks.map { it.recoveredPacketCount },
+            )
+            assertEquals(
+                listOf(1, 0),
+                fixture.audioPcmBlocks.map { it.concealedPacketCount },
+            )
+            assertTrue(
+                fixture.audioPcmBlockValues[0].all { it == 2.toShort() } &&
+                    fixture.audioPcmBlockValues[1].all { it == 3.toShort() },
+            )
+            val readyIndex = fixture.events.indexOf(fixture.sessionReadySuccesses.single())
+            val firstAudioIndex = fixture.events.indexOf(fixture.audioPcmBlocks.first())
+            assertTrue(readyIndex in 0 until firstAudioIndex)
+            assertTrue(
+                fixture.transport.emittedAudioPcmReferences
+                    .all { pcm -> pcm.all { it == 0.toShort() } },
+            )
+            assertTrue(
+                fixture.audioPcmBlocks
+                    .all { event ->
+                        event.copyInterleavedPcm().all { it == 0.toShort() }
+                    },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies an actor-thread Audio burst keeps the oldest consumable block and newest queued
+     * block, clears every displaced PCM owner, and preserves an intervening Control publication.
+     */
+    @Test
+    fun audioTransferBurstUsesTwoSlotsWithoutFailingStream() {
+        val fixture = Fixture()
+        val releaseActor = java.util.concurrent.CountDownLatch(1)
+        try {
+            fixture.becomeDirectStreaming()
+            val actorBlocked = java.util.concurrent.CountDownLatch(1)
+            actorExecutor(fixture.actor).execute {
+                actorBlocked.countDown()
+                releaseActor.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(actorBlocked.await(5, TimeUnit.SECONDS))
+
+            for (blockIndex in 0..1) {
+                fixture.transport.emitAudioPcmBlock(
+                    ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) {
+                        (blockIndex + 1).toShort()
+                    },
+                    firstPcmSampleIndex =
+                        blockIndex.toLong() *
+                            OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL,
+                    recoveredPacketCount = blockIndex,
+                    concealedPacketCount = 0,
+                )
+            }
+            fixture.emitNextDirectControlFrame(pingRequestFrame(1, byteArrayOf(7)))
+            for (blockIndex in 2..9) {
+                fixture.transport.emitAudioPcmBlock(
+                    ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) {
+                        (blockIndex + 1).toShort()
+                    },
+                    firstPcmSampleIndex =
+                        blockIndex.toLong() *
+                            OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL,
+                    recoveredPacketCount = blockIndex,
+                    concealedPacketCount = 0,
+                )
+            }
+
+            assertTrue(
+                fixture.transport.emittedAudioPcmReferences[0].any {
+                    it != 0.toShort()
+                },
+            )
+            assertTrue(
+                fixture.transport.emittedAudioPcmReferences
+                    .subList(1, 9)
+                    .all { pcm -> pcm.all { it == 0.toShort() } },
+            )
+            assertTrue(
+                fixture.transport.emittedAudioPcmReferences[9].any {
+                    it != 0.toShort()
+                },
+            )
+            assertNull(fixture.failed.get())
+
+            releaseActor.countDown()
+            assertTrue(
+                waitUntil {
+                    fixture.audioPcmBlocks.size == 2 &&
+                        fixture.hostPingRequests.size == 1
+                },
+            )
+            assertEquals(
+                listOf(
+                    0L,
+                    9L * OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL,
+                ),
+                fixture.audioPcmBlocks.map { it.firstPcmSampleIndex },
+            )
+            assertEquals(
+                listOf(1.toShort(), 10.toShort()),
+                fixture.audioPcmBlockValues.map { it[0] },
+            )
+            val firstAudioIndex = fixture.events.indexOf(fixture.audioPcmBlocks.first())
+            val pingIndex = fixture.events.indexOf(fixture.hostPingRequests.single())
+            val newestAudioIndex = fixture.events.indexOf(fixture.audioPcmBlocks.last())
+            assertTrue(firstAudioIndex in 0 until pingIndex)
+            assertTrue(pingIndex in (firstAudioIndex + 1) until newestAudioIndex)
+            assertTrue(
+                fixture.transport.emittedAudioPcmReferences.all { pcm ->
+                    pcm.all { it == 0.toShort() }
+                },
+            )
+            assertNull(fixture.failed.get())
+            assertNull(fixture.actorFatalFailure.get())
+        } finally {
+            releaseActor.countDown()
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies caller termination overwrites both queued Audio transfer slots before either can be
+     * published, including the newest block retained after burst coalescing.
+     */
+    @Test
+    fun closeClearsQueuedAudioTransferSlots() {
+        val fixture = Fixture()
+        val releaseActor = java.util.concurrent.CountDownLatch(1)
+        try {
+            fixture.becomeDirectStreaming()
+            val actorBlocked = java.util.concurrent.CountDownLatch(1)
+            actorExecutor(fixture.actor).execute {
+                actorBlocked.countDown()
+                releaseActor.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(actorBlocked.await(5, TimeUnit.SECONDS))
+
+            for (blockIndex in 0..5) {
+                fixture.transport.emitAudioPcmBlock(
+                    ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) {
+                        (blockIndex + 1).toShort()
+                    },
+                    firstPcmSampleIndex =
+                        blockIndex.toLong() *
+                            OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL,
+                    recoveredPacketCount = 0,
+                    concealedPacketCount = 0,
+                )
+            }
+            fixture.actor.close()
+            releaseActor.countDown()
+
+            assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
+            assertTrue(
+                fixture.transport.emittedAudioPcmReferences.all { pcm ->
+                    pcm.all { it == 0.toShort() }
+                },
+            )
+            assertTrue(fixture.audioPcmBlocks.isEmpty())
+            assertNull(fixture.failed.get())
+            assertNull(fixture.actorFatalFailure.get())
+        } finally {
+            releaseActor.countDown()
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies Audio is negotiated independently: a one-sided Audio advertisement preserves a
+     * usable video-only session and never creates an Opus receiver.
+     */
+    @Test
+    fun oneSidedAudioCapabilitySucceedsVideoOnly() {
+        val fixture =
+            Fixture(
+                hostCapabilityBits =
+                    0x7fL and
+                        StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM.inv(),
+            )
+        try {
+            fixture.becomeDirectStreaming()
+
+            assertEquals(1, fixture.transport.videoConfigureCalls.get())
+            assertEquals(0, fixture.transport.audioConfigureCalls.get())
+            assertEquals(1, fixture.transport.inputConfigureCalls.get())
+            assertEquals(
+                0L,
+                requireNotNull(fixture.ready.get()).negotiatedCapabilityBits and
+                    StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies Opus receiver rejection fails before the SESSION_READY frame reaches the wire.
+     */
+    @Test
+    fun sessionReadyFailsClosedWhenAudioReceiverCannotBeConfigured() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeReady()
+            val response = startSessionResponse(correlationId = 3)
+            fixture.controlCodec.startSessionResponse = response
+            assertEquals(3L, fixture.actor.sendStartSessionRequest(startSessionRequest()))
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0320, 3, byteArrayOf(9)),
+            )
+            assertTrue(waitUntil { fixture.startSessionSuccesses.size == 1 })
+
+            fixture.transport.acceptAudioConfiguration.set(false)
+            val ready =
+                SessionReadyRequest(
+                    response.copySessionId(),
+                    response.sessionWireId,
+                    response.mediaEpoch,
+                    1_000,
+                    960,
+                    DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
+                )
+            assertEquals(4L, fixture.actor.sendSessionReadyRequest(ready))
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(1, fixture.transport.videoConfigureCalls.get())
+            assertEquals(1, fixture.transport.audioConfigureCalls.get())
+            assertEquals(2, fixture.transport.sends.size)
+            assertEquals(0, fixture.transport.inputConfigureCalls.get())
+            val configuredAudio = requireNotNull(fixture.transport.configuredAudio.get())
+            assertEquals(response.sessionWireId, configuredAudio.sessionWireId)
+            assertEquals(ready.completeDatagram, configuredAudio.completeDatagram)
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
      * Verifies a native receiver rejection prevents SESSION_READY from reaching the wire and
      * fail-closes the actor.
      */
@@ -1163,6 +1479,15 @@ class StreamingQuicConnectionActorTest {
             val pendingVideoBytes =
                 fixture.transport.emittedVideoByteReferences.last()
             assertTrue(pendingVideoBytes.any { it != 0.toByte() })
+            fixture.transport.emitAudioPcmBlock(
+                ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 7 },
+                firstPcmSampleIndex = 0,
+                recoveredPacketCount = 0,
+                concealedPacketCount = 0,
+            )
+            fixture.awaitActor()
+            val pendingAudioPcm = fixture.transport.emittedAudioPcmReferences.single()
+            assertTrue(pendingAudioPcm.any { it != 0.toShort() })
             val readyError =
                 controlFrame(
                     messageType = 0x0321,
@@ -1178,6 +1503,8 @@ class StreamingQuicConnectionActorTest {
 
             assertTrue(waitUntil { fixture.sessionReadyFailures.size == 1 })
             assertTrue(pendingVideoBytes.all { it == 0.toByte() })
+            assertTrue(pendingAudioPcm.all { it == 0.toShort() })
+            assertEquals(1, fixture.transport.audioResetCalls.get())
             assertEquals(
                 ProtocolV1FailureStatus.CONFLICT,
                 fixture.sessionReadyFailures.single().status,
@@ -1206,6 +1533,7 @@ class StreamingQuicConnectionActorTest {
             assertEquals(6L, fixture.actor.sendSessionReadyRequest(exactRetry))
             assertTrue(waitUntil { fixture.transport.sends.size == 5 })
             assertEquals(1, fixture.transport.videoConfigureCalls.get())
+            assertEquals(1, fixture.transport.audioConfigureCalls.get())
             assertTrue(fixture.controlCodec.sessionReadyRequests.last() === exactRetry)
             assertNull(fixture.failed.get())
         } finally {
@@ -1436,7 +1764,7 @@ class StreamingQuicConnectionActorTest {
                     "Impostor".toByteArray(),
                     "2026.7.30".toByteArray(),
                     47989,
-                    0x3f,
+                    0x7f,
                     8,
                     5,
                     0x3f,
@@ -3029,8 +3357,8 @@ class StreamingQuicConnectionActorTest {
         timeoutMillis: Long = 1_000,
         connectionTimeoutMillis: Long = 1_000,
         actorQueueCapacity: Int = 32,
-        clientCapabilityBits: Long = 0x3f,
-        hostCapabilityBits: Long = 0x3f,
+        clientCapabilityBits: Long = 0x7f,
+        hostCapabilityBits: Long = 0x7f,
         observedAcl: Long = 0x7f,
     ) {
         val hostId = ByteArray(16) { (it + 1).toByte() }
@@ -3084,6 +3412,9 @@ class StreamingQuicConnectionActorTest {
         val videoAccessUnits =
             CopyOnWriteArrayList<StreamingConnectionEvent.VideoAccessUnit>()
         val videoAccessUnitBytes = CopyOnWriteArrayList<ByteArray>()
+        val audioPcmBlocks =
+            CopyOnWriteArrayList<StreamingConnectionEvent.AudioPcmBlock>()
+        val audioPcmBlockValues = CopyOnWriteArrayList<ShortArray>()
         val hostPingRequests = CopyOnWriteArrayList<StreamingConnectionEvent.HostPingRequest>()
         val events = CopyOnWriteArrayList<StreamingConnectionEvent>()
         val actorFatalFailure = AtomicReference<Throwable?>()
@@ -3131,6 +3462,10 @@ class StreamingQuicConnectionActorTest {
                         is StreamingConnectionEvent.VideoAccessUnit -> {
                             videoAccessUnitBytes.add(it.copyAccessUnit())
                             videoAccessUnits.add(it)
+                        }
+                        is StreamingConnectionEvent.AudioPcmBlock -> {
+                            audioPcmBlockValues.add(it.copyInterleavedPcm())
+                            audioPcmBlocks.add(it)
                         }
                         is StreamingConnectionEvent.HostPingRequest -> hostPingRequests.add(it)
                         is StreamingConnectionEvent.Closed -> closed.set(it)
@@ -3238,6 +3573,12 @@ class StreamingQuicConnectionActorTest {
             nextDirectControlOffset += frame.size
         }
 
+        fun awaitActor() {
+            val barrier = java.util.concurrent.CountDownLatch(1)
+            actorExecutor(actor).execute { barrier.countDown() }
+            assertTrue(barrier.await(5, TimeUnit.SECONDS))
+        }
+
         fun setReadyAction(action: () -> Unit) {
             check(ready.get() == null) {
                 "READY action must be installed before admission completes"
@@ -3267,6 +3608,9 @@ class StreamingQuicConnectionActorTest {
         val promoteCalls = AtomicInteger()
         val videoConfigureCalls = AtomicInteger()
         val configuredVideo = AtomicReference<H264VideoReceiveConfig?>()
+        val audioConfigureCalls = AtomicInteger()
+        val audioResetCalls = AtomicInteger()
+        val configuredAudio = AtomicReference<OpusAudioReceiveConfig?>()
         val inputConfigureCalls = AtomicInteger()
         val configuredInput = AtomicReference<DirectInputSendConfig?>()
         val reliableInputFrames = CopyOnWriteArrayList<ByteArray>()
@@ -3274,16 +3618,20 @@ class StreamingQuicConnectionActorTest {
         val reliableInputReferences = CopyOnWriteArrayList<ByteArray>()
         val inputDatagramReferences = CopyOnWriteArrayList<ByteArray>()
         val emittedVideoByteReferences = CopyOnWriteArrayList<ByteArray>()
+        val emittedAudioPcmReferences = CopyOnWriteArrayList<ShortArray>()
         val lastSend = AtomicReference<ByteArray?>()
         val sends = CopyOnWriteArrayList<Send>()
         val lastCloseCode = AtomicReference<Long?>()
         var startAction: (() -> Unit)? = null
         var sendAction: (() -> Unit)? = null
         var configureVideoAction: (() -> Unit)? = null
+        var configureAudioAction: (() -> Unit)? = null
         var sendFailure: Throwable? = null
         var closeFailure: Throwable? = null
         val acceptSends = AtomicBoolean(true)
         val acceptVideoConfiguration = AtomicBoolean(true)
+        val acceptAudioConfiguration = AtomicBoolean(true)
+        val acceptAudioReset = AtomicBoolean(true)
         val acceptInputConfiguration = AtomicBoolean(true)
         val acceptReliableInput = AtomicBoolean(true)
         val acceptInputDatagram = AtomicBoolean(true)
@@ -3321,6 +3669,18 @@ class StreamingQuicConnectionActorTest {
             videoConfigureCalls.incrementAndGet()
             configuredVideo.set(config)
             return acceptVideoConfiguration.get()
+        }
+
+        override fun configureOpusAudioReceiver(config: OpusAudioReceiveConfig): Boolean {
+            configureAudioAction?.invoke()
+            audioConfigureCalls.incrementAndGet()
+            configuredAudio.set(config)
+            return acceptAudioConfiguration.get()
+        }
+
+        override fun resetOpusAudioReceiver(): Boolean {
+            audioResetCalls.incrementAndGet()
+            return acceptAudioReset.get()
         }
 
         override fun configureDirectInputSender(config: DirectInputSendConfig): Boolean {
@@ -3429,6 +3789,30 @@ class StreamingQuicConnectionActorTest {
                     reason,
                 ),
             )
+        }
+
+        fun emitAudioPcmBlock(
+            interleavedPcm: ShortArray,
+            firstPcmSampleIndex: Long,
+            recoveredPacketCount: Int,
+            concealedPacketCount: Int,
+        ) {
+            val ownedPcm = interleavedPcm.clone()
+            emittedAudioPcmReferences.add(ownedPcm)
+            val event =
+                QuicTransportEvent.AudioPcmBlock(
+                    generation,
+                    10_000 + firstPcmSampleIndex,
+                    ownedPcm,
+                    firstPcmSampleIndex,
+                    recoveredPacketCount,
+                    concealedPacketCount,
+                )
+            try {
+                listener.onEvent(event)
+            } finally {
+                event.clear()
+            }
         }
 
         fun emitClosed(

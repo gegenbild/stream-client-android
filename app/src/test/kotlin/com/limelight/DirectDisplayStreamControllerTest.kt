@@ -14,6 +14,7 @@ import com.limelight.nvstream.quic.RequestIdrResponse
 import com.limelight.nvstream.quic.SessionReadyRequest
 import com.limelight.nvstream.quic.StartSessionRequest
 import com.limelight.nvstream.quic.StartSessionResponse
+import com.limelight.nvstream.quic.StreamingAdmissionResponse
 import com.limelight.nvstream.quic.StreamingConnectionFailure
 import com.limelight.nvstream.quic.StreamingSessionEvent
 import com.limelight.nvstream.quic.StreamingSessionHandle
@@ -21,6 +22,10 @@ import com.limelight.nvstream.quic.StreamingSessionListener
 import com.limelight.nvstream.quic.StreamingSessionSnapshot
 import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioProfile
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioSink
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioStartResult
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
@@ -87,7 +92,7 @@ class DirectDisplayStreamControllerTest {
             assertTrue(videoConsumer.configuredVideo === startResponse.video)
             assertEquals(listOf("configure"), operations)
             assertEquals(
-                DirectDisplayStreamState.INITIALIZING_DECODER,
+                DirectDisplayStreamState.INITIALIZING_MEDIA,
                 models.last().state,
             )
             assertEquals(0, handle.readyRequests.get())
@@ -263,7 +268,7 @@ class DirectDisplayStreamControllerTest {
             assertTrue(controller.start())
 
             assertEquals(
-                DirectDisplayStreamState.INITIALIZING_DECODER,
+                DirectDisplayStreamState.INITIALIZING_MEDIA,
                 controller.model.state,
             )
             assertEquals(0, handle.readyRequests.get())
@@ -762,6 +767,431 @@ class DirectDisplayStreamControllerTest {
     }
 
     /**
+     * Verifies SESSION_READY remains gated when Video becomes ready before negotiated Audio.
+     */
+    @Test
+    fun sessionReadyWaitsForVideoThenAudioReadiness() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer()
+        val audioConsumer = FakeAudioConsumer()
+        val controller =
+            controller(
+                gateway,
+                videoConsumer = videoConsumer,
+                audioConsumer = audioConsumer,
+            )
+        try {
+            val startResponse =
+                negotiateThroughStartResponse(
+                    gateway,
+                    handle,
+                    controller,
+                    StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+                    reportVideoReady = false,
+                )
+
+            assertEquals(1, audioConsumer.startCalls.get())
+            assertEquals(1, videoConsumer.configureCalls.get())
+            assertEquals(0, handle.readyRequests.get())
+            assertEquals(DirectDisplayStreamState.INITIALIZING_MEDIA, controller.model.state)
+
+            controller.onVideoConfigurationReady(startResponse.video)
+            assertEquals(0, handle.readyRequests.get())
+            assertEquals(DirectDisplayStreamState.INITIALIZING_MEDIA, controller.model.state)
+
+            controller.onAudioPlaybackReady()
+            assertEquals(1, handle.readyRequests.get())
+            assertEquals(DirectDisplayStreamState.CONFIRMING_SESSION, controller.model.state)
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies SESSION_READY remains gated when negotiated Audio becomes ready before Video.
+     */
+    @Test
+    fun sessionReadyWaitsForAudioThenVideoReadiness() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer()
+        val audioConsumer = FakeAudioConsumer()
+        val controller =
+            controller(
+                gateway,
+                videoConsumer = videoConsumer,
+                audioConsumer = audioConsumer,
+            )
+        try {
+            val startResponse =
+                negotiateThroughStartResponse(
+                    gateway,
+                    handle,
+                    controller,
+                    StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+                    reportVideoReady = false,
+                )
+
+            controller.onAudioPlaybackReady()
+            assertEquals(0, handle.readyRequests.get())
+            assertEquals(DirectDisplayStreamState.INITIALIZING_MEDIA, controller.model.state)
+
+            controller.onVideoConfigurationReady(startResponse.video)
+            assertEquals(1, handle.readyRequests.get())
+            assertEquals(DirectDisplayStreamState.CONFIRMING_SESSION, controller.model.state)
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies synchronous Audio and Video callbacks cannot outrun their start admissions.
+     */
+    @Test
+    fun synchronousMediaReadyCallbacksWaitForInitializationAdmission() {
+        val operations = ArrayList<String>()
+        val handle = FakeHandle(operations)
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer(operations = operations)
+        val audioConsumer = FakeAudioConsumer(operations = operations)
+        val controller =
+            controller(
+                gateway,
+                videoConsumer = videoConsumer,
+                audioConsumer = audioConsumer,
+            )
+        audioConsumer.onStart = controller::onAudioPlaybackReady
+        videoConsumer.onConfigure = controller::onVideoConfigurationReady
+        try {
+            negotiateThroughStartResponse(
+                gateway,
+                handle,
+                controller,
+                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+            )
+
+            assertEquals(listOf("audio-start", "configure", "session-ready"), operations)
+            assertEquals(1, audioConsumer.startCalls.get())
+            assertEquals(1, videoConsumer.configureCalls.get())
+            assertEquals(1, handle.readyRequests.get())
+            assertEquals(DirectDisplayStreamState.CONFIRMING_SESSION, controller.model.state)
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies a non-mutual Audio capability leaves the established Video-only barrier unchanged.
+     */
+    @Test
+    fun nonMutualAudioCapabilitySkipsPlaybackBarrier() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer()
+        val audioConsumer = FakeAudioConsumer()
+        val controller =
+            controller(
+                gateway,
+                videoConsumer = videoConsumer,
+                audioConsumer = audioConsumer,
+            )
+        try {
+            val startResponse =
+                negotiateThroughStartResponse(
+                    gateway,
+                    handle,
+                    controller,
+                    negotiatedCapabilityBits = 0L,
+                    reportVideoReady = false,
+                )
+
+            assertEquals(0, audioConsumer.startCalls.get())
+            assertEquals(0, handle.readyRequests.get())
+            controller.onVideoConfigurationReady(startResponse.video)
+
+            assertEquals(1, handle.readyRequests.get())
+            assertEquals(DirectDisplayStreamState.CONFIRMING_SESSION, controller.model.state)
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies rejected and throwing Audio starts fail before Video or SESSION_READY can begin.
+     */
+    @Test
+    fun audioStartFailuresCloseBeforeVideoOrSessionReady() {
+        val startResults =
+            listOf(
+                DirectDisplayAudioStartResult.PLAYBACK_FAILED,
+                DirectDisplayAudioStartResult.CLOSED,
+            )
+        for (startResult in startResults) {
+            val handle = FakeHandle()
+            val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+            val videoConsumer = FakeVideoConsumer()
+            val audioConsumer = FakeAudioConsumer(startResult = startResult)
+            val controller =
+                controller(
+                    gateway,
+                    videoConsumer = videoConsumer,
+                    audioConsumer = audioConsumer,
+                )
+            try {
+                negotiateThroughStartResponse(
+                    gateway,
+                    handle,
+                    controller,
+                    StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+                )
+
+                assertEquals(1, audioConsumer.startCalls.get())
+                assertEquals(0, videoConsumer.configureCalls.get())
+                assertEquals(0, handle.readyRequests.get())
+                assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+                assertEquals(
+                    DirectDisplayStreamFailure.AUDIO_PLAYBACK_FAILED,
+                    controller.model.failure,
+                )
+                assertEquals(1, handle.closeCalls.get())
+            } finally {
+                controller.close()
+            }
+        }
+
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer()
+        val audioConsumer = FakeAudioConsumer()
+        audioConsumer.startFailure = IllegalStateException("start failed")
+        val controller =
+            controller(
+                gateway,
+                videoConsumer = videoConsumer,
+                audioConsumer = audioConsumer,
+            )
+        try {
+            negotiateThroughStartResponse(
+                gateway,
+                handle,
+                controller,
+                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+            )
+
+            assertEquals(1, audioConsumer.startCalls.get())
+            assertEquals(0, videoConsumer.configureCalls.get())
+            assertEquals(0, handle.readyRequests.get())
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamFailure.AUDIO_PLAYBACK_FAILED,
+                controller.model.failure,
+            )
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies a terminal Audio callback closes an admitted negotiated session exactly once.
+     */
+    @Test
+    fun terminalAudioFailureClosesNegotiatedSession() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val audioConsumer = FakeAudioConsumer()
+        val controller = controller(gateway, audioConsumer = audioConsumer)
+        try {
+            negotiateAudioThroughSessionReady(gateway, handle, controller)
+
+            controller.onAudioPlaybackFailure()
+
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamFailure.AUDIO_PLAYBACK_FAILED,
+                controller.model.failure,
+            )
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies PCM ownership can transfer only after successful SESSION_READY admission.
+     */
+    @Test
+    fun audioPcmIsAcceptedOnlyAfterSessionReadySuccess() {
+        val earlyHandle = FakeHandle()
+        val earlyGateway = FakeGateway(StreamingSessionStartResult.Started(earlyHandle))
+        val earlyAudioConsumer = FakeAudioConsumer()
+        val earlyController = controller(earlyGateway, audioConsumer = earlyAudioConsumer)
+        try {
+            negotiateThroughStartResponse(
+                earlyGateway,
+                earlyHandle,
+                earlyController,
+                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+            )
+            earlyController.onAudioPlaybackReady()
+            assertEquals(DirectDisplayStreamState.CONFIRMING_SESSION, earlyController.model.state)
+
+            earlyGateway.emitAudioPcmBlock(audioPcm(1))
+
+            assertEquals(0, earlyAudioConsumer.submitCalls.get())
+            assertEquals(DirectDisplayStreamState.FAILED, earlyController.model.state)
+            assertEquals(DirectDisplayStreamFailure.PROTOCOL_FAILED, earlyController.model.failure)
+            assertEquals(1, earlyHandle.closeCalls.get())
+        } finally {
+            earlyController.close()
+        }
+
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val audioConsumer = FakeAudioConsumer()
+        val controller = controller(gateway, audioConsumer = audioConsumer)
+        try {
+            negotiateAudioThroughSessionReady(gateway, handle, controller)
+            val expectedPcm = audioPcm(2)
+            val pcm = expectedPcm.clone()
+
+            gateway.emitAudioPcmBlock(pcm, firstPcmSampleIndex = 960L)
+
+            assertEquals(1, audioConsumer.submitCalls.get())
+            assertTrue(audioConsumer.submittedPcmReference === pcm)
+            assertArrayEquals(expectedPcm, audioConsumer.submittedPcm)
+            assertEquals(960L, audioConsumer.submittedFirstPcmSampleIndex)
+            assertArrayEquals(ShortArray(pcm.size), pcm)
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies a bounded Audio reanchor remains a successful non-terminal admission.
+     */
+    @Test
+    fun audioReanchorSubmissionRemainsNonTerminal() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val audioConsumer =
+            FakeAudioConsumer(
+                submitResult = DirectDisplayAudioSubmitResult.ACCEPTED_AFTER_REANCHOR,
+            )
+        val controller = controller(gateway, audioConsumer = audioConsumer)
+        try {
+            negotiateAudioThroughSessionReady(gateway, handle, controller)
+
+            gateway.emitAudioPcmBlock(audioPcm(3))
+
+            assertEquals(1, audioConsumer.submitCalls.get())
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
+            assertNull(controller.model.failure)
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies every terminal Audio submission maps to its stable public failure category.
+     */
+    @Test
+    fun audioSubmissionFailuresMapToStableCategories() {
+        val failures =
+            listOf(
+                DirectDisplayAudioSubmitResult.PLAYBACK_FAILED to
+                    DirectDisplayStreamFailure.AUDIO_PLAYBACK_FAILED,
+                DirectDisplayAudioSubmitResult.NOT_STARTED to
+                    DirectDisplayStreamFailure.AUDIO_PIPELINE_FAILED,
+                DirectDisplayAudioSubmitResult.INVALID_BLOCK to
+                    DirectDisplayStreamFailure.AUDIO_PIPELINE_FAILED,
+                DirectDisplayAudioSubmitResult.CLOSED to
+                    DirectDisplayStreamFailure.AUDIO_PIPELINE_FAILED,
+            )
+        for ((submitResult, expectedFailure) in failures) {
+            val handle = FakeHandle()
+            val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+            val audioConsumer = FakeAudioConsumer(submitResult = submitResult)
+            val controller = controller(gateway, audioConsumer = audioConsumer)
+            try {
+                negotiateAudioThroughSessionReady(gateway, handle, controller)
+
+                gateway.emitAudioPcmBlock(audioPcm(4))
+
+                assertEquals(1, audioConsumer.submitCalls.get())
+                assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+                assertEquals(expectedFailure, controller.model.failure)
+                assertEquals(1, handle.closeCalls.get())
+            } finally {
+                controller.close()
+            }
+        }
+
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val audioConsumer = FakeAudioConsumer()
+        audioConsumer.submitFailure = IllegalStateException("submit failed")
+        val controller = controller(gateway, audioConsumer = audioConsumer)
+        try {
+            negotiateAudioThroughSessionReady(gateway, handle, controller)
+            val pcm = audioPcm(5)
+
+            gateway.emitAudioPcmBlock(pcm)
+
+            assertEquals(1, audioConsumer.submitCalls.get())
+            assertArrayEquals(ShortArray(pcm.size), pcm)
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamFailure.AUDIO_PLAYBACK_FAILED,
+                controller.model.failure,
+            )
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies old Audio callbacks and events cannot cross a stopped attempt boundary.
+     */
+    @Test
+    fun staleAudioCallbacksAndEventsCannotCrossStop() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val audioConsumer = FakeAudioConsumer()
+        val controller = controller(gateway, audioConsumer = audioConsumer)
+        try {
+            negotiateThroughStartResponse(
+                gateway,
+                handle,
+                controller,
+                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+            )
+
+            controller.stop()
+            controller.onAudioPlaybackReady()
+            controller.onAudioPlaybackFailure()
+            gateway.emitAudioPcmBlock(audioPcm(6))
+
+            assertEquals(DirectDisplayStreamState.STOPPED, controller.model.state)
+            assertNull(controller.model.failure)
+            assertEquals(0, audioConsumer.submitCalls.get())
+            assertEquals(0, handle.readyRequests.get())
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
      * Verifies every terminal access-unit rejection closes the session with the pipeline-specific
      * category.
      */
@@ -1008,15 +1438,22 @@ class DirectDisplayStreamControllerTest {
      * @param gateway Fake event source.
      * @param handle Recording handle.
      * @param controller Controller under test.
+     * @param negotiatedCapabilityBits Exact mutual capabilities reported with READY.
+     * @param reportVideoReady Whether to complete the Video readiness barrier automatically.
      * @return Exact successful Host proposal.
      */
     private fun negotiateThroughStartResponse(
         gateway: FakeGateway,
         handle: FakeHandle,
         controller: DirectDisplayStreamController,
+        negotiatedCapabilityBits: Long = 0L,
+        reportVideoReady: Boolean = true,
     ): StartSessionResponse {
         controller.start()
-        gateway.emitState(StreamingSessionState.READY)
+        gateway.emitState(
+            StreamingSessionState.READY,
+            negotiatedCapabilityBits = negotiatedCapabilityBits,
+        )
         gateway.emitCatalog(
             DisplayCatalogSnapshot(
                 handle.displayCorrelation,
@@ -1027,11 +1464,47 @@ class DirectDisplayStreamControllerTest {
         val request = requireNotNull(handle.startRequest)
         val startResponse = response(handle.startCorrelation)
         gateway.emitStartSucceeded(request, startResponse)
-        if (controller.model.state == DirectDisplayStreamState.INITIALIZING_DECODER) {
+        if (reportVideoReady &&
+            controller.model.state == DirectDisplayStreamState.INITIALIZING_MEDIA
+        ) {
             controller.onVideoConfigurationReady(startResponse.video)
         }
         return startResponse
     }
+
+    /**
+     * Advance one Audio-capable controller through successful SESSION_READY.
+     *
+     * @param gateway Fake event source.
+     * @param handle Recording handle.
+     * @param controller Controller under test.
+     * @return Exact successful Host proposal.
+     */
+    private fun negotiateAudioThroughSessionReady(
+        gateway: FakeGateway,
+        handle: FakeHandle,
+        controller: DirectDisplayStreamController,
+    ): StartSessionResponse {
+        val response =
+            negotiateThroughStartResponse(
+                gateway,
+                handle,
+                controller,
+                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+            )
+        controller.onAudioPlaybackReady()
+        gateway.emitReadySucceeded(handle.readyCorrelation)
+        return response
+    }
+
+    /**
+     * Build one exact fixed-profile PCM block.
+     *
+     * @param value Sample value repeated through the block.
+     * @return Independently owned interleaved stereo PCM values.
+     */
+    private fun audioPcm(value: Int): ShortArray =
+        ShortArray(DirectDisplayAudioProfile.SAMPLES_PER_BLOCK) { value.toShort() }
 
     /**
      * Construct one canonical touch update for controller-routing tests.
@@ -1073,6 +1546,7 @@ class DirectDisplayStreamControllerTest {
         gateway: FakeGateway,
         models: MutableList<DirectDisplayStreamModel> = ArrayList(),
         videoConsumer: DirectDisplayVideoConsumer = FakeVideoConsumer(),
+        audioConsumer: DirectDisplayAudioSink = FakeAudioConsumer(),
         timeoutScheduler: DirectDisplayStreamTimeoutScheduler = FakeTimeoutScheduler(),
     ): DirectDisplayStreamController =
         DirectDisplayStreamController(
@@ -1084,6 +1558,7 @@ class DirectDisplayStreamControllerTest {
             ),
             VIDEO_PREFERENCES,
             videoConsumer,
+            audioConsumer,
             timeoutScheduler,
             models::add,
         )
@@ -1122,10 +1597,12 @@ class DirectDisplayStreamControllerTest {
          *
          * @param state State value.
          * @param failure Optional sanitized failure.
+         * @param negotiatedCapabilityBits Exact Client/Host capability intersection for READY.
          */
         fun emitState(
             state: StreamingSessionState,
             failure: StreamingConnectionFailure? = null,
+            negotiatedCapabilityBits: Long = 0L,
         ) {
             listener?.onEvent(
                 StreamingSessionEvent.StateChanged(
@@ -1133,8 +1610,22 @@ class DirectDisplayStreamControllerTest {
                         HOST_ID_TEXT,
                         state,
                         if (state == StreamingSessionState.READY) GENERATION else null,
-                        null,
+                        if (state == StreamingSessionState.READY) {
+                            StreamingAdmissionResponse(
+                                negotiatedCapabilityBits,
+                                HOST_ID,
+                                65_536,
+                                16_777_216,
+                            )
+                        } else {
+                            null
+                        },
                         failure,
+                        if (state == StreamingSessionState.READY) {
+                            negotiatedCapabilityBits
+                        } else {
+                            0L
+                        },
                     ),
                 ),
             )
@@ -1281,6 +1772,34 @@ class DirectDisplayStreamControllerTest {
                 ),
             )
         }
+
+        /**
+         * Emit one complete current-generation decoded Audio block.
+         *
+         * @param interleavedPcm Exact independently owned interleaved PCM16 values.
+         * @param firstPcmSampleIndex First per-channel sample represented by this block.
+         * @param recoveredPacketCount Number of packets reconstructed from parity.
+         * @param concealedPacketCount Number of intervals decoded with Opus PLC.
+         * @param generation Transport generation carried by the event.
+         */
+        fun emitAudioPcmBlock(
+            interleavedPcm: ShortArray,
+            firstPcmSampleIndex: Long = 0L,
+            recoveredPacketCount: Int = 0,
+            concealedPacketCount: Int = 0,
+            generation: Long = GENERATION,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.AudioPcmBlock(
+                    HOST_ID_TEXT,
+                    generation,
+                    interleavedPcm,
+                    firstPcmSampleIndex,
+                    recoveredPacketCount,
+                    concealedPacketCount,
+                ),
+            )
+        }
     }
 
     /**
@@ -1379,6 +1898,60 @@ class DirectDisplayStreamControllerTest {
         ): Boolean = true
 
         override fun finishControlStream(): Boolean = false
+
+        override fun close() {
+            closeCalls.incrementAndGet()
+        }
+    }
+
+    /**
+     * Recording Audio playback boundary with explicit lifecycle and submission dispositions.
+     *
+     * @param startResult Result returned for every playback start.
+     * @param submitResult Result returned for every PCM submission.
+     * @param operations Optional ordering trace shared with the other media boundaries.
+     */
+    private class FakeAudioConsumer(
+        private val startResult: DirectDisplayAudioStartResult =
+            DirectDisplayAudioStartResult.STARTED,
+        private val submitResult: DirectDisplayAudioSubmitResult =
+            DirectDisplayAudioSubmitResult.ACCEPTED,
+        private val operations: MutableList<String>? = null,
+    ) : DirectDisplayAudioSink {
+        val startCalls = AtomicInteger()
+        val submitCalls = AtomicInteger()
+        val closeCalls = AtomicInteger()
+        var onStart: (() -> Unit)? = null
+        var startFailure: RuntimeException? = null
+        var submitFailure: RuntimeException? = null
+        var submittedPcm = ShortArray(0)
+        var submittedPcmReference: ShortArray? = null
+        var submittedFirstPcmSampleIndex = -1L
+
+        override fun start(): DirectDisplayAudioStartResult {
+            operations?.add("audio-start")
+            startCalls.incrementAndGet()
+            startFailure?.let { throw it }
+            onStart?.invoke()
+            return startResult
+        }
+
+        override fun submitPcmBlock(
+            pcm: ShortArray,
+            firstPcmSampleIndex: Long,
+        ): DirectDisplayAudioSubmitResult {
+            operations?.add("audio-submit")
+            submitCalls.incrementAndGet()
+            submittedPcm = pcm.clone()
+            submittedPcmReference = pcm
+            submittedFirstPcmSampleIndex = firstPcmSampleIndex
+            submitFailure?.let { throw it }
+            pcm.fill(0)
+            return submitResult
+        }
+
+        override val isShutdownComplete: Boolean
+            get() = false
 
         override fun close() {
             closeCalls.incrementAndGet()

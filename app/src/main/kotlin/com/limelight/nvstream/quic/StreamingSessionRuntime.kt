@@ -2,6 +2,7 @@ package com.limelight.nvstream.quic
 
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
+import com.limelight.nvstream.quic.transport.OpusAudioReceiveLimits
 import com.limelight.nvstream.quic.transport.VideoReceiveLimits
 import java.io.Closeable
 import java.nio.ByteBuffer
@@ -67,7 +68,7 @@ class StreamingSessionRequest(
         const val HOST_ID_BYTES = 16
         const val MINIMUM_PORT = 1
         const val MAXIMUM_PORT = 65_535
-        const val CAPABILITY_MASK = 0x3fL
+        const val CAPABILITY_MASK = 0x7fL
     }
 }
 
@@ -95,6 +96,8 @@ enum class StreamingSessionState {
  * @property state Current lifecycle state.
  * @property generation Transport generation after the actor publishes an event, otherwise `null`.
  * @property response Validated admission response only while [state] is [StreamingSessionState.READY].
+ * @property negotiatedCapabilityBits Exact Client/Host capability intersection while READY,
+ * otherwise zero.
  * @property failure Stable terminal category only while [state] is [StreamingSessionState.FAILED].
  */
 class StreamingSessionSnapshot internal constructor(
@@ -103,6 +106,7 @@ class StreamingSessionSnapshot internal constructor(
     val generation: Long?,
     val response: StreamingAdmissionResponse?,
     val failure: StreamingConnectionFailure?,
+    val negotiatedCapabilityBits: Long = 0L,
 )
 
 /**
@@ -389,6 +393,70 @@ sealed class StreamingSessionEvent {
         internal fun clearForDiscard() {
             synchronized(this) {
                 Arrays.fill(retainedAccessUnit, 0.toByte())
+            }
+        }
+    }
+
+    /**
+     * One ordered 20 ms fixed-profile Opus decode result.
+     *
+     * <p>The signed PCM values remain valid only for the serialized listener callback unless the
+     * in-module playback consumer takes their sole ownership immediately.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property firstPcmSampleIndex First per-channel sample represented by this block.
+     * @property recoveredPacketCount Number of packets reconstructed from parity.
+     * @property concealedPacketCount Number of 5 ms intervals decoded with Opus PLC.
+     * @constructor Adopt one in-module, independently owned fixed-profile PCM block.
+     * @param interleavedPcm Exact 48 kHz signed stereo PCM values.
+     */
+    class AudioPcmBlock internal constructor(
+        val hostId: String,
+        val generation: Long,
+        interleavedPcm: ShortArray,
+        val firstPcmSampleIndex: Long,
+        val recoveredPacketCount: Int,
+        val concealedPacketCount: Int,
+    ) : StreamingSessionEvent() {
+        private var retainedPcm = interleavedPcm
+
+        /** Exact immutable byte-budget charge retained across an ownership transfer. */
+        internal val reservedByteCount = Math.multiplyExact(interleavedPcm.size, Short.SIZE_BYTES)
+
+        /** Number of privately retained signed PCM values. */
+        val size: Int
+            get() =
+                synchronized(this) {
+                    retainedPcm.size
+                }
+
+        /**
+         * Copy the complete interleaved PCM block.
+         *
+         * @return Independently owned signed stereo PCM values.
+         */
+        fun copyInterleavedPcm(): ShortArray =
+            synchronized(this) {
+                retainedPcm.clone()
+            }
+
+        /**
+         * Transfer the sole PCM owner to an in-module playback consumer.
+         *
+         * @return Original PCM array, or empty after a prior transfer.
+         */
+        internal fun takeInterleavedPcm(): ShortArray =
+            synchronized(this) {
+                val owned = retainedPcm
+                retainedPcm = ShortArray(0)
+                owned
+            }
+
+        /** Overwrite PCM values after delivery or discard. */
+        internal fun clearForDiscard() {
+            synchronized(this) {
+                Arrays.fill(retainedPcm, 0.toShort())
             }
         }
     }
@@ -759,11 +827,12 @@ internal fun interface HostSecurityBindingLookup {
  *
  * @param bindingLookup Durable security binding lookup.
  * @param actorFactory Unstarted Streaming actor factory.
- * @param callbackExecutor Sanitized state and control-data callback executor.
+ * @param callbackExecutor Sanitized state, Control, and Media callback executor.
  * @param maximumSessions Maximum simultaneous starting, ready, or closing sessions.
  * @param maximumPendingCallbackEvents Per-session queued and executing callback-event budget.
  * @param maximumPendingControlBytes Per-session hard ceiling for queued and executing Control plus
- * Video payload bytes. SESSION_READY selects the active budget from its access-unit ceiling.
+ * negotiated Media payload bytes. SESSION_READY selects the active budget from its access-unit
+ * ceiling and fixed Audio profile.
  */
 internal class StreamingSessionRuntime(
     private val bindingLookup: HostSecurityBindingLookup,
@@ -774,9 +843,17 @@ internal class StreamingSessionRuntime(
     private val maximumPendingControlBytes: Int = DEFAULT_MAXIMUM_PENDING_CONTROL_BYTES,
 ) : Closeable {
     private enum class MailboxEnqueueResult {
+        /** The callback entered the serialized per-session mailbox. */
         ACCEPTED,
+
+        /** Session termination fenced this callback before admission. */
         TERMINAL,
+
+        /** A non-droppable callback exceeded an event or byte budget. */
         OVERFLOW,
+
+        /** A droppable Audio callback could not displace an older queued Audio block. */
+        AUDIO_DROPPED,
     }
 
     private enum class CallbackDrainScheduleResult {
@@ -805,8 +882,9 @@ internal class StreamingSessionRuntime(
         var callbackDrainScheduled = false
         var pendingCallbackEvents = 0
         var pendingControlBytes = 0
+        var pendingAudioPcmBlocks = 0
         var maximumPendingPayloadBytes = initialMaximumPendingPayloadBytes
-        var selectedVideoPipelineBytes: Int? = null
+        var selectedMediaPipelineBytes: Int? = null
         var acceptingCallbacks = true
     }
 
@@ -1085,6 +1163,7 @@ internal class StreamingSessionRuntime(
                                 event.generation,
                                 event.response,
                                 null,
+                                event.negotiatedCapabilityBits,
                             )
                         session.snapshot = snapshot
                         StreamingSessionEvent.StateChanged(snapshot)
@@ -1277,6 +1356,24 @@ internal class StreamingSessionRuntime(
                             event.keyFrame,
                             event.frameId,
                             event.codecConfigurationGeneration,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.AudioPcmBlock -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation ||
+                            session.snapshot.negotiatedCapabilityBits and
+                            StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM == 0L
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.AudioPcmBlock(
+                            session.key,
+                            event.generation,
+                            event.takeInterleavedPcm(),
+                            event.firstPcmSampleIndex,
+                            event.recoveredPacketCount,
+                            event.concealedPacketCount,
                         )
                     }
 
@@ -1490,9 +1587,9 @@ internal class StreamingSessionRuntime(
     /**
      * Route one strict SESSION_READY request only through the exact current READY session.
      *
-     * <p>The request is rejected locally before transmission when its two-frame plus Control
-     * headroom exceeds this runtime's decoder-aligned hard ceiling. A successful first submission
-     * makes that exact derived budget immutable for the session.
+     * <p>The request is rejected locally before transmission when its two-frame Video, negotiated
+     * fixed Audio, and Control headroom exceeds this runtime's media-aligned hard ceiling. A
+     * successful first submission makes that exact derived budget immutable for the session.
      *
      * @param session Session captured by the public handle.
      * @param request Immutable exact session identifiers and Client packet limits.
@@ -1502,9 +1599,21 @@ internal class StreamingSessionRuntime(
         session: Session,
         request: SessionReadyRequest,
     ): Long? {
+        val audioPipelineBytes =
+            if (
+                session.snapshot.negotiatedCapabilityBits and
+                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM != 0L
+            ) {
+                OpusAudioReceiveLimits.PIPELINE_BYTES
+            } else {
+                0
+            }
         val selectedPipelineBytes =
-            VideoReceiveLimits.requiredPipelineBytes(
-                request.maximumVideoAccessUnitBytes,
+            Math.addExact(
+                VideoReceiveLimits.requiredPipelineBytes(
+                    request.maximumVideoAccessUnitBytes,
+                ),
+                audioPipelineBytes,
             )
         if (selectedPipelineBytes > maximumPendingControlBytes) {
             return null
@@ -1524,7 +1633,7 @@ internal class StreamingSessionRuntime(
                 synchronized(session) {
                     if (!session.acceptingCallbacks ||
                         session.pendingControlBytes > selectedPipelineBytes ||
-                        session.selectedVideoPipelineBytes?.let {
+                        session.selectedMediaPipelineBytes?.let {
                             it != selectedPipelineBytes
                         } == true
                     ) {
@@ -1540,7 +1649,7 @@ internal class StreamingSessionRuntime(
                 if (correlationId == null) {
                     session.maximumPendingPayloadBytes = previousMaximum
                 } else {
-                    session.selectedVideoPipelineBytes = selectedPipelineBytes
+                    session.selectedMediaPipelineBytes = selectedPipelineBytes
                 }
             }
             correlationId
@@ -1788,10 +1897,13 @@ internal class StreamingSessionRuntime(
      *
      * <p>The budgets include the callback currently executing. Overflow atomically removes the
      * exact session, requests actor close outside every runtime and mailbox lock, discards queued
-     * data, and retains only one bounded FAILED state callback.
+     * data, and retains only one bounded FAILED state callback. Fixed-profile Audio is the sole
+     * droppable callback type: at most two blocks remain owned, and a new block replaces the newest
+     * queued block at the mailbox tail. Its sample-index gap gives the playback pipeline an explicit
+     * reanchor signal without growing that pipeline's own two-block queue.
      *
      * @param session Exact callback owner.
-     * @param event Immutable state or defensively owned control data.
+     * @param event Immutable state or defensively owned Control or Media data.
      */
     private fun dispatchNonTerminal(
         session: Session,
@@ -1804,16 +1916,42 @@ internal class StreamingSessionRuntime(
                     MailboxEnqueueResult.TERMINAL
                 } else {
                     val payloadBytes = callbackPayloadBytes(event)
-                    if (session.pendingCallbackEvents >= maximumPendingCallbackEvents ||
+                    val audioEvent = event as? StreamingSessionEvent.AudioPcmBlock
+                    val mustReplaceAudio =
+                        audioEvent != null &&
+                            (
+                                session.pendingAudioPcmBlocks >=
+                                    OpusAudioReceiveLimits.MAXIMUM_IN_FLIGHT_BLOCKS ||
+                                    session.pendingCallbackEvents >= maximumPendingCallbackEvents ||
+                                    payloadBytes >
+                                    session.maximumPendingPayloadBytes -
+                                    session.pendingControlBytes
+                            )
+                    if (mustReplaceAudio) {
+                        discardNewestQueuedAudioCallback(session)
+                    }
+                    val audioWindowStillFull =
+                        audioEvent != null &&
+                            session.pendingAudioPcmBlocks >=
+                            OpusAudioReceiveLimits.MAXIMUM_IN_FLIGHT_BLOCKS
+                    if (audioWindowStillFull ||
+                        session.pendingCallbackEvents >= maximumPendingCallbackEvents ||
                         payloadBytes >
                         session.maximumPendingPayloadBytes -
                             session.pendingControlBytes
                     ) {
-                        MailboxEnqueueResult.OVERFLOW
+                        if (audioEvent == null) {
+                            MailboxEnqueueResult.OVERFLOW
+                        } else {
+                            MailboxEnqueueResult.AUDIO_DROPPED
+                        }
                     } else {
                         session.callbackQueue.addLast(event)
                         session.pendingCallbackEvents += 1
                         session.pendingControlBytes += payloadBytes
+                        if (audioEvent != null) {
+                            session.pendingAudioPcmBlocks += 1
+                        }
                         if (!session.callbackDrainScheduled) {
                             session.callbackDrainScheduled = true
                             scheduleDrain = true
@@ -1836,8 +1974,33 @@ internal class StreamingSessionRuntime(
                 clearUndeliveredCallback(event)
                 failCallbackMailbox(session)
             }
+            MailboxEnqueueResult.AUDIO_DROPPED,
             MailboxEnqueueResult.TERMINAL -> clearUndeliveredCallback(event)
         }
+    }
+
+    /**
+     * Remove and overwrite the newest queued PCM callback while preserving every non-Audio event.
+     *
+     * <p>The callback currently executing is absent from [Session.callbackQueue] and is never
+     * retracted. Removing from the tail and appending the replacement preserves the observable
+     * order of surviving Control, Video, and Audio callbacks.
+     *
+     * @param session Locked callback owner.
+     * @return Whether one queued Audio callback was discarded.
+     */
+    private fun discardNewestQueuedAudioCallback(session: Session): Boolean {
+        val iterator = session.callbackQueue.descendingIterator()
+        while (iterator.hasNext()) {
+            val queued = iterator.next()
+            if (queued is StreamingSessionEvent.AudioPcmBlock) {
+                iterator.remove()
+                clearUndeliveredCallback(queued)
+                releaseCallbackBudget(session, queued)
+                return true
+            }
+        }
+        return false
     }
 
     /**
@@ -2064,13 +2227,15 @@ internal class StreamingSessionRuntime(
      * Overwrite ephemeral payload bytes after one callback reached the listener.
      *
      * <p>Delivered Control data preserves its established immutable-event lifetime. Delivered
-     * Video data is deliberately ephemeral and remains valid only during the listener call.
+     * Media data is deliberately ephemeral and remains valid only during the listener call.
      *
      * @param event Delivered callback event.
      */
     private fun clearDeliveredCallback(event: StreamingSessionEvent) {
-        if (event is StreamingSessionEvent.VideoAccessUnit) {
-            event.clearForDiscard()
+        when (event) {
+            is StreamingSessionEvent.VideoAccessUnit -> event.clearForDiscard()
+            is StreamingSessionEvent.AudioPcmBlock -> event.clearForDiscard()
+            else -> Unit
         }
     }
 
@@ -2083,6 +2248,7 @@ internal class StreamingSessionRuntime(
         when (event) {
             is StreamingSessionEvent.ControlData -> event.clearForDiscard()
             is StreamingSessionEvent.VideoAccessUnit -> event.clearForDiscard()
+            is StreamingSessionEvent.AudioPcmBlock -> event.clearForDiscard()
             else -> Unit
         }
     }
@@ -2099,24 +2265,31 @@ internal class StreamingSessionRuntime(
     ) {
         session.pendingCallbackEvents -= 1
         session.pendingControlBytes -= callbackPayloadBytes(event)
+        if (event is StreamingSessionEvent.AudioPcmBlock) {
+            session.pendingAudioPcmBlocks -= 1
+        }
         check(session.pendingCallbackEvents >= 0) {
             "Streaming callback event budget underflow"
         }
         check(session.pendingControlBytes >= 0) {
             "Streaming callback byte budget underflow"
         }
+        check(session.pendingAudioPcmBlocks >= 0) {
+            "Streaming callback Audio block budget underflow"
+        }
     }
 
     /**
      * Return the retained payload charged to the per-session byte budget.
      *
-     * @param event Candidate state, Control, or Video event.
+     * @param event Candidate state, Control, or Media event.
      * @return Retained payload byte count, or zero for a payload-free event.
      */
     private fun callbackPayloadBytes(event: StreamingSessionEvent): Int =
         when (event) {
             is StreamingSessionEvent.ControlData -> event.size
             is StreamingSessionEvent.VideoAccessUnit -> event.reservedByteCount
+            is StreamingSessionEvent.AudioPcmBlock -> event.reservedByteCount
             else -> 0
         }
 
@@ -2131,17 +2304,23 @@ internal class StreamingSessionRuntime(
         const val MAXIMUM_PENDING_CALLBACK_EVENTS = 1_024
 
         /**
-         * Production decoder-aligned hard ceiling for queued-plus-executing Control and Video.
+         * Production media-aligned hard ceiling for queued-plus-executing Control and Media.
          */
         val DEFAULT_MAXIMUM_PENDING_CONTROL_BYTES =
-            VideoReceiveLimits.requiredPipelineBytes(
-                VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+            Math.addExact(
+                VideoReceiveLimits.requiredPipelineBytes(
+                    VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                ),
+                OpusAudioReceiveLimits.PIPELINE_BYTES,
             )
 
         /** Hard validation ceiling for a test- or production-selected payload budget. */
         val MAXIMUM_PENDING_CONTROL_BYTES =
-            VideoReceiveLimits.requiredPipelineBytes(
-                VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
+            Math.addExact(
+                VideoReceiveLimits.requiredPipelineBytes(
+                    VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
+                ),
+                OpusAudioReceiveLimits.PIPELINE_BYTES,
             )
     }
 }

@@ -5,9 +5,19 @@ package com.limelight.nvstream.quic;
  */
 public final class StreamingAdmissionResponse {
     /**
+     * Capability for bounded real-time input DATAGRAM delivery.
+     */
+    public static final long CAPABILITY_REALTIME_INPUT_DATAGRAM = 1L << 1;
+
+    /**
+     * Capability for the fixed low-latency Opus Audio DATAGRAM profile.
+     */
+    public static final long CAPABILITY_AUDIO_DATAGRAM = 1L << 6;
+
+    /**
      * Mask of every defined protocol-v1 capability bit.
      */
-    public static final long CAPABILITY_MASK = 0x3fL;
+    public static final long CAPABILITY_MASK = 0x7fL;
 
     private final long capabilityBits;
     private final byte[] hostId;
