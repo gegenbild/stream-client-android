@@ -889,6 +889,47 @@ int test_sequence_wrap_and_expiry() {
 }
 
 /**
+ * @brief Prove stale timeline data cannot poison the sequence replay window.
+ *
+ * @return Zero on success or a failing source line.
+ */
+int test_stale_timeline_precedes_sequence_admission() {
+  const auto first = build_block(0, 1, 1, 2);
+  const auto stale = build_block(0, 1'000, 1'000, 2);
+  const auto next =
+      build_block(MOONLIGHT_PROTOCOL_V1_AUDIO_BLOCK_SAMPLES, 5, 5, 3);
+  std::vector<captured_audio_block_t> outputs;
+  auto receiver = make_receiver(outputs);
+  if (const int failure =
+          require(receiver != nullptr && block_is_valid(first) &&
+                      block_is_valid(stale) && block_is_valid(next),
+                  __LINE__)) {
+    return failure;
+  }
+  for (std::size_t index = 0; index < 4; ++index) {
+    static_cast<void>(receiver->consume(first.datagrams[index]));
+  }
+  if (const int failure =
+          require(outputs.size() == 1 &&
+                      receiver->consume(stale.datagrams[0]).status ==
+                          artemis::quic::audio_receive_status_e::dropped,
+                  __LINE__)) {
+    return failure;
+  }
+
+  artemis::quic::audio_receive_result_t result;
+  for (std::size_t index = 0; index < 4; ++index) {
+    result = receiver->consume(next.datagrams[index]);
+  }
+  return require(result.status ==
+                         artemis::quic::audio_receive_status_e::pcm_emitted &&
+                     outputs.size() == 2 &&
+                     outputs[1].first_pcm_sample_index ==
+                         MOONLIGHT_PROTOCOL_V1_AUDIO_BLOCK_SAMPLES,
+                 __LINE__);
+}
+
+/**
  * @brief Exercise session, epoch, channel, length, and timeline validation.
  *
  * @return Zero on success or a failing source line.
@@ -1095,6 +1136,9 @@ int main() {
     return failure;
   }
   if (const int failure = test_sequence_wrap_and_expiry()) {
+    return failure;
+  }
+  if (const int failure = test_stale_timeline_precedes_sequence_admission()) {
     return failure;
   }
   if (const int failure = test_protocol_validation()) {

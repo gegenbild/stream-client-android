@@ -473,6 +473,14 @@ audio_receiver_t::consume(std::span<const std::uint8_t> payload) noexcept {
         .status = audio_receive_status_e::protocol_failure,
     };
   }
+  // The decoded timeline is the primary freshness authority. A valid shard
+  // for an interval that has already left the playout window must not mutate
+  // the independent outer-sequence replay window.
+  if (view.shard.first_pcm_sample_index < next_pcm_sample_index_) {
+    return {
+        .status = audio_receive_status_e::dropped,
+    };
+  }
 
   const sequence_admission_e sequence_admission = admit_sequence(view);
   if (sequence_admission == sequence_admission_e::expired) {
@@ -542,11 +550,6 @@ audio_receiver_t::consume(std::span<const std::uint8_t> payload) noexcept {
   audio_receive_result_t result{
       .status = audio_receive_status_e::accepted,
   };
-  if (view.shard.first_pcm_sample_index < next_pcm_sample_index_) {
-    result.status = audio_receive_status_e::dropped;
-    return result;
-  }
-
   std::size_t block_index = find_block(view.shard.first_pcm_sample_index);
   if (block_index == MAX_IN_FLIGHT_AUDIO_BLOCKS) {
     if (!make_room_for(view.shard.first_pcm_sample_index, result)) {
