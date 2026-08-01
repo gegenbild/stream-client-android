@@ -17,7 +17,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -28,7 +27,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 
 /**
- * Exercises invitation Intent sanitization, rotation state, cancellation, and flavor resolution.
+ * Exercises invitation Intent sanitization, rotation state, cancellation, and manifest resolution.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -38,7 +37,6 @@ class PairingInvitationActivityTest {
      */
     @Test
     fun consumesIntentWithoutSavingInvitationMaterial() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val original = invitationUri("sunshine.local")
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(original))
         intent.putExtra("untrusted", original)
@@ -129,7 +127,6 @@ class PairingInvitationActivityTest {
      */
     @Test
     fun missingHintShowsManualRouteInsteadOfAuthority() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(invitationUri(null)))
         val trampolineController =
             Robolectric
@@ -171,7 +168,6 @@ class PairingInvitationActivityTest {
      */
     @Test
     fun pairedFallbackShowsOptionalManualOverride() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val application =
             ApplicationProvider.getApplicationContext<ArtemisApplication>()
         val session = application.quicSecurityRuntime.openInvitation(invitationUri("setup.local"))
@@ -222,7 +218,6 @@ class PairingInvitationActivityTest {
      */
     @Test
     fun rotationReattachesToExistingRuntimeSession() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val firstController =
             Robolectric
                 .buildActivity(
@@ -276,7 +271,6 @@ class PairingInvitationActivityTest {
      */
     @Test
     fun activeReviewRejectsReplacementInvitation() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val application =
             ApplicationProvider.getApplicationContext<ArtemisApplication>()
         val runtime = application.quicSecurityRuntime
@@ -330,7 +324,6 @@ class PairingInvitationActivityTest {
      */
     @Test
     fun recreationRejectsReplacementInvitation() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val application =
             ApplicationProvider.getApplicationContext<ArtemisApplication>()
         val runtime = application.quicSecurityRuntime
@@ -367,7 +360,6 @@ class PairingInvitationActivityTest {
      */
     @Test
     fun missingRestoredSessionRequiresReopeningInvitation() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val state = Bundle()
         state.putString("pairing_session_id", "missing-process-session")
         val controller =
@@ -390,11 +382,10 @@ class PairingInvitationActivityTest {
     }
 
     /**
-     * Verifies acknowledging successful pairing opens the paired QUIC Host control-probe page.
+     * Verifies acknowledging successful pairing opens the Screen Picker.
      */
     @Test
     fun successfulPairingDoneOpensPairedQuicHosts() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val application =
             ApplicationProvider.getApplicationContext<ArtemisApplication>()
         val controller =
@@ -428,9 +419,7 @@ class PairingInvitationActivityTest {
         controller.pause().stop().destroy()
     }
 
-    /**
-     * Verifies only the QUIC flavor resolves the exact VIEW/BROWSABLE protocol prefix.
-     */
+    /** Verifies the exact pairing link resolves without exposing the internal review page. */
     @Test
     fun manifestResolvesOnlyExactPairingPrefix() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
@@ -441,38 +430,34 @@ class PairingInvitationActivityTest {
                 .addCategory(Intent.CATEGORY_BROWSABLE)
                 .setPackage(context.packageName)
         val resolved = packageManager.resolveActivity(valid, 0)
-        if (BuildConfig.QUIC_TRANSPORT) {
-            assertNotNull(resolved)
-            assertEquals(
-                PairingInvitationActivity::class.java.name,
-                resolved?.activityInfo?.name,
+        assertNotNull(resolved)
+        assertEquals(
+            PairingInvitationActivity::class.java.name,
+            resolved?.activityInfo?.name,
+        )
+        val reviewInfo =
+            packageManager.getActivityInfo(
+                android.content.ComponentName(
+                    context,
+                    PairingInvitationReviewActivity::class.java,
+                ),
+                0,
             )
-            val reviewInfo =
-                packageManager.getActivityInfo(
-                    android.content.ComponentName(
-                        context,
-                        PairingInvitationReviewActivity::class.java,
-                    ),
-                    0,
-                )
-            assertFalse(reviewInfo.exported)
-            assertEquals(
-                android.content.pm.ActivityInfo.LAUNCH_SINGLE_TASK,
-                reviewInfo.launchMode,
+        assertFalse(reviewInfo.exported)
+        assertEquals(
+            android.content.pm.ActivityInfo.LAUNCH_SINGLE_TASK,
+            reviewInfo.launchMode,
+        )
+        assertTrue(reviewInfo.taskAffinity.isNullOrEmpty())
+        val pairedHostsInfo =
+            packageManager.getActivityInfo(
+                android.content.ComponentName(
+                    context,
+                    PairedQuicHostsActivity::class.java,
+                ),
+                0,
             )
-            assertTrue(reviewInfo.taskAffinity.isNullOrEmpty())
-            val pairedHostsInfo =
-                packageManager.getActivityInfo(
-                    android.content.ComponentName(
-                        context,
-                        PairedQuicHostsActivity::class.java,
-                    ),
-                    0,
-                )
-            assertFalse(pairedHostsInfo.exported)
-        } else {
-            assertNull(resolved)
-        }
+        assertTrue(pairedHostsInfo.exported)
 
         val wrongUris =
             listOf(

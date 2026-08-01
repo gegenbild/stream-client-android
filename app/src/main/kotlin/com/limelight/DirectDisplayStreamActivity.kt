@@ -141,10 +141,6 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        if (!BuildConfig.QUIC_TRANSPORT) {
-            failCreation(R.string.direct_display_stream_unavailable)
-            return
-        }
         val target = decodeLaunchTarget(intent)
         if (target == null) {
             failCreation(R.string.direct_display_stream_invalid_selection)

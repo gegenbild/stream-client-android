@@ -8,83 +8,40 @@ android {
     namespace 'com.limelight'
 
     defaultConfig {
+        applicationId "com.limelight"
         minSdk 21
         targetSdk 34
 
         versionName "20.2.6"
         versionCode = 57
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField "boolean", "ROOT_BUILD", "false"
+        buildConfigField "boolean", "QUIC_TRANSPORT", "true"
+
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+
+        externalNativeBuild {
+            ndkBuild {
+                arguments "PRODUCT_FLAVOR=nonRoot", "ARTEMIS_QUIC=1"
+                targets "moonlight-core", "artemis-quic"
+            }
+        }
+
+        resValue "string",
+                "obtainium_app_url",
+                "https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.limelight.noir%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FClassicOldSong%2Fmoonlight-android%22%2C%22author%22%3A%22ClassicOldSong%22%2C%22name%22%3A%22Artemis%22%2C%22additionalSettings%22%3A%22%7B%5C%22apkFilterRegEx%5C%22%3A%5C%22arm64-v8a%5C%22%2C%5C%22matchGroutToUse%5C%22%3A%5C%22%241%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v(.%2B)%5C%22%7D%22%7D"
 
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
         ndk.debugSymbolLevel = 'FULL'
     }
 
-    flavorDimensions.add("root")
-
     buildFeatures {
         buildConfig = true
-        // AGP 9 disables resValue (per-buildType/flavor custom resource values)
-        // by default. Re-enable it since this project uses resValue for app labels
-        // and obtainium URLs in build types and product flavors.
+        // AGP 9 disables custom resource values by default. Re-enable them for
+        // the build-type app label and the single-product Obtainium URL.
         resValues = true
-    }
-
-    productFlavors {
-        root {
-            // Android O has native mouse capture, so don't show the rooted
-            // version to devices running O on the Play Store.
-            maxSdk 25
-
-            externalNativeBuild {
-                ndkBuild {
-                    arguments "PRODUCT_FLAVOR=root"
-                }
-            }
-
-            resValue "string",
-                    "obtainium_app_url",
-                    "data:text/html;base64,PGgxPlJvb3QgYnVpbGQgaXMgbm90IGF2YWlsYWJsZTwvaDE+"
-
-            applicationId "com.limelight.root"
-            dimension "root"
-            buildConfigField "boolean", "ROOT_BUILD", "true"
-            buildConfigField "boolean", "QUIC_TRANSPORT", "false"
-        }
-
-        nonRoot_game {
-            externalNativeBuild {
-                ndkBuild {
-                    arguments "PRODUCT_FLAVOR=nonRoot"
-                }
-            }
-
-            resValue "string",
-                    "obtainium_app_url",
-                    "https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.limelight.noir%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FClassicOldSong%2Fmoonlight-android%22%2C%22author%22%3A%22ClassicOldSong%22%2C%22name%22%3A%22Artemis%22%2C%22additionalSettings%22%3A%22%7B%5C%22apkFilterRegEx%5C%22%3A%5C%22nonRoot%5C%22%2C%5C%22matchGroutToUse%5C%22%3A%5C%22%241%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v(.%2B)%5C%22%7D%22%7D"
-
-            applicationId "com.limelight"
-            dimension "root"
-            buildConfigField "boolean", "ROOT_BUILD", "false"
-            buildConfigField "boolean", "QUIC_TRANSPORT", "false"
-        }
-
-        nonRoot_quic {
-            externalNativeBuild {
-                ndkBuild {
-                    arguments "PRODUCT_FLAVOR=nonRoot", "ARTEMIS_QUIC=1"
-                    targets "moonlight-core", "artemis-quic"
-                }
-            }
-
-            resValue "string",
-                    "obtainium_app_url",
-                    "https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.limelight.noir%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FClassicOldSong%2Fmoonlight-android%22%2C%22author%22%3A%22ClassicOldSong%22%2C%22name%22%3A%22Artemis%22%2C%22additionalSettings%22%3A%22%7B%5C%22apkFilterRegEx%5C%22%3A%5C%22nonRoot%5C%22%2C%5C%22matchGroutToUse%5C%22%3A%5C%22%241%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v(.%2B)%5C%22%7D%22%7D"
-
-            applicationId "com.limelight"
-            dimension "root"
-            buildConfigField "boolean", "ROOT_BUILD", "false"
-            buildConfigField "boolean", "QUIC_TRANSPORT", "true"
-        }
     }
 
     compileOptions {
@@ -122,8 +79,6 @@ android {
         debug {
             applicationIdSuffix ".noirdebug"
             resValue "string", "app_label", "Diana"
-            resValue "string", "app_label_root", "Diana (Root)"
-            resValue "string", "app_label_game", "Diana (Game)"
 
             // Instrumentation shares the target APK's Kotlin runtime. Keep debug unshrunk so
             // test-only calls to Kotlin facade classes cannot be subtracted from the test APK
@@ -164,8 +119,6 @@ android {
             // TL;DR: Leave the following line alone!
             applicationIdSuffix ".noir"
             resValue "string", "app_label", "Artemis"
-            resValue "string", "app_label_root", "Artemis (Root)"
-            resValue "string", "app_label_game", "Artemis (Game)"
 
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -178,29 +131,14 @@ android {
         }
     }
 
-    splits {
-        abi {
-            enable true
-            reset()
-            include "x86", "x86_64", "armeabi-v7a", "arm64-v8a"
+    sourceSets {
+        main {
+            jniLibs.srcDir "src/nonRoot_quic/jniLibs"
         }
     }
 
     testOptions {
         unitTests.includeAndroidResources = true
-    }
-}
-
-androidComponents {
-    onVariants(selector().withFlavor("root", "nonRoot_quic")) { variant ->
-        variant.outputs.each { output ->
-            def abiFilter = output.filters.find {
-                it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI
-            }
-            if (abiFilter != null && abiFilter.identifier != "arm64-v8a") {
-                output.enabled.set(false)
-            }
-        }
     }
 }
 

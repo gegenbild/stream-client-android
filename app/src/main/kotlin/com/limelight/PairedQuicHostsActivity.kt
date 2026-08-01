@@ -12,6 +12,7 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.limelight.nvstream.quic.HostSecurityBinding
 import com.limelight.nvstream.quic.QuicDisplayTarget
+import com.limelight.preferences.StreamSettings
 import java.util.Arrays
 
 /**
@@ -45,11 +46,6 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_paired_quic_hosts)
         bindViews()
-
-        if (!BuildConfig.QUIC_TRANSPORT) {
-            showUnavailable()
-            return
-        }
 
         val runtime =
             try {
@@ -107,6 +103,9 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         findViewById<Button>(R.id.paired_quic_hosts_close).setOnClickListener {
             finish()
         }
+        findViewById<Button>(R.id.paired_quic_hosts_settings).setOnClickListener {
+            startActivity(Intent(this, StreamSettings::class.java))
+        }
     }
 
     /**
@@ -161,7 +160,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     }
 
     /**
-     * Bind one paired Host row and its connection-test action.
+     * Bind one Paired Host row and its screen-loading action.
      *
      * @param row Inflated row root.
      * @param host Immutable Host presentation model.
@@ -187,26 +186,26 @@ class PairedQuicHostsActivity : AppCompatActivity() {
             host,
         )
 
-        val testButton =
-            row.findViewById<Button>(R.id.paired_quic_host_test_connection)
+        val chooseScreenButton =
+            row.findViewById<Button>(R.id.paired_quic_host_choose_screen)
         val canRefreshDisplays =
             host.connectionState != PairedQuicHostConnectionState.STARTING
-        testButton.isEnabled = canRefreshDisplays
-        testButton.setText(
-            if (host.connectionState == PairedQuicHostConnectionState.NOT_TESTED) {
+        chooseScreenButton.isEnabled = canRefreshDisplays
+        chooseScreenButton.setText(
+            if (host.connectionState == PairedQuicHostConnectionState.IDLE) {
                 R.string.paired_quic_hosts_choose_display
             } else {
                 R.string.paired_quic_hosts_refresh_displays
             },
         )
-        testButton.setOnClickListener {
+        chooseScreenButton.setOnClickListener {
             if (canRefreshDisplays) {
-                controller?.testSecureConnection(host.hostId)
+                controller?.loadScreensForHost(host.hostId)
             }
         }
         row.setOnClickListener {
             if (canRefreshDisplays) {
-                controller?.testSecureConnection(host.hostId)
+                controller?.loadScreensForHost(host.hostId)
             }
         }
         // Installing a listener makes a View clickable, so apply the state last.
@@ -214,15 +213,15 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     }
 
     /**
-     * Render one stable authenticated connection-test state.
+     * Render one stable authenticated Picker Connection state.
      *
      * @param host Host presentation model.
      * @return Localized status text.
      */
     private fun connectionStateText(host: PairedQuicHostModel): String =
         when (host.connectionState) {
-            PairedQuicHostConnectionState.NOT_TESTED -> {
-                getString(R.string.paired_quic_hosts_state_not_tested)
+            PairedQuicHostConnectionState.IDLE -> {
+                getString(R.string.paired_quic_hosts_state_idle)
             }
 
             PairedQuicHostConnectionState.STARTING -> {
@@ -451,10 +450,6 @@ class PairedQuicHostsActivity : AppCompatActivity() {
 
             PairedQuicHostFailure.CONTROL_PROBE_FAILED -> {
                 getString(R.string.paired_quic_hosts_failure_control_probe)
-            }
-
-            PairedQuicHostFailure.APP_LIST_FAILED -> {
-                getString(R.string.paired_quic_hosts_failure_app_list)
             }
 
             PairedQuicHostFailure.DISPLAY_CATALOG_FAILED -> {

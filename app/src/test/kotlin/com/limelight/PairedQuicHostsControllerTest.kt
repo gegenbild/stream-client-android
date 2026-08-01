@@ -57,7 +57,7 @@ class PairedQuicHostsControllerTest {
             assertEquals("first.example", models.last().hosts[0].routeHost)
             assertEquals(47989, models.last().hosts[0].quicPort)
             assertEquals(
-                PairedQuicHostConnectionState.NOT_TESTED,
+                PairedQuicHostConnectionState.IDLE,
                 models.last().hosts[0].connectionState,
             )
             assertEquals(
@@ -80,7 +80,7 @@ class PairedQuicHostsControllerTest {
         val controller = PairedQuicHostsController(gateway, models::add)
         try {
             controller.refresh()
-            assertTrue(controller.testSecureConnection(HOST_ID_TEXT))
+            assertTrue(controller.loadScreensForHost(HOST_ID_TEXT))
             assertEquals(
                 PairedQuicHostConnectionState.STARTING,
                 models.last().hosts.single().connectionState,
@@ -130,7 +130,7 @@ class PairedQuicHostsControllerTest {
         val controller = PairedQuicHostsController(gateway, models::add)
         try {
             controller.refresh()
-            controller.testSecureConnection(HOST_ID_TEXT)
+            controller.loadScreensForHost(HOST_ID_TEXT)
 
             assertEquals(1, handle.sendCalls.get())
             val ready = models.last().hosts.single()
@@ -156,7 +156,7 @@ class PairedQuicHostsControllerTest {
         val acceptedController = PairedQuicHostsController(acceptedGateway) { }
         try {
             acceptedController.refresh()
-            acceptedController.testSecureConnection(HOST_ID_TEXT)
+            acceptedController.loadScreensForHost(HOST_ID_TEXT)
             acceptedGateway.emit(StreamingSessionState.READY)
             acceptedGateway.emitHostPing(7, byteArrayOf(9, 8, 7))
 
@@ -179,7 +179,7 @@ class PairedQuicHostsControllerTest {
         val rejectedController = PairedQuicHostsController(rejectedGateway) { }
         try {
             rejectedController.refresh()
-            rejectedController.testSecureConnection(HOST_ID_TEXT)
+            rejectedController.loadScreensForHost(HOST_ID_TEXT)
             rejectedGateway.emit(StreamingSessionState.READY)
             rejectedGateway.emitHostPing(8, ByteArray(0))
 
@@ -210,7 +210,7 @@ class PairedQuicHostsControllerTest {
         val controller = PairedQuicHostsController(gateway) { }
         try {
             controller.refresh()
-            controller.testSecureConnection(HOST_ID_TEXT)
+            controller.loadScreensForHost(HOST_ID_TEXT)
 
             val authenticated = controller.model.hosts.single()
             assertEquals(
@@ -237,7 +237,7 @@ class PairedQuicHostsControllerTest {
         val controller = PairedQuicHostsController(gateway, models::add)
         try {
             controller.refresh()
-            controller.testSecureConnection(HOST_ID_TEXT)
+            controller.loadScreensForHost(HOST_ID_TEXT)
             gateway.emit(StreamingSessionState.READY)
             gateway.emitHostInfo(hostInfoResponse(41))
 
@@ -322,7 +322,7 @@ class PairedQuicHostsControllerTest {
         val controller = PairedQuicHostsController(gateway) { }
         try {
             controller.refresh()
-            controller.testSecureConnection(HOST_ID_TEXT)
+            controller.loadScreensForHost(HOST_ID_TEXT)
             gateway.emit(StreamingSessionState.READY)
             gateway.emitHostInfo(
                 hostInfoResponse(
@@ -372,7 +372,7 @@ class PairedQuicHostsControllerTest {
                 )
             try {
                 controller.refresh()
-                controller.testSecureConnection(HOST_ID_TEXT)
+                controller.loadScreensForHost(HOST_ID_TEXT)
 
                 val failed = models.last().hosts.single()
                 assertEquals(PairedQuicHostConnectionState.FAILED, failed.connectionState)
@@ -395,7 +395,7 @@ class PairedQuicHostsControllerTest {
         val controller = PairedQuicHostsController(gateway, models::add)
         try {
             controller.refresh()
-            controller.testSecureConnection(HOST_ID_TEXT)
+            controller.loadScreensForHost(HOST_ID_TEXT)
             gateway.emit(
                 StreamingSessionState.FAILED,
                 StreamingConnectionFailure.HANDSHAKE_FAILED,
@@ -407,7 +407,7 @@ class PairedQuicHostsControllerTest {
                 failed.transportFailure,
             )
 
-            controller.testSecureConnection(HOST_ID_TEXT)
+            controller.loadScreensForHost(HOST_ID_TEXT)
             gateway.emit(StreamingSessionState.CLOSED)
             failed = models.last().hosts.single()
             assertEquals(PairedQuicHostConnectionState.FAILED, failed.connectionState)
@@ -428,18 +428,18 @@ class PairedQuicHostsControllerTest {
         val controller = PairedQuicHostsController(gateway, models::add)
         try {
             controller.refresh()
-            controller.testSecureConnection(HOST_ID_TEXT)
+            controller.loadScreensForHost(HOST_ID_TEXT)
             controller.stop()
 
             assertEquals(1, handle.closeCalls.get())
             assertEquals(
-                PairedQuicHostConnectionState.NOT_TESTED,
+                PairedQuicHostConnectionState.IDLE,
                 models.last().hosts.single().connectionState,
             )
             gateway.emit(StreamingSessionState.READY)
             assertEquals(0, handle.sendCalls.get())
             assertEquals(
-                PairedQuicHostConnectionState.NOT_TESTED,
+                PairedQuicHostConnectionState.IDLE,
                 models.last().hosts.single().connectionState,
             )
         } finally {
@@ -491,7 +491,7 @@ class PairedQuicHostsControllerTest {
                     "Refresh did not enter its blocking directory read",
                     directoryReadStarted.await(5, TimeUnit.SECONDS),
                 )
-                assertTrue(controller.testSecureConnection(HOST_ID_TEXT))
+                assertTrue(controller.loadScreensForHost(HOST_ID_TEXT))
                 assertEquals(0, handle.closeCalls.get())
             } finally {
                 releaseDirectoryRead.countDown()
@@ -506,7 +506,7 @@ class PairedQuicHostsControllerTest {
             val refreshed = controller.model.hosts.single()
             assertEquals("refreshed.example", refreshed.routeHost)
             assertEquals(
-                PairedQuicHostConnectionState.NOT_TESTED,
+                PairedQuicHostConnectionState.IDLE,
                 refreshed.connectionState,
             )
         } finally {
@@ -593,7 +593,7 @@ class PairedQuicHostsControllerTest {
 
             assertTrue(models.last().loadFailed)
             assertTrue(models.last().hosts.isEmpty())
-            assertFalse(controller.testSecureConnection(HOST_ID_TEXT))
+            assertFalse(controller.loadScreensForHost(HOST_ID_TEXT))
             assertEquals(0, gateway.startCalls.get())
         } finally {
             controller.close()

@@ -404,7 +404,7 @@ class PairingQuicConnectionActorTest {
 
             assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
             assertTrue(fixture.proofs.cancelled.get())
-            assertEquals(1, fixture.persistence.discardCalls.get())
+            assertTrue(waitUntil { fixture.persistence.discardCalls.get() == 1 })
             assertNull(fixture.succeeded.get())
             assertNull(fixture.failed.get())
             assertSecretAndPayloadCleanup(fixture)

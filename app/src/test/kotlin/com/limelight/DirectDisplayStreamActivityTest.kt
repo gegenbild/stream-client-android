@@ -18,7 +18,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -37,7 +36,6 @@ class DirectDisplayStreamActivityTest {
      */
     @Test
     fun intentCarriesOnlyCanonicalSelectionIdentity() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val context = ApplicationProvider.getApplicationContext<Context>()
         val target =
             DirectDisplayLaunchTarget(
@@ -109,7 +107,6 @@ class DirectDisplayStreamActivityTest {
      */
     @Test
     fun invalidHandoffFinishesWithVisibleMessage() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller =
             Robolectric
@@ -130,12 +127,9 @@ class DirectDisplayStreamActivityTest {
         }
     }
 
-    /**
-     * Verifies the stream shell remains internal-only in the QUIC flavor.
-     */
+    /** Verifies the direct stream shell remains internal to the single product. */
     @Test
     fun manifestKeepsDirectStreamInternal() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val context = ApplicationProvider.getApplicationContext<Context>()
         val info =
             context.packageManager.getActivityInfo(
@@ -223,7 +217,6 @@ class DirectDisplayStreamActivityTest {
      */
     @Test
     fun videoSurfaceTouchNeverRevealsOverlay() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val context = ApplicationProvider.getApplicationContext<Context>()
         val activityController =
             Robolectric

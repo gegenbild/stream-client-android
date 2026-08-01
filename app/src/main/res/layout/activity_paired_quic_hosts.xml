@@ -31,6 +31,13 @@
         android:layout_marginTop="12dp"
         android:text="@string/paired_quic_hosts_refresh" />
 
+    <Button
+        android:id="@+id/paired_quic_hosts_settings"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="@string/paired_quic_hosts_settings" />
+
     <TextView
         android:id="@+id/paired_quic_hosts_load_error"
         android:layout_width="match_parent"

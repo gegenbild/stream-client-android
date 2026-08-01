@@ -1,8 +1,7 @@
 # MsQuic for Artemis Android
 
-This directory defines the auditable Android MsQuic input used by the
-`nonRoot_quic` Artemis product flavor. It does not change or replace the
-legacy `root` and `nonRoot_game` four-ABI variants.
+This directory defines the auditable Android MsQuic input used by the single
+Artemis QUIC screen-streaming product.
 
 ## Pinned inputs
 
@@ -63,7 +62,7 @@ The reviewed library lives only in:
 app/src/nonRoot_quic/jniLibs/arm64-v8a/libmsquic.so
 ```
 
-Build it with `assembleNonRoot_quicDebug` or
-`assembleNonRoot_quicRelease`. The flavor's `abiFilters` also prevents native
-outputs for x86, x86_64, and armeabi-v7a. No MsQuic library is added to
-legacy APKs.
+Build it with `assembleDebug` or `assembleRelease`. The application NDK filter
+admits only `arm64-v8a`, so no x86, x86_64, or armeabi-v7a APK can be emitted.
+The historical `nonRoot_quic` directory name remains only as the reviewed
+prebuilt's source location; it is not a product flavor.

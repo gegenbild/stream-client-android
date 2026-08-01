@@ -2,19 +2,20 @@ Quick-start guide: writing JVM/Robolectric unit tests for this repo
 ===================================================================
 
 0.  Where tests live  
-    • Path: `app/src/test/java/com/limelight/...` (plain JVM tests, *not* instrumented).  
-    • Build task:  
-      – Default flavour: `./gradlew :app:testNonRoot_gameDebugUnitTest`  
-      – Root flavour:   `./gradlew :app:testRootDebugUnitTest`  
-      – All:           `./gradlew :app:testDebugUnitTest`
+    • Paths: `app/src/test/java/com/limelight/...` and `app/src/test/kotlin/com/limelight/...`
+      (plain JVM tests, *not* instrumented).
+    • Build task: `./gradlew :app:testDebugUnitTest`
+    • All build-type unit tests: `./gradlew test`
+    • Tests run on the JDK 21 Gradle toolchain even when Gradle itself is launched
+      by a newer JDK, because Robolectric 4.16 cannot instrument Java 26 classes.
 
 1.  Dependencies & Gradle switches  
     `app/build.gradle` already contains everything you need:  
 
         testImplementation 'junit:junit:4.13.2'
-        testImplementation 'androidx.test:core:1.5.0'
-        testImplementation 'org.robolectric:robolectric:4.11.1'
-        testImplementation 'org.mockito:mockito-core:5.11.0'
+        testImplementation 'androidx.test:core:1.7.0'
+        testImplementation 'org.robolectric:robolectric:4.16'
+        testImplementation 'org.mockito:mockito-core:5.19.0'
 
     Extra flag:  
 
@@ -51,7 +52,7 @@ Quick-start guide: writing JVM/Robolectric unit tests for this repo
     }
     ```
 
-    • `@Config(sdk = {33})` makes Robolectric emulate Android 13 (matches `compileSdk 34` while staying stable).  
+    • `@Config(sdk = {33})` makes Robolectric emulate Android 13 while staying stable.
     • `shadows = …` suppresses native or platform calls:
 
       – `ShadowMoonBridge` eliminates the static initializer that tries `System.loadLibrary("moonbr")`, and provides minimal stubs/constants used by the app.  
@@ -112,7 +113,8 @@ Quick-start guide: writing JVM/Robolectric unit tests for this repo
     • **Native JNI classes** (MoonBridge, etc.) must *always* be shadowed or the test JVM will `UnsatisfiedLinkError`.  
     • **GameManager & BackdropFrameRenderer** are Android-T APIs; stubbing them prevents `ServiceManager` or `SurfaceFlinger` lookups.  
     • **Resources** – because `includeAndroidResources=true`, you can safely inflate real layout XML, but keep the SDK level in `@Config` ≥ the latest attribute you reference.  
-    • **Product flavours** – tests are compiled once per flavour; don’t hard-code `BuildConfig.APPLICATION_ID`, use `context.getPackageName()` when needed.  
+    • **Application IDs** – debug and release use different suffixes; don’t hard-code
+      `BuildConfig.APPLICATION_ID`, use `context.getPackageName()` when needed.
     • **Suppress noisy log spam** – call `TestLogSuppressor.install()` once per test-class (see above).  
 
 6.  Skeleton for a new test file  

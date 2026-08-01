@@ -33,6 +33,13 @@ gradle.projectsEvaluated {
 
 subprojects { subProj ->
     subProj.tasks.withType(Test).configureEach {
+        // Robolectric 4.16's bytecode instrumenter cannot parse Java 26 class
+        // files. Keep the Gradle daemon independent from unit-test execution by
+        // running Android JVM tests on a supported LTS toolchain.
+        javaLauncher = subProj.javaToolchains.launcherFor {
+            languageVersion = JavaLanguageVersion.of(21)
+        }
+
         // Always execute tests; bypass up-to-date checks
         outputs.upToDateWhen { false }
 

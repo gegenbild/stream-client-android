@@ -1,18 +1,19 @@
 package com.limelight
 
-import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.test.core.app.ApplicationProvider
 import com.limelight.nvstream.quic.QuicDisplayTarget
+import com.limelight.preferences.StreamSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -31,7 +32,6 @@ class PairedQuicHostsActivityTest {
      */
     @Test
     fun readyHostRequiresExplicitDisplaySelection() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val context = ApplicationProvider.getApplicationContext<Context>()
         val intent = PairedQuicHostsActivity.createIntent(context)
         val controller =
@@ -126,8 +126,10 @@ class PairedQuicHostsActivityTest {
                 row.findViewById<LinearLayout>(
                     R.id.paired_quic_host_display_choices,
                 )
-            assertTrue(state.contains("READY"))
-            assertTrue(state.contains("Choose a screen"))
+            assertEquals(
+                activity.getString(R.string.paired_quic_hosts_state_ready),
+                state,
+            )
             assertTrue(ping.contains("accepted by the local send queue"))
             assertTrue(ping.contains("waiting for the Host response"))
             assertTrue(displays.contains("1 available"))
@@ -178,7 +180,6 @@ class PairedQuicHostsActivityTest {
     /** Verifies every bounded Display is a distinct choice and only an explicit one is selected. */
     @Test
     fun displayCatalogBuildsOneChoicePerDisplay() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller =
             Robolectric
@@ -259,7 +260,6 @@ class PairedQuicHostsActivityTest {
      */
     @Test
     fun startingHostRowAndActionRemainDisabled() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
         val context = ApplicationProvider.getApplicationContext<Context>()
         val controller =
             Robolectric
@@ -304,7 +304,7 @@ class PairedQuicHostsActivityTest {
             assertFalse(row.isClickable)
             assertFalse(
                 row
-                    .findViewById<Button>(R.id.paired_quic_host_test_connection)
+                    .findViewById<Button>(R.id.paired_quic_host_choose_screen)
                     .isEnabled,
             )
         } finally {
@@ -315,23 +315,92 @@ class PairedQuicHostsActivityTest {
         }
     }
 
-    /**
-     * Verifies the page is an internal-only Activity in the QUIC product flavor.
-     */
+    /** Verifies the screen picker is the single exported product launcher. */
     @Test
-    fun manifestKeepsPairedHostPageInternal() {
-        assumeTrue(BuildConfig.QUIC_TRANSPORT)
+    fun manifestMakesScreenPickerTheOnlyLauncher() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val info =
-            context.packageManager.getActivityInfo(
-                ComponentName(context, PairedQuicHostsActivity::class.java),
-                0,
-            )
+        val launcherIntent =
+            Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setPackage(context.packageName)
+        val launchers = context.packageManager.queryIntentActivities(launcherIntent, 0)
 
-        assertFalse(info.exported)
+        assertEquals(1, launchers.size)
+        val info = launchers.single().activityInfo
+        assertTrue(info.exported)
+        assertEquals(PairedQuicHostsActivity::class.java.name, info.name)
         assertEquals(
-            context.getString(R.string.paired_quic_hosts_title),
+            context.getString(R.string.app_label),
             info.loadLabel(context.packageManager).toString(),
         )
+    }
+
+    /** Verifies the product manifest exposes only pairing and launch, without legacy permissions. */
+    @Test
+    fun manifestKeepsTheSingleProductBoundary() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val packageManager = context.packageManager
+        val packageInfo =
+            packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.GET_ACTIVITIES or PackageManager.GET_PERMISSIONS,
+            )
+        val exportedActivities =
+            packageInfo.activities
+                .orEmpty()
+                .filter { it.exported }
+                .map { it.name }
+                .toSet()
+        assertEquals(
+            setOf(
+                PairedQuicHostsActivity::class.java.name,
+                PairingInvitationActivity::class.java.name,
+            ),
+            exportedActivities,
+        )
+
+        val requestedPermissions = packageInfo.requestedPermissions.orEmpty().toSet()
+        val legacyPermissions =
+            setOf(
+                android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                android.Manifest.permission.READ_PHONE_STATE,
+                android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            )
+        assertTrue(requestedPermissions.intersect(legacyPermissions).isEmpty())
+        assertEquals(
+            context.getString(R.string.app_label),
+            context.applicationInfo.loadLabel(packageManager).toString(),
+        )
+    }
+
+    /** Verifies the single-product launcher keeps stream preferences reachable. */
+    @Test
+    fun launcherOpensStreamingSettings() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            assertTrue(
+                activity
+                    .findViewById<Button>(R.id.paired_quic_hosts_settings)
+                    .performClick(),
+            )
+            assertEquals(
+                StreamSettings::class.java.name,
+                shadowOf(activity).nextStartedActivity.component?.className,
+            )
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
     }
 }

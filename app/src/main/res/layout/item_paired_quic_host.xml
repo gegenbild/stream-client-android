@@ -65,10 +65,10 @@
         android:orientation="vertical" />
 
     <Button
-        android:id="@+id/paired_quic_host_test_connection"
+        android:id="@+id/paired_quic_host_choose_screen"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="10dp"
-        android:text="@string/paired_quic_hosts_test_connection" />
+        android:text="@string/paired_quic_hosts_choose_display" />
 
 </LinearLayout>
