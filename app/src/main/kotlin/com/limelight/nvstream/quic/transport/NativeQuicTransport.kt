@@ -64,6 +64,30 @@ internal interface NativeQuicBindings {
     ): Boolean
 
     /**
+     * Bind one active direct-display input sender after SESSION_READY.
+     */
+    fun configureDirectInputSender(
+        handle: Long,
+        config: DirectInputSendConfig,
+    ): Boolean
+
+    /**
+     * Submit one preface-free Reliable Input notification.
+     */
+    fun sendDirectInputReliable(
+        handle: Long,
+        frame: ByteArray,
+    ): Boolean
+
+    /**
+     * Submit one complete real-time input DATAGRAM.
+     */
+    fun sendDirectInputDatagram(
+        handle: Long,
+        datagram: ByteArray,
+    ): Boolean
+
+    /**
      * Request native connection shutdown.
      */
     fun close(
@@ -123,6 +147,8 @@ class NativeQuicTransport internal constructor(
     private val terminalDeliveryClaimed = AtomicBoolean(false)
     private val startAttempted = AtomicBoolean(false)
     private val promotionSucceeded = AtomicBoolean(false)
+    private val inputSenderConfigured = AtomicBoolean(false)
+    private val realtimeInputEnabled = AtomicBoolean(false)
     private val maximumVideoAccessUnitBytes = AtomicInteger(0)
     private val nativeCallLock = Any()
     private val listenerDeliveryLock = Any()
@@ -297,6 +323,65 @@ class NativeQuicTransport internal constructor(
                 accepted && isGenerationActive(generation)
             }
         }
+
+    override fun configureDirectInputSender(config: DirectInputSendConfig): Boolean =
+        synchronized(nativeCallLock) {
+            if (!promotionSucceeded.get() ||
+                inputSenderConfigured.get() ||
+                !isGenerationActive(generation)
+            ) {
+                false
+            } else {
+                val accepted = bindings.configureDirectInputSender(handle, config)
+                if (accepted) {
+                    realtimeInputEnabled.set(config.realtimeInputEnabled)
+                    inputSenderConfigured.set(true)
+                }
+                accepted && isGenerationActive(generation)
+            }
+        }
+
+    override fun sendDirectInputReliable(frame: ByteArray): Boolean {
+        require(frame.size == RELIABLE_TOUCH_EDGE_FRAME_BYTES) {
+            "frame must contain one exact $RELIABLE_TOUCH_EDGE_FRAME_BYTES-byte TOUCH_EDGE notification"
+        }
+        if (!inputSenderConfigured.get() || !isGenerationActive(generation)) {
+            return false
+        }
+        val owned = frame.clone()
+        return try {
+            synchronized(nativeCallLock) {
+                isGenerationActive(generation) &&
+                    inputSenderConfigured.get() &&
+                    bindings.sendDirectInputReliable(handle, owned)
+            }
+        } finally {
+            Arrays.fill(owned, 0.toByte())
+        }
+    }
+
+    override fun sendDirectInputDatagram(datagram: ByteArray): Boolean {
+        require(datagram.size == TOUCH_MOVE_DATAGRAM_BYTES) {
+            "datagram must contain one exact $TOUCH_MOVE_DATAGRAM_BYTES-byte TOUCH_MOVE record"
+        }
+        if (!inputSenderConfigured.get() ||
+            !realtimeInputEnabled.get() ||
+            !isGenerationActive(generation)
+        ) {
+            return false
+        }
+        val owned = datagram.clone()
+        return try {
+            synchronized(nativeCallLock) {
+                isGenerationActive(generation) &&
+                    inputSenderConfigured.get() &&
+                    realtimeInputEnabled.get() &&
+                    bindings.sendDirectInputDatagram(handle, owned)
+            }
+        } finally {
+            Arrays.fill(owned, 0.toByte())
+        }
+    }
 
     override fun close() {
         close(DEFAULT_APP_CODE)
@@ -960,6 +1045,8 @@ class NativeQuicTransport internal constructor(
             )
         const val MAX_STREAM_CALLBACK_BYTES = 64 * 1024
         const val MAX_STREAM_SEND_BYTES = MAX_STREAM_CALLBACK_BYTES + 24
+        const val RELIABLE_TOUCH_EDGE_FRAME_BYTES = 72
+        const val TOUCH_MOVE_DATAGRAM_BYTES = 40
         const val MAX_VIDEO_FRAME_ID = 0x7fff_ffffL
         const val UNSIGNED_INT_MAX = 0xffff_ffffL
         const val MAX_IN_FLIGHT_SEND_COUNT = 32
@@ -1036,6 +1123,25 @@ class NativeQuicTransport internal constructor(
         ): Boolean
 
         @JvmStatic
+        private external fun nativeConfigureDirectInputSender(
+            handle: Long,
+            sessionWireId: Long,
+            realtimeInputEnabled: Boolean,
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativeSendDirectInputReliable(
+            handle: Long,
+            frame: ByteArray,
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativeSendDirectInputDatagram(
+            handle: Long,
+            datagram: ByteArray,
+        ): Boolean
+
+        @JvmStatic
         private external fun nativeClose(
             handle: Long,
             appCode: Long,
@@ -1094,6 +1200,26 @@ class NativeQuicTransport internal constructor(
                     config.codecConfigurationGeneration,
                     config.maximumVideoAccessUnitBytes,
                 )
+
+            override fun configureDirectInputSender(
+                handle: Long,
+                config: DirectInputSendConfig,
+            ): Boolean =
+                nativeConfigureDirectInputSender(
+                    handle,
+                    config.sessionWireId,
+                    config.realtimeInputEnabled,
+                )
+
+            override fun sendDirectInputReliable(
+                handle: Long,
+                frame: ByteArray,
+            ): Boolean = nativeSendDirectInputReliable(handle, frame)
+
+            override fun sendDirectInputDatagram(
+                handle: Long,
+                datagram: ByteArray,
+            ): Boolean = nativeSendDirectInputDatagram(handle, datagram)
 
             override fun close(
                 handle: Long,

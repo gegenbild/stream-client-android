@@ -211,6 +211,35 @@ class H264VideoReceiveConfig(
 }
 
 /**
+ * Immutable sender binding for one authenticated direct-display input session.
+ *
+ * <p>The native transport installs this binding only after the correlated SESSION_READY success.
+ * It opens no stream during configuration, so input can never be emitted as admission or 0-RTT
+ * data.
+ *
+ * @property sessionWireId Exact nonzero active Stream Session wire identifier.
+ * @property realtimeInputEnabled Must be true: direct touch is negotiated only as the atomic
+ * reliable-edge and real-time-move pair.
+ */
+class DirectInputSendConfig(
+    val sessionWireId: Long,
+    val realtimeInputEnabled: Boolean,
+) {
+    init {
+        require(sessionWireId in 1..UNSIGNED_INT_MAX) {
+            "sessionWireId must be a nonzero unsigned 32-bit value"
+        }
+        require(realtimeInputEnabled) {
+            "direct touch requires the atomic reliable-edge and real-time-move pair"
+        }
+    }
+
+    private companion object {
+        const val UNSIGNED_INT_MAX = 0xffff_ffffL
+    }
+}
+
+/**
  * Instance-owned QUIC connection transport.
  *
  * <p>Implementations serialize callbacks but do not implement pairing, Client Proof, or the
@@ -266,6 +295,36 @@ interface QuicTransport : Closeable {
      * @return Whether the receiver became active for this connection.
      */
     fun configureH264VideoReceiver(config: H264VideoReceiveConfig): Boolean = false
+
+    /**
+     * Bind the sole post-SESSION_READY Reliable Input Lane and input DATAGRAM sender.
+     *
+     * <p>When real-time input is enabled, configuration succeeds only after QUIC DATAGRAM sending
+     * is negotiated with capacity for the exact 40-byte TOUCH_MOVE record.
+     *
+     * @param config Exact active session identity and negotiated real-time capability.
+     * @return Whether the sender became active exactly once.
+     */
+    fun configureDirectInputSender(config: DirectInputSendConfig): Boolean
+
+    /**
+     * Send one complete preface-free INPUT_RELIABLE notification.
+     *
+     * <p>The transport prepends the Reliable Input Lane preface exactly once, on the first
+     * accepted 72-byte notification. Rejection means no bytes from this notification were queued.
+     *
+     * @param frame Canonical message envelope and payload copied synchronously.
+     * @return Whether native retained the complete reliable notification.
+     */
+    fun sendDirectInputReliable(frame: ByteArray): Boolean
+
+    /**
+     * Send one complete canonical real-time input DATAGRAM.
+     *
+     * @param datagram Exact 40-byte common header, input-state header, and TOUCH_MOVE body.
+     * @return Whether the negotiated native DATAGRAM sender retained the payload.
+     */
+    fun sendDirectInputDatagram(datagram: ByteArray): Boolean
 
     /**
      * Close and release this connection with an application error code.

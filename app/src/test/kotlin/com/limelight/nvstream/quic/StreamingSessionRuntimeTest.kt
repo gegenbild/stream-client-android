@@ -1,5 +1,9 @@
 package com.limelight.nvstream.quic
 
+import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
+import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
+import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.transport.VideoReceiveLimits
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -442,8 +446,8 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
-     * Verifies the public handle routes non-blocking Control writes only to its exact current READY
-     * actor and defensively owns every caller array.
+     * Verifies the public handle routes non-blocking Control and input writes only to its exact
+     * current READY actor and defensively owns every caller array.
      */
     @Test
     fun readyHandleRoutesOutboundControlAndRejectsStaleReplacement() {
@@ -460,6 +464,23 @@ class StreamingSessionRuntimeTest {
             assertNull(handle.requestIdr())
             assertNull(handle.requestFreshIdr())
             assertFalse(handle.confirmVideoRecovery(1))
+            val touchUpdate =
+                DirectDisplayTouchUpdate(
+                    DirectDisplayTouchPhase.MOVE,
+                    DirectDisplayTouchContact(
+                        contactId = 7L,
+                        normalizedX = 100,
+                        normalizedY = 200,
+                        normalizedPressure = 300,
+                        normalizedMajor = 400,
+                        normalizedMinor = 200,
+                        rotationCentidegrees = -250,
+                    ),
+                )
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                handle.sendDirectDisplayTouch(touchUpdate),
+            )
             assertFalse(handle.sendPingResponse(3, byteArrayOf()))
             assertFalse(handle.finishControlStream())
             assertEquals(0, actor.controlRequestCalls.get())
@@ -478,6 +499,11 @@ class StreamingSessionRuntimeTest {
             assertEquals(3L, handle.requestIdr())
             assertEquals(3L, handle.requestFreshIdr())
             assertTrue(handle.confirmVideoRecovery(77))
+            actor.touchSubmitResult.set(DirectDisplayInputSubmitResult.DROPPED)
+            assertEquals(
+                DirectDisplayInputSubmitResult.DROPPED,
+                handle.sendDirectDisplayTouch(touchUpdate),
+            )
             assertTrue(handle.sendPingResponse(2, pingToken))
             assertTrue(handle.finishControlStream())
             requestPayload.fill(0)
@@ -498,6 +524,8 @@ class StreamingSessionRuntimeTest {
             assertEquals(2, actor.requestIdrCalls.get())
             assertEquals(1, actor.confirmVideoRecoveryCalls.get())
             assertEquals(77L, actor.lastConfirmedRecoveryFrameId.get())
+            assertEquals(1, actor.touchSubmitCalls.get())
+            assertEquals(touchUpdate, actor.lastTouchUpdate.get())
             assertSame(startSessionRequest, actor.lastStartSessionRequest.get())
             assertSame(sessionReadyRequest, actor.lastSessionReadyRequest.get())
             assertEquals(1, actor.pingResponseCalls.get())
@@ -516,7 +544,12 @@ class StreamingSessionRuntimeTest {
             assertNull(handle.requestIdr())
             assertNull(handle.requestFreshIdr())
             assertFalse(handle.confirmVideoRecovery(2))
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                handle.sendDirectDisplayTouch(touchUpdate),
+            )
             assertEquals(0, replacementActor.controlRequestCalls.get())
+            assertEquals(0, replacementActor.touchSubmitCalls.get())
             assertEquals(3L, replacement.sendControlRequest(0x0200, byteArrayOf(3)))
             replacement.close()
         } finally {
@@ -1463,6 +1496,7 @@ class StreamingSessionRuntimeTest {
         val sessionReadyRequestCalls = AtomicInteger()
         val requestIdrCalls = AtomicInteger()
         val confirmVideoRecoveryCalls = AtomicInteger()
+        val touchSubmitCalls = AtomicInteger()
         val pingResponseCalls = AtomicInteger()
         val finishCalls = AtomicInteger()
         val lastRequestPayload = AtomicReference<ByteArray?>()
@@ -1471,8 +1505,11 @@ class StreamingSessionRuntimeTest {
         val lastStartSessionRequest = AtomicReference<StartSessionRequest?>()
         val lastSessionReadyRequest = AtomicReference<SessionReadyRequest?>()
         val lastConfirmedRecoveryFrameId = AtomicLong()
+        val lastTouchUpdate = AtomicReference<DirectDisplayTouchUpdate?>()
         val lastPingToken = AtomicReference<ByteArray?>()
         val requestResult = AtomicReference<Long?>(3L)
+        val touchSubmitResult =
+            AtomicReference(DirectDisplayInputSubmitResult.ACCEPTED)
         val pingResult = AtomicBoolean(true)
         val finishResult = AtomicBoolean(true)
         @Volatile
@@ -1536,6 +1573,14 @@ class StreamingSessionRuntimeTest {
             confirmVideoRecoveryCalls.incrementAndGet()
             lastConfirmedRecoveryFrameId.set(frameId)
             return true
+        }
+
+        override fun sendDirectDisplayTouch(
+            update: DirectDisplayTouchUpdate,
+        ): DirectDisplayInputSubmitResult {
+            touchSubmitCalls.incrementAndGet()
+            lastTouchUpdate.set(update)
+            return touchSubmitResult.get()
         }
 
         override fun sendPingResponse(

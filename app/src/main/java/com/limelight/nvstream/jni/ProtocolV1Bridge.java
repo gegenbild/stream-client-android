@@ -651,6 +651,94 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode one canonical reliable direct-display touch lifecycle edge.
+     *
+     * <p>The returned frame contains the INPUT_RELIABLE notification envelope and its strict
+     * TOUCH_EDGE payload. It deliberately excludes the Reliable Input Lane preface, which the
+     * transport prepends exactly once.
+     *
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param contactId Unsigned 32-bit contact identifier.
+     * @param event Touch event: 1 down, 2 up, or 3 cancel.
+     * @param x Normalized unsigned 16-bit horizontal coordinate.
+     * @param y Normalized unsigned 16-bit vertical coordinate.
+     * @param pressure Normalized unsigned 16-bit pressure.
+     * @param major Normalized unsigned 16-bit major contact axis.
+     * @param minor Normalized unsigned 16-bit minor contact axis.
+     * @param rotationCentidegrees Signed 16-bit clockwise rotation from screen vertical.
+     * @return Complete preface-free INPUT_RELIABLE notification.
+     */
+    public static byte[] encodeDirectInputTouchEdge(
+            long inputSequence,
+            long contactId,
+            int event,
+            int x,
+            int y,
+            int pressure,
+            int major,
+            int minor,
+            int rotationCentidegrees) {
+        byte[] encoded =
+                nativeEncodeDirectInputTouchEdge(
+                        inputSequence,
+                        contactId,
+                        event,
+                        x,
+                        y,
+                        pressure,
+                        major,
+                        minor,
+                        rotationCentidegrees);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 TOUCH_EDGE encoder returned no result");
+        }
+        return encoded;
+    }
+
+    /**
+     * Encode one canonical real-time direct-display touch move.
+     *
+     * @param sessionWireId Exact nonzero active Stream Session wire identifier.
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param contactId Unsigned 32-bit contact identifier.
+     * @param x Normalized unsigned 16-bit horizontal coordinate.
+     * @param y Normalized unsigned 16-bit vertical coordinate.
+     * @param pressure Normalized unsigned 16-bit pressure.
+     * @param major Normalized unsigned 16-bit major contact axis.
+     * @param minor Normalized unsigned 16-bit minor contact axis.
+     * @param rotationCentidegrees Signed 16-bit clockwise rotation from screen vertical.
+     * @return Complete 40-byte real-time input DATAGRAM.
+     */
+    public static byte[] encodeDirectInputTouchMove(
+            long sessionWireId,
+            long inputSequence,
+            long contactId,
+            int x,
+            int y,
+            int pressure,
+            int major,
+            int minor,
+            int rotationCentidegrees) {
+        byte[] encoded =
+                nativeEncodeDirectInputTouchMove(
+                        sessionWireId,
+                        inputSequence,
+                        contactId,
+                        x,
+                        y,
+                        pressure,
+                        major,
+                        minor,
+                        rotationCentidegrees);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 TOUCH_MOVE encoder returned no result");
+        }
+        return encoded;
+    }
+
+    /**
      * Require native acceptance of one exact canonical credential SPKI.
      *
      * @param scheme Fixed credential scheme.
@@ -793,6 +881,28 @@ public final class ProtocolV1Bridge {
     private static native byte[] nativeEncodePostReadyPingResponse(
             long correlationId,
             byte[] token);
+
+    private static native byte[] nativeEncodeDirectInputTouchEdge(
+            long inputSequence,
+            long contactId,
+            int event,
+            int x,
+            int y,
+            int pressure,
+            int major,
+            int minor,
+            int rotationCentidegrees);
+
+    private static native byte[] nativeEncodeDirectInputTouchMove(
+            long sessionWireId,
+            long inputSequence,
+            long contactId,
+            int x,
+            int y,
+            int pressure,
+            int major,
+            int minor,
+            int rotationCentidegrees);
 
     private static native void nativeValidateCredentialSpki(
             int scheme,

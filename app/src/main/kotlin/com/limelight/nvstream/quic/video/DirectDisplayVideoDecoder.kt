@@ -229,6 +229,7 @@ private class AndroidMediaCodecVideoBackend(
     private val firstSurfaceReleaseReported = AtomicBoolean(false)
     private val firstRenderReported = AtomicBoolean(false)
     private val bufferInfo = MediaCodec.BufferInfo()
+    private val submissionPlanner = DirectDisplayH264SubmissionPlanner()
     private var codec: MediaCodec? = null
     private var started = false
     private var renderCallbackThread: HandlerThread? = null
@@ -238,8 +239,12 @@ private class AndroidMediaCodecVideoBackend(
     }
 
     override fun flush() {
-        codecCall {
-            requireCodec().flush()
+        try {
+            codecCall {
+                requireCodec().flush()
+            }
+        } finally {
+            submissionPlanner.reset()
         }
     }
 
@@ -248,39 +253,69 @@ private class AndroidMediaCodecVideoBackend(
     ): DirectDisplayVideoBackendSubmitResult =
         codecCall {
             val activeCodec = requireCodec()
-            val inputIndex = activeCodec.dequeueInputBuffer(0L)
-            if (inputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                return@codecCall DirectDisplayVideoBackendSubmitResult.TRY_AGAIN
-            }
-            if (inputIndex < 0) {
-                throw DirectDisplayVideoBackendException(
-                    DirectDisplayVideoDecoderFailureReason.CODEC_FAILURE,
-                    IllegalStateException("unexpected MediaCodec input result $inputIndex"),
-                )
-            }
-            val inputBuffer =
-                activeCodec.getInputBuffer(inputIndex)
-                    ?: throw DirectDisplayVideoBackendException(
-                        DirectDisplayVideoDecoderFailureReason.CODEC_FAILURE,
-                        IllegalStateException("MediaCodec returned a null input buffer"),
-                    )
-            prepareInputBuffer(inputBuffer, frame.bytes.size)
-            inputBuffer.put(frame.bytes)
-            val presentationTimeUs =
-                DirectDisplayPresentationTime.fromFrameId(frame.frameId)
-            val flags =
-                if (frame.keyFrame) {
-                    MediaCodec.BUFFER_FLAG_KEY_FRAME
-                } else {
-                    0
+            while (true) {
+                val inputPlan =
+                    try {
+                        submissionPlanner.nextInput(frame)
+                    } catch (failure: DirectDisplayH264AccessUnitException) {
+                        throw DirectDisplayVideoBackendException(
+                            DirectDisplayVideoDecoderFailureReason.MALFORMED_ACCESS_UNIT,
+                            failure,
+                        )
+                    }
+                val inputIndex = activeCodec.dequeueInputBuffer(0L)
+                if (inputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    return@codecCall DirectDisplayVideoBackendSubmitResult.TRY_AGAIN
                 }
-            activeCodec.queueInputBuffer(
-                inputIndex,
-                0,
-                frame.bytes.size,
-                presentationTimeUs,
-                flags,
-            )
+                if (inputIndex < 0) {
+                    throw DirectDisplayVideoBackendException(
+                        DirectDisplayVideoDecoderFailureReason.CODEC_FAILURE,
+                        IllegalStateException("unexpected MediaCodec input result $inputIndex"),
+                    )
+                }
+                val inputBuffer =
+                    activeCodec.getInputBuffer(inputIndex)
+                        ?: throw DirectDisplayVideoBackendException(
+                            DirectDisplayVideoDecoderFailureReason.CODEC_FAILURE,
+                            IllegalStateException("MediaCodec returned a null input buffer"),
+                        )
+                prepareInputBuffer(inputBuffer, inputPlan.byteCount)
+                inputPlan.copyTo(frame.bytes, inputBuffer)
+                val codecConfiguration =
+                    inputPlan.kind ==
+                        DirectDisplayH264InputKind.CODEC_CONFIGURATION
+                val presentationTimeUs =
+                    if (codecConfiguration) {
+                        0L
+                    } else {
+                        DirectDisplayPresentationTime.fromFrameId(frame.frameId)
+                    }
+                val flags =
+                    when {
+                        codecConfiguration -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                        frame.keyFrame -> MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        else -> 0
+                    }
+                activeCodec.queueInputBuffer(
+                    inputIndex,
+                    0,
+                    inputPlan.byteCount,
+                    presentationTimeUs,
+                    flags,
+                )
+                val completed =
+                    try {
+                        submissionPlanner.inputQueued(frame, inputPlan)
+                    } catch (failure: DirectDisplayH264AccessUnitException) {
+                        throw DirectDisplayVideoBackendException(
+                            DirectDisplayVideoDecoderFailureReason.MALFORMED_ACCESS_UNIT,
+                            failure,
+                        )
+                    }
+                if (completed) {
+                    break
+                }
+            }
             DirectDisplayVideoBackendSubmitResult.SUBMITTED
         }
 
@@ -321,6 +356,7 @@ private class AndroidMediaCodecVideoBackend(
         if (!closed.compareAndSet(false, true)) {
             return
         }
+        submissionPlanner.reset()
         val activeCodec = codec
         codec = null
         var fatalCleanupFailure = stopRenderCallbackThread()

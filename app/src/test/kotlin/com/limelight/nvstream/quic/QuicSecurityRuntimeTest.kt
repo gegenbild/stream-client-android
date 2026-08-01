@@ -1,6 +1,8 @@
 package com.limelight.nvstream.quic
 
 import com.limelight.BuildConfig
+import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
@@ -490,7 +492,7 @@ class QuicSecurityRuntimeTest {
 
     /**
      * Verifies the paired-Host convenience API resolves route and port inside the runtime while
-     * advertising only the currently implemented empty capability set.
+     * advertising the direct-display real-time input capability.
      */
     @Test
     fun pairedHostStreamingConvenienceApiUsesCurrentDurableEndpoint() {
@@ -543,6 +545,11 @@ class QuicSecurityRuntimeTest {
 
                     override fun confirmVideoRecovery(frameId: Long): Boolean = false
 
+                    override fun sendDirectDisplayTouch(
+                        update: DirectDisplayTouchUpdate,
+                    ): DirectDisplayInputSubmitResult =
+                        DirectDisplayInputSubmitResult.NOT_READY
+
                     override fun sendPingResponse(
                         correlationId: Long,
                         token: ByteArray,
@@ -571,7 +578,7 @@ class QuicSecurityRuntimeTest {
             assertTrue(result is StreamingSessionStartResult.Started)
             assertEquals("current-endpoint.example", capturedRoute)
             assertEquals(48017, capturedPort)
-            assertEquals(0L, capturedCapabilities)
+            assertEquals(1L shl 1, capturedCapabilities)
             assertEquals("Artemis/${BuildConfig.VERSION_NAME}", capturedSoftwareVersion)
             (result as StreamingSessionStartResult.Started).handle.close()
             assertTrue(actorClosed)

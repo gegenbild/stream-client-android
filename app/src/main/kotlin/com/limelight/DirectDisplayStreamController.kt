@@ -16,6 +16,8 @@ import com.limelight.nvstream.quic.StreamingSessionHandle
 import com.limelight.nvstream.quic.StreamingSessionListener
 import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
+import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoSubmitResult
 import java.io.Closeable
@@ -1816,7 +1818,13 @@ internal class DirectDisplayStreamController(
                 event.generation == readyGeneration
             ) {
                 handleToClose =
-                    failLocked(DirectDisplayStreamFailure.VIDEO_PIPELINE_FAILED)
+                    failLocked(
+                        if (result == DirectDisplayVideoSubmitResult.DECODER_FAILED) {
+                            DirectDisplayStreamFailure.VIDEO_DECODER_FAILED
+                        } else {
+                            DirectDisplayStreamFailure.VIDEO_PIPELINE_FAILED
+                        },
+                    )
                 published = currentModel
             } else {
                 handleToClose = null
@@ -1858,6 +1866,42 @@ internal class DirectDisplayStreamController(
             if (failure is VirtualMachineError || failure is ThreadDeath) {
                 throw failure
             }
+        }
+    }
+
+    /**
+     * Submit one canonical touch update only to the exact active direct-display session.
+     *
+     * <p>Input becomes eligible after SESSION_READY activates the direct session, including the
+     * short interval while the decoder is waiting for its first Surface frame. A concurrent stop
+     * or replacement cannot redirect this update to another Host or stream.
+     *
+     * @param update Immutable normalized touch update.
+     * @return Exact actor disposition, or NOT_READY outside the active direct session.
+     */
+    fun submitTouchUpdate(
+        update: DirectDisplayTouchUpdate,
+    ): DirectDisplayInputSubmitResult {
+        val currentHandle =
+            synchronized(lock) {
+                if (!closed &&
+                    (
+                        currentModel.state == DirectDisplayStreamState.WAITING_FOR_VIDEO ||
+                            currentModel.state == DirectDisplayStreamState.STREAMING
+                    )
+                ) {
+                    handle
+                } else {
+                    null
+                }
+            } ?: return DirectDisplayInputSubmitResult.NOT_READY
+        return try {
+            currentHandle.sendDirectDisplayTouch(update)
+        } catch (failure: Throwable) {
+            if (failure is VirtualMachineError || failure is ThreadDeath) {
+                throw failure
+            }
+            DirectDisplayInputSubmitResult.FAILED
         }
     }
 

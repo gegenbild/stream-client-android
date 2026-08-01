@@ -1,5 +1,7 @@
 package com.limelight.nvstream.quic
 
+import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.transport.VideoReceiveLimits
 import java.io.Closeable
 import java.nio.ByteBuffer
@@ -520,6 +522,19 @@ interface StreamingSessionHandle : Closeable {
     fun confirmVideoRecovery(frameId: Long): Boolean
 
     /**
+     * Submit one canonical touch update to the authenticated direct-display input sender.
+     *
+     * <p>This method is non-blocking. Reliable lifecycle edges are either retained or fail the
+     * connection closed; a coalescible MOVE may be dropped under bounded transport pressure.
+     *
+     * @param update Immutable normalized touch update.
+     * @return Exact input-sender disposition.
+     */
+    fun sendDirectDisplayTouch(
+        update: DirectDisplayTouchUpdate,
+    ): DirectDisplayInputSubmitResult
+
+    /**
      * Queue one successful response to a peer PING request.
      *
      * @param correlationId Correlation ID copied from the peer request.
@@ -652,6 +667,16 @@ internal interface StreamingSessionActor : Closeable {
      * @return Whether an outstanding recovery consumed the confirmation.
      */
     fun confirmVideoRecovery(frameId: Long): Boolean
+
+    /**
+     * Submit one canonical direct-display touch update.
+     *
+     * @param update Immutable normalized touch update.
+     * @return Exact actor disposition.
+     */
+    fun sendDirectDisplayTouch(
+        update: DirectDisplayTouchUpdate,
+    ): DirectDisplayInputSubmitResult
 
     /**
      * Queue one canonical PING response and synchronously copy [token].
@@ -816,6 +841,11 @@ internal class StreamingSessionRuntime(
 
         override fun confirmVideoRecovery(frameId: Long): Boolean =
             confirmVideoRecoveryFromHandle(session, frameId)
+
+        override fun sendDirectDisplayTouch(
+            update: DirectDisplayTouchUpdate,
+        ): DirectDisplayInputSubmitResult =
+            sendDirectDisplayTouchFromHandle(session, update)
 
         override fun sendPingResponse(
             correlationId: Long,
@@ -1579,6 +1609,34 @@ internal class StreamingSessionRuntime(
                 }
             } ?: return false
         return actor.confirmVideoRecovery(frameId)
+    }
+
+    /**
+     * Route one input update only through the exact current READY session.
+     *
+     * <p>The actor performs the stronger direct-session STREAMING and authenticated-input-sender
+     * checks. Runtime ownership rejection is reported as [DirectDisplayInputSubmitResult.NOT_READY]
+     * without touching a replacement session.
+     *
+     * @param session Session captured by the public handle.
+     * @param update Immutable normalized touch update.
+     * @return Exact actor disposition or NOT_READY for a stale handle.
+     */
+    private fun sendDirectDisplayTouchFromHandle(
+        session: Session,
+        update: DirectDisplayTouchUpdate,
+    ): DirectDisplayInputSubmitResult {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return DirectDisplayInputSubmitResult.NOT_READY
+        return actor.sendDirectDisplayTouch(update)
     }
 
     /**

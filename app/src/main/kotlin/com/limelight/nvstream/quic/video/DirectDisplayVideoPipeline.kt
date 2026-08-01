@@ -42,10 +42,16 @@ data class DirectDisplayVideoDecoderLimits(
     }
 
     companion object {
-        /** Default in-flight plus queued access-unit count retained by the low-latency pipeline. */
-        const val DEFAULT_MAXIMUM_OWNED_FRAMES = 2
+        /**
+         * Default in-flight plus queued access-unit count retained by the low-latency pipeline.
+         *
+         * <p>One worker-owned frame plus at most two queued frames absorbs the bounded decoder
+         * warm-up handoff without turning temporary codec backpressure into a deep latency queue.
+         * The independent byte budget remains the authoritative encoded-memory ceiling.
+         */
+        const val DEFAULT_MAXIMUM_OWNED_FRAMES = 3
 
-        /** Default aggregate encoded-byte budget for two maximum-sized access units. */
+        /** Default aggregate encoded-byte budget independent of the access-unit count ceiling. */
         const val DEFAULT_MAXIMUM_OWNED_BYTES = 16 * 1024 * 1024
 
         /** Default negotiated single-access-unit byte ceiling. */
@@ -117,7 +123,15 @@ enum class DirectDisplayVideoSubmitResult {
     /** The frame identifier was duplicate, stale, or outside the protocol range. */
     STALE_FRAME,
 
-    /** The decoder has failed or closed. */
+    /**
+     * The decoder has already entered a terminal failure state.
+     *
+     * <p>The corresponding terminal listener callback may still be queued. This result preserves
+     * the decoder-failure disposition across that asynchronous callback boundary.
+     */
+    DECODER_FAILED,
+
+    /** The decoder was explicitly closed. */
     CLOSED,
 }
 
@@ -139,6 +153,9 @@ enum class DirectDisplayVideoDecoderFailureReason {
 
     /** A codec input buffer was smaller than the access unit being submitted. */
     INPUT_BUFFER_TOO_SMALL,
+
+    /** A complete access unit contradicted Annex-B framing or its key-frame metadata. */
+    MALFORMED_ACCESS_UNIT,
 
     /** The codec announced visible dimensions other than those negotiated. */
     OUTPUT_FORMAT_MISMATCH,
@@ -508,8 +525,12 @@ internal class DirectDisplayVideoPipeline(
             synchronized(lock) {
                 val current = configuration
                 when {
-                    closed || terminalFailure != null -> {
+                    closed -> {
                         DirectDisplayVideoSubmitResult.CLOSED
+                    }
+
+                    terminalFailure != null -> {
+                        DirectDisplayVideoSubmitResult.DECODER_FAILED
                     }
 
                     current == null -> {

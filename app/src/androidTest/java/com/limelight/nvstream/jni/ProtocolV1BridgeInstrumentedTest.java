@@ -322,6 +322,91 @@ public final class ProtocolV1BridgeInstrumentedTest {
     }
 
     /**
+     * Verifies strict shared-codec bytes and Java-to-wire range checks for direct touch input.
+     */
+    @Test
+    public void directTouchInputEncodingIsCanonical() {
+        byte[] edgeBody = ByteBuffer.allocate(18)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putInt(0xa1b2c3d4)
+                .put((byte) 1)
+                .put((byte) 0)
+                .putShort((short) 0x1122)
+                .putShort((short) 0x3344)
+                .putShort((short) 0x5566)
+                .putShort((short) 0x7788)
+                .putShort((short) 0x99aa)
+                .putShort((short) -1234)
+                .array();
+        byte[] edgePayload = concatenate(
+                concatenate(
+                        tlv(1, scalarInt(0x01020304)),
+                        tlv(2, scalarShort(0x0104))),
+                tlv(3, edgeBody));
+        byte[] expectedEdge = controlFrame(0x0400, 0x0004, 0, 0, edgePayload);
+        assertArrayEquals(
+                expectedEdge,
+                ProtocolV1Bridge.encodeDirectInputTouchEdge(
+                        0x01020304L,
+                        0xa1b2c3d4L,
+                        1,
+                        0x1122,
+                        0x3344,
+                        0x5566,
+                        0x7788,
+                        0x99aa,
+                        -1234));
+
+        byte[] expectedMove = ByteBuffer.allocate(40)
+                .order(ByteOrder.BIG_ENDIAN)
+                .put((byte) 0x05)
+                .put((byte) 0)
+                .putShort((short) 0)
+                .putInt(0x11223344)
+                .putInt(0)
+                .putInt(0x01020304)
+                .putInt(0x01020304)
+                .putShort((short) 0x0003)
+                .putShort((short) 16)
+                .putInt(0xa1b2c3d4)
+                .putShort((short) 0x1122)
+                .putShort((short) 0x3344)
+                .putShort((short) 0x5566)
+                .putShort((short) 0x7788)
+                .putShort((short) 0x99aa)
+                .putShort((short) -1234)
+                .array();
+        assertArrayEquals(
+                expectedMove,
+                ProtocolV1Bridge.encodeDirectInputTouchMove(
+                        0x11223344L,
+                        0x01020304L,
+                        0xa1b2c3d4L,
+                        0x1122,
+                        0x3344,
+                        0x5566,
+                        0x7788,
+                        0x99aa,
+                        -1234));
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputTouchEdge(
+                        0, 1, 1, 0, 0, 0, 0, 0, 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputTouchEdge(
+                        1, 1, 4, 0, 0, 0, 0, 0, 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputTouchEdge(
+                        1, 1, 3, 1, 0, 0, 0, 0, 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputTouchMove(
+                        0, 1, 1, 0, 0, 0, 0, 0, 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputTouchMove(
+                        1, 1, 1, 0x10000, 0, 0, 0, 0, 0));
+    }
+
+    /**
      * Verifies complete GET_HOST_INFO response decoding and strict envelope ownership.
      */
     @Test

@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <moonlight/protocol/client_proof.h>
 #include <moonlight/protocol/control.h>
+#include <moonlight/protocol/input.h>
 #include <moonlight/protocol/pairing.h>
 #include <moonlight/protocol/session.h>
 #include <moonlight/protocol/wire.h>
@@ -128,6 +129,13 @@
 #define STREAMING_ADMISSION_RESPONSE_SIZE                                      \
   (2u * MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                          \
    MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_RESPONSE_PAYLOAD_SIZE)
+
+/**
+ * @brief Exact complete preface-free reliable TOUCH_EDGE notification size.
+ */
+#define TOUCH_EDGE_NOTIFICATION_SIZE                                           \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE)
 
 /**
  * @brief Throws a Java IllegalArgumentException for one failed native codec
@@ -984,6 +992,178 @@ cleanup:
   secure_clear(&writer, sizeof(writer));
   secure_clear(payload, sizeof(payload));
   secure_clear(token, sizeof(token));
+  return output;
+}
+
+/**
+ * @brief Test whether Java touch geometry fits the canonical wire scalars.
+ *
+ * @param x Normalized horizontal coordinate.
+ * @param y Normalized vertical coordinate.
+ * @param pressure Normalized pressure.
+ * @param major Normalized major contact axis.
+ * @param minor Normalized minor contact axis.
+ * @param rotation_centidegrees Signed contact rotation.
+ * @return True only when every value fits its exact wire integer.
+ */
+static bool touch_geometry_is_in_range(jint x, jint y, jint pressure,
+                                       jint major, jint minor,
+                                       jint rotation_centidegrees) {
+  return x >= 0 && x <= (jint)UINT16_MAX && y >= 0 && y <= (jint)UINT16_MAX &&
+         pressure >= 0 && pressure <= (jint)UINT16_MAX && major >= 0 &&
+         major <= (jint)UINT16_MAX && minor >= 0 && minor <= (jint)UINT16_MAX &&
+         rotation_centidegrees >= (jint)INT16_MIN &&
+         rotation_centidegrees <= (jint)INT16_MAX;
+}
+
+/**
+ * @brief Encode one canonical reliable direct-display TOUCH_EDGE notification.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param input_sequence Nonzero unsigned 32-bit shared input sequence.
+ * @param contact_id Unsigned 32-bit contact identifier.
+ * @param event Defined reliable touch lifecycle event.
+ * @param x Normalized horizontal coordinate.
+ * @param y Normalized vertical coordinate.
+ * @param pressure Normalized pressure.
+ * @param major Normalized major contact axis.
+ * @param minor Normalized minor contact axis.
+ * @param rotation_centidegrees Signed rotation from screen vertical.
+ * @return Complete preface-free notification, or null with an exception
+ * pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeDirectInputTouchEdge(
+    JNIEnv *env, jclass clazz, jlong input_sequence, jlong contact_id,
+    jint event, jint x, jint y, jint pressure, jint major, jint minor,
+    jint rotation_centidegrees) {
+  MoonlightProtocolV1TouchEdge edge;
+  MoonlightProtocolV1MessageEnvelope envelope;
+  uint8_t encoded[TOUCH_EDGE_NOTIFICATION_SIZE];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&edge, 0, sizeof(edge));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(encoded, 0, sizeof(encoded));
+
+  if (input_sequence <= 0 || (uint64_t)input_sequence > UINT32_MAX ||
+      contact_id < 0 || (uint64_t)contact_id > UINT32_MAX ||
+      !touch_geometry_is_in_range(x, y, pressure, major, minor,
+                                  rotation_centidegrees)) {
+    throw_illegal_argument(
+        env, "TOUCH_EDGE numeric field is outside its wire range");
+    goto cleanup;
+  }
+
+  edge.input_sequence = (uint32_t)input_sequence;
+  edge.contact = (uint32_t)contact_id;
+  edge.event = (MoonlightProtocolV1TouchEvent)event;
+  edge.x = (uint16_t)x;
+  edge.y = (uint16_t)y;
+  edge.pressure = (uint16_t)pressure;
+  edge.major = (uint16_t)major;
+  edge.minor = (uint16_t)minor;
+  edge.rotation_centidegrees = (int16_t)rotation_centidegrees;
+  result = MoonlightProtocolV1EncodeTouchEdgePayload(
+      &edge, encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE, &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "TOUCH_EDGE payload", result);
+    goto cleanup;
+  }
+  if (payload_size != MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE) {
+    throw_illegal_state(env, "TOUCH_EDGE encoder returned a noncanonical size");
+    goto cleanup;
+  }
+
+  envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_INPUT_RELIABLE;
+  envelope.flags = MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_NOTIFICATION;
+  envelope.payload_length = (uint32_t)payload_size;
+  envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
+  envelope.correlation_id = 0;
+  result = MoonlightProtocolV1EncodeMessageEnvelope(
+      &envelope, MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_PAYLOAD_MAX, encoded,
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "TOUCH_EDGE notification envelope", result);
+    goto cleanup;
+  }
+  output = create_byte_array(env, encoded, sizeof(encoded));
+
+cleanup:
+  secure_clear(encoded, sizeof(encoded));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(&edge, sizeof(edge));
+  return output;
+}
+
+/**
+ * @brief Encode one canonical direct-display TOUCH_MOVE DATAGRAM.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param session_wire_id Exact nonzero active Stream Session identifier.
+ * @param input_sequence Nonzero unsigned 32-bit shared input sequence.
+ * @param contact_id Unsigned 32-bit contact identifier.
+ * @param x Normalized horizontal coordinate.
+ * @param y Normalized vertical coordinate.
+ * @param pressure Normalized pressure.
+ * @param major Normalized major contact axis.
+ * @param minor Normalized minor contact axis.
+ * @param rotation_centidegrees Signed rotation from screen vertical.
+ * @return Complete canonical DATAGRAM, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeDirectInputTouchMove(
+    JNIEnv *env, jclass clazz, jlong session_wire_id, jlong input_sequence,
+    jlong contact_id, jint x, jint y, jint pressure, jint major, jint minor,
+    jint rotation_centidegrees) {
+  MoonlightProtocolV1TouchMove move;
+  uint8_t encoded[MOONLIGHT_PROTOCOL_V1_TOUCH_MOVE_DATAGRAM_SIZE];
+  size_t encoded_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&move, 0, sizeof(move));
+  memset(encoded, 0, sizeof(encoded));
+
+  if (session_wire_id <= 0 || (uint64_t)session_wire_id > UINT32_MAX ||
+      input_sequence <= 0 || (uint64_t)input_sequence > UINT32_MAX ||
+      contact_id < 0 || (uint64_t)contact_id > UINT32_MAX ||
+      !touch_geometry_is_in_range(x, y, pressure, major, minor,
+                                  rotation_centidegrees)) {
+    throw_illegal_argument(
+        env, "TOUCH_MOVE numeric field is outside its wire range");
+    goto cleanup;
+  }
+
+  move.input_sequence = (uint32_t)input_sequence;
+  move.contact = (uint32_t)contact_id;
+  move.x = (uint16_t)x;
+  move.y = (uint16_t)y;
+  move.pressure = (uint16_t)pressure;
+  move.major = (uint16_t)major;
+  move.minor = (uint16_t)minor;
+  move.rotation_centidegrees = (int16_t)rotation_centidegrees;
+  result = MoonlightProtocolV1EncodeTouchMoveDatagram(
+      (uint32_t)session_wire_id, &move, encoded, sizeof(encoded),
+      &encoded_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "TOUCH_MOVE DATAGRAM", result);
+    goto cleanup;
+  }
+  if (encoded_size != sizeof(encoded)) {
+    throw_illegal_state(env, "TOUCH_MOVE encoder returned a noncanonical size");
+    goto cleanup;
+  }
+  output = create_byte_array(env, encoded, sizeof(encoded));
+
+cleanup:
+  secure_clear(encoded, sizeof(encoded));
+  secure_clear(&move, sizeof(move));
   return output;
 }
 

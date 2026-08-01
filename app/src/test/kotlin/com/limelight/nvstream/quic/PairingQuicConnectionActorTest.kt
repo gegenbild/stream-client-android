@@ -1,5 +1,6 @@
 package com.limelight.nvstream.quic
 
+import com.limelight.nvstream.quic.transport.DirectInputSendConfig
 import com.limelight.nvstream.quic.transport.QuicNativeStatus
 import com.limelight.nvstream.quic.transport.QuicTransport
 import com.limelight.nvstream.quic.transport.QuicTransportConfig
@@ -900,6 +901,12 @@ class PairingQuicConnectionActorTest {
         }
 
         override fun promote(): Boolean = throw AssertionError("Pairing transport must never be promoted")
+
+        override fun configureDirectInputSender(config: DirectInputSendConfig): Boolean = false
+
+        override fun sendDirectInputReliable(frame: ByteArray): Boolean = false
+
+        override fun sendDirectInputDatagram(datagram: ByteArray): Boolean = false
 
         override fun close(appCode: Long) {
             closeCalls.incrementAndGet()

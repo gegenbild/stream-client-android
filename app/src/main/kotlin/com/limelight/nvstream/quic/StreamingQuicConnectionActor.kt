@@ -1,6 +1,12 @@
 package com.limelight.nvstream.quic
 
 import com.limelight.nvstream.jni.ProtocolV1Bridge
+import com.limelight.nvstream.quic.input.DirectDisplayInputCodec
+import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
+import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
+import com.limelight.nvstream.quic.input.NativeDirectDisplayInputCodec
+import com.limelight.nvstream.quic.transport.DirectInputSendConfig
 import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
 import com.limelight.nvstream.quic.transport.NativeQuicTransport
 import com.limelight.nvstream.quic.transport.QuicNativeStatus
@@ -848,12 +854,13 @@ fun interface StreamingConnectionListener {
  * @param transportFactory Instance transport factory.
  * @param admissionCodec Shared protocol codec.
  * @param controlCodec Shared post-READY Control-frame codec.
+ * @param inputCodec Shared direct-display input codec.
  * @param authorizationUpdater Atomic durable authorization-observation updater.
  * @param actorQueueCapacity Maximum queued actor tasks.
  * @param connectionTimeoutMillis Deadline from start until a TLS handshake event is accepted.
  * @param admissionTimeoutMillis Deadline after TLS completion.
  */
-class StreamingQuicConnectionActor @JvmOverloads constructor(
+internal class StreamingQuicConnectionActor @JvmOverloads constructor(
     private val host: String,
     private val port: Int,
     private val binding: HostSecurityBinding,
@@ -865,6 +872,7 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         QuicTransportFactory { NativeQuicTransport(it) },
     private val admissionCodec: StreamingAdmissionCodec = NativeStreamingAdmissionCodec(),
     private val controlCodec: StreamingControlCodec = NativeStreamingControlCodec(),
+    private val inputCodec: DirectDisplayInputCodec = NativeDirectDisplayInputCodec,
     private val authorizationUpdater: ObservedAuthorizationUpdater =
         unavailableAuthorizationUpdater,
     actorQueueCapacity: Int = DEFAULT_ACTOR_QUEUE_CAPACITY,
@@ -1131,6 +1139,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
     private var directSessionState = DirectSessionState.IDLE
     private var acceptedStartSession: StartSessionResponse? = null
     private var configuredSessionReadyRequest: SessionReadyRequest? = null
+    private var directInputSenderReady = false
+    private var nextInputSequence = FIRST_INPUT_SEQUENCE
     private var videoRecoveryState = VideoRecoveryState.IDLE
     private var videoRecoveryCorrelationId: Long? = null
     private var videoRecoveryReissueRequested = false
@@ -1469,6 +1479,78 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             encoded?.let { Arrays.fill(it, 0.toByte()) }
         }
         return correlationId
+    }
+
+    /**
+     * Submit one touch update through the exact active direct-display input sender.
+     *
+     * <p>Reliable lifecycle edges are never silently dropped. A native rejection of DOWN, UP, or
+     * CANCEL fails the connection closed. MOVE is coalescible and may report [DirectDisplayInputSubmitResult.DROPPED]
+     * without affecting a later state. Both lanes allocate from one nonzero unsigned 32-bit
+     * sequence space.
+     *
+     * @param update Immutable canonical touch update.
+     * @return Exact transport disposition.
+     */
+    fun sendDirectDisplayTouch(
+        update: DirectDisplayTouchUpdate,
+    ): DirectDisplayInputSubmitResult {
+        var fatalFailure = false
+        val result =
+            synchronized(terminalPublicationLock) {
+                val proposal = acceptedStartSession
+                if (terminalClaim != TerminalClaim.NONE ||
+                    closeRequested.get() ||
+                    state != State.READY ||
+                    directSessionState != DirectSessionState.STREAMING ||
+                    !directInputSenderReady ||
+                    proposal == null
+                ) {
+                    return@synchronized DirectDisplayInputSubmitResult.NOT_READY
+                }
+                val sequence = nextInputSequence
+                val encoded =
+                    try {
+                        if (update.phase == DirectDisplayTouchPhase.MOVE) {
+                            inputCodec.encodeTouchMoveDatagram(
+                                proposal.sessionWireId,
+                                sequence,
+                                update.contact,
+                            )
+                        } else {
+                            inputCodec.encodeReliableTouchEdge(sequence, update)
+                        }
+                    } catch (_: IllegalArgumentException) {
+                        fatalFailure = true
+                        return@synchronized DirectDisplayInputSubmitResult.FAILED
+                    } catch (_: IllegalStateException) {
+                        fatalFailure = true
+                        return@synchronized DirectDisplayInputSubmitResult.FAILED
+                    }
+                try {
+                    val accepted =
+                        if (update.phase == DirectDisplayTouchPhase.MOVE) {
+                            transport.sendDirectInputDatagram(encoded)
+                        } else {
+                            transport.sendDirectInputReliable(encoded)
+                        }
+                    if (accepted) {
+                        nextInputSequence = incrementInputSequence(sequence)
+                        DirectDisplayInputSubmitResult.ACCEPTED
+                    } else if (update.phase == DirectDisplayTouchPhase.MOVE) {
+                        DirectDisplayInputSubmitResult.DROPPED
+                    } else {
+                        fatalFailure = true
+                        DirectDisplayInputSubmitResult.FAILED
+                    }
+                } finally {
+                    Arrays.fill(encoded, 0.toByte())
+                }
+            }
+        if (fatalFailure) {
+            requestClose(RESOURCE_LIMIT_CODE)
+        }
+        return result
     }
 
     /**
@@ -2751,6 +2833,33 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             check(envelope.payloadLength == 0) {
                 "SESSION_READY success payload must be empty"
             }
+            val hostCapabilities =
+                checkNotNull(admittedHostCapabilities) {
+                    "SESSION_READY success lost negotiated Host capabilities"
+                }
+            check(
+                capabilityBits and
+                    hostCapabilities and
+                    CAPABILITY_REALTIME_INPUT_DATAGRAM != 0L,
+            ) {
+                "Direct-display touch input was not negotiated"
+            }
+            check(
+                binding.observedAcl and
+                    HostSecurityBinding.ACL_PERMISSION_SEND_INPUT != 0L,
+            ) {
+                "The paired Principal does not authorize direct-display input"
+            }
+            check(
+                transport.configureDirectInputSender(
+                    DirectInputSendConfig(
+                        expectedResponse.request.sessionWireId,
+                        realtimeInputEnabled = true,
+                    ),
+                ),
+            ) {
+                "Native direct-display input sender rejected SESSION_READY"
+            }
             synchronized(terminalPublicationLock) {
                 check(directSessionState == DirectSessionState.READY_PENDING) {
                     "SESSION_READY success arrived outside its pending state"
@@ -2761,6 +2870,8 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
                 ) {
                     "SESSION_READY correlation ownership changed"
                 }
+                directInputSenderReady = true
+                nextInputSequence = FIRST_INPUT_SEQUENCE
                 directSessionState = DirectSessionState.STREAMING
             }
             check(
@@ -3845,6 +3956,19 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
             false
         }
 
+    /**
+     * Advance the shared nonzero unsigned 32-bit input serial.
+     *
+     * @param current Current value in the inclusive range 1 through 0xffffffff.
+     * @return Next value with zero skipped after wrap.
+     */
+    private fun incrementInputSequence(current: Long): Long =
+        if (current == MAX_INPUT_SEQUENCE) {
+            FIRST_INPUT_SEQUENCE
+        } else {
+            current + 1L
+        }
+
     private companion object {
         const val DEFAULT_ACTOR_QUEUE_CAPACITY = 32
         const val MAX_ACTOR_QUEUE_CAPACITY = 256
@@ -3856,6 +3980,9 @@ class StreamingQuicConnectionActor @JvmOverloads constructor(
         const val PROOF_SEND_TAG = 1L
         const val FIRST_CONTROL_SEND_TAG = 2L
         const val FIRST_CONTROL_CORRELATION_ID = 3L
+        const val FIRST_INPUT_SEQUENCE = 1L
+        const val MAX_INPUT_SEQUENCE = 0xffff_ffffL
+        const val CAPABILITY_REALTIME_INPUT_DATAGRAM = 1L shl 1
         const val EXHAUSTED_CONTROL_CORRELATION_ID = 0L
         const val MAX_PENDING_OUTBOUND_SENDS = 8
         const val MAX_PENDING_RESPONSES = 8

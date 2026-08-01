@@ -1,0 +1,106 @@
+package com.limelight.nvstream.quic.input
+
+import com.limelight.nvstream.jni.ProtocolV1Bridge
+
+/**
+ * Stable disposition of one direct-display input update.
+ */
+enum class DirectDisplayInputSubmitResult {
+    /** The exact reliable record or DATAGRAM was retained by native transport. */
+    ACCEPTED,
+
+    /** A coalescible MOVE was not retained and may be replaced by a newer state. */
+    DROPPED,
+
+    /** SESSION_READY has not yet activated the authenticated input sender. */
+    NOT_READY,
+
+    /** A required lifecycle edge or local codec operation failed and the connection is closing. */
+    FAILED,
+}
+
+/**
+ * Canonical wire-codec boundary for direct-display touch input.
+ *
+ * <p>The connection actor owns the shared input sequence. Implementations receive one immutable
+ * contact and return a newly owned complete frame suitable for the exact QUIC lane.
+ */
+internal interface DirectDisplayInputCodec {
+    /**
+     * Encode one reliable touch lifecycle edge.
+     *
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param update DOWN, UP, or CANCEL update.
+     * @return Complete preface-free INPUT_RELIABLE notification.
+     */
+    fun encodeReliableTouchEdge(
+        inputSequence: Long,
+        update: DirectDisplayTouchUpdate,
+    ): ByteArray
+
+    /**
+     * Encode one coalescible current touch state.
+     *
+     * @param sessionWireId Exact nonzero active Stream Session identifier.
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param contact Current MOVE contact.
+     * @return Complete canonical real-time input DATAGRAM.
+     */
+    fun encodeTouchMoveDatagram(
+        sessionWireId: Long,
+        inputSequence: Long,
+        contact: DirectDisplayTouchContact,
+    ): ByteArray
+}
+
+/**
+ * Production codec backed by the shared moonlight-common-c implementation.
+ */
+internal object NativeDirectDisplayInputCodec : DirectDisplayInputCodec {
+    override fun encodeReliableTouchEdge(
+        inputSequence: Long,
+        update: DirectDisplayTouchUpdate,
+    ): ByteArray {
+        val event =
+            when (update.phase) {
+                DirectDisplayTouchPhase.DOWN -> TOUCH_EVENT_DOWN
+                DirectDisplayTouchPhase.UP -> TOUCH_EVENT_UP
+                DirectDisplayTouchPhase.CANCEL -> TOUCH_EVENT_CANCEL
+                DirectDisplayTouchPhase.MOVE -> {
+                    throw IllegalArgumentException("MOVE belongs on the input DATAGRAM channel")
+                }
+            }
+        return ProtocolV1Bridge.encodeDirectInputTouchEdge(
+            inputSequence,
+            update.contact.contactId,
+            event,
+            update.contact.normalizedX,
+            update.contact.normalizedY,
+            update.contact.normalizedPressure,
+            update.contact.normalizedMajor,
+            update.contact.normalizedMinor,
+            update.contact.rotationCentidegrees,
+        )
+    }
+
+    override fun encodeTouchMoveDatagram(
+        sessionWireId: Long,
+        inputSequence: Long,
+        contact: DirectDisplayTouchContact,
+    ): ByteArray =
+        ProtocolV1Bridge.encodeDirectInputTouchMove(
+            sessionWireId,
+            inputSequence,
+            contact.contactId,
+            contact.normalizedX,
+            contact.normalizedY,
+            contact.normalizedPressure,
+            contact.normalizedMajor,
+            contact.normalizedMinor,
+            contact.rotationCentidegrees,
+        )
+
+    private const val TOUCH_EVENT_DOWN = 1
+    private const val TOUCH_EVENT_UP = 2
+    private const val TOUCH_EVENT_CANCEL = 3
+}

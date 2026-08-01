@@ -35,6 +35,9 @@
 #include <utility>
 #include <vector>
 
+#include <moonlight/protocol/input.h>
+#include <moonlight/protocol/wire.h>
+
 #include "native_quic_security.h"
 #include "native_quic_send_budget.h"
 #include "native_quic_video_reassembler.h"
@@ -75,6 +78,18 @@ constexpr std::size_t MAX_CERTIFICATE_BYTES =
     64 * 1024; ///< Portable leaf DER input cap.
 constexpr std::size_t MAX_NATIVE_HANDLES =
     64; ///< Process-wide Java-owned connection cap.
+constexpr std::size_t MAX_RELIABLE_INPUT_FRAME_BYTES =
+    MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
+    MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE; ///< Exact preface-free
+                                                   ///< TOUCH_EDGE notification.
+constexpr std::size_t MAX_INPUT_DATAGRAM_BYTES =
+    MOONLIGHT_PROTOCOL_V1_TOUCH_MOVE_DATAGRAM_SIZE; ///< Exact TOUCH_MOVE
+                                                    ///< DATAGRAM size.
+constexpr std::size_t MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS =
+    8; ///< Maximum coalescible MOVE sends retained by MsQuic.
+constexpr std::size_t MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES =
+    MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS *
+    MAX_INPUT_DATAGRAM_BYTES; ///< Aggregate real-time input ownership ceiling.
 constexpr char PAIRING_ALPN[] =
     "sunshine-pair/1"; ///< Pairing protocol-v1 ALPN.
 constexpr char STREAMING_ALPN[] =
@@ -91,6 +106,8 @@ constexpr QUIC_REGISTRATION_CONFIG REGISTRATION_CONFIG{
 
 static_assert(sizeof(REGULAR_EXPORTER_LABEL) == 33);
 static_assert(sizeof(PINNED_MSQUIC_GIT_HASH) == 41);
+static_assert(MAX_RELIABLE_INPUT_FRAME_BYTES == 72);
+static_assert(MAX_INPUT_DATAGRAM_BYTES == 40);
 
 /**
  * @brief Native connection lifecycle states.
@@ -135,6 +152,15 @@ struct callback_methods_t {
 };
 
 /**
+ * @brief Identifies the asynchronous operation owning one send context.
+ */
+enum class send_kind_e {
+  control,        ///< Bidirectional Control Lane stream send.
+  reliable_input, ///< Unidirectional Reliable Input Lane stream send.
+  input_datagram, ///< Coalescible real-time input DATAGRAM send.
+};
+
+/**
  * @brief Send storage retained until MsQuic reports `SEND_COMPLETE`.
  */
 struct send_context_t {
@@ -144,6 +170,8 @@ struct send_context_t {
   std::int64_t tag{};   ///< Opaque Java correlation tag.
   std::size_t
       reserved_bytes{}; ///< Connection budget returned with send ownership.
+  send_kind_e kind{
+      send_kind_e::control}; ///< Completion routing for this owned send.
 
   /**
    * @brief Erase the owned payload before releasing its allocation.
@@ -409,6 +437,55 @@ bool valid_host_text(std::string_view host) noexcept {
   return std::all_of(host.begin(), host.end(), [](unsigned char byte) {
     return byte >= 0x21 && byte <= 0x7e;
   });
+}
+
+/**
+ * @brief Validate one complete preface-free Reliable Input notification.
+ *
+ * @param frame Candidate canonical envelope and payload.
+ * @return Whether the frame is exactly one bounded INPUT_RELIABLE notification.
+ */
+bool valid_reliable_input_frame(std::span<const std::uint8_t> frame) noexcept {
+  if (frame.size() != MAX_RELIABLE_INPUT_FRAME_BYTES) {
+    return false;
+  }
+  MoonlightProtocolV1MessageEnvelope envelope{};
+  if (MoonlightProtocolV1DecodeMessageEnvelope(
+          frame.data(), frame.size(),
+          MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE,
+          &envelope) != MOONLIGHT_PROTOCOL_RESULT_OK ||
+      envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_INPUT_RELIABLE ||
+      envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_NOTIFICATION ||
+      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id != 0 ||
+      envelope.payload_length !=
+          MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE) {
+    return false;
+  }
+
+  MoonlightProtocolV1TouchEdge edge{};
+  return MoonlightProtocolV1DecodeTouchEdgePayload(
+             frame.data() + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+             envelope.payload_length, &edge) == MOONLIGHT_PROTOCOL_RESULT_OK;
+}
+
+/**
+ * @brief Validate one complete canonical TOUCH_MOVE DATAGRAM.
+ *
+ * @param session_wire_id Exact configured active Stream Session.
+ * @param datagram Candidate complete real-time input DATAGRAM.
+ * @return Whether the common codec accepts the exact session-bound record.
+ */
+bool valid_touch_move_datagram(
+    std::uint32_t session_wire_id,
+    std::span<const std::uint8_t> datagram) noexcept {
+  if (datagram.size() != MAX_INPUT_DATAGRAM_BYTES) {
+    return false;
+  }
+  MoonlightProtocolV1TouchMove move{};
+  return MoonlightProtocolV1DecodeTouchMoveDatagram(
+             session_wire_id, datagram.data(), datagram.size(), &move) ==
+         MOONLIGHT_PROTOCOL_RESULT_OK;
 }
 
 /**
@@ -784,6 +861,221 @@ public:
   }
 
   /**
+   * @brief Bind one direct-display input sender after SESSION_READY succeeds.
+   *
+   * @param session_wire_id Exact active Stream Session wire identifier.
+   * @param realtime_input_enabled Whether real-time input DATAGRAMs were
+   * negotiated.
+   * @return Whether the sender binding was installed exactly once.
+   */
+  bool configure_direct_input_sender(std::uint32_t session_wire_id,
+                                     bool realtime_input_enabled) noexcept {
+    std::lock_guard lg{state_lock_};
+    if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
+        cleanup_started_ || close_requested_ || session_wire_id == 0 ||
+        input_sender_configured_ || !realtime_input_enabled ||
+        !datagram_send_enabled_ ||
+        datagram_max_send_length_ < MAX_INPUT_DATAGRAM_BYTES) {
+      return false;
+    }
+    input_session_wire_id_ = session_wire_id;
+    realtime_input_enabled_ = realtime_input_enabled;
+    input_sender_configured_ = true;
+    return true;
+  }
+
+  /**
+   * @brief Send one complete Reliable Input notification.
+   *
+   * The first accepted send prepends the exact session-bound lane preface. The
+   * stream is opened only after input sender configuration, which itself is
+   * permitted only after SESSION_READY success.
+   *
+   * @param frame Complete preface-free notification copied from Java.
+   * @return Whether MsQuic retained the entire reliable record.
+   */
+  bool send_direct_input_reliable(std::vector<std::uint8_t> frame) noexcept {
+    cleanse_guard_t frame_guard{frame};
+    if (!valid_reliable_input_frame(frame)) {
+      return false;
+    }
+
+    std::lock_guard send_lg{send_lock_};
+    const QUIC_API_TABLE *api = nullptr;
+    HQUIC connection = nullptr;
+    HQUIC stream = nullptr;
+    std::uint32_t session_wire_id = 0;
+    {
+      std::lock_guard lg{state_lock_};
+      if (cleanup_started_ || close_requested_ || phase_ != phase_e::promoted ||
+          !connection_ || !api_ || !input_sender_configured_ ||
+          (input_stream_opened_ && !input_stream_)) {
+        return false;
+      }
+      api = api_;
+      connection = connection_;
+      stream = input_stream_;
+      session_wire_id = input_session_wire_id_;
+      ++active_native_calls_;
+    }
+    native_call_release_t release{*this};
+
+    if (!stream) {
+      HQUIC opened = nullptr;
+      if (QUIC_FAILED(api->StreamOpen(
+              connection, QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL,
+              input_stream_callback, callback_cookie_, &opened))) {
+        return false;
+      }
+      bool reject_opened = false;
+      {
+        std::lock_guard lg{state_lock_};
+        if (cleanup_started_ || close_requested_ ||
+            phase_ != phase_e::promoted || input_stream_opened_) {
+          reject_opened = true;
+        } else {
+          input_stream_ = opened;
+          input_stream_opened_ = true;
+          stream = opened;
+        }
+      }
+      if (reject_opened) {
+        api->StreamClose(opened);
+        return false;
+      }
+      const std::uint16_t priority = std::numeric_limits<std::uint16_t>::max();
+      if (QUIC_FAILED(api->SetParam(stream, QUIC_PARAM_STREAM_PRIORITY,
+                                    sizeof(priority), &priority))) {
+        begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+        return false;
+      }
+      const QUIC_STATUS start_status =
+          api->StreamStart(stream, QUIC_STREAM_START_FLAG_IMMEDIATE |
+                                       QUIC_STREAM_START_FLAG_SHUTDOWN_ON_FAIL);
+      if (QUIC_FAILED(start_status)) {
+        {
+          std::lock_guard lg{state_lock_};
+          if (input_stream_ == stream) {
+            input_stream_ = nullptr;
+          }
+          if (!retired_input_stream_) {
+            retired_input_stream_ = stream;
+          }
+        }
+        begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+        return false;
+      }
+    }
+
+    const bool include_preface = !input_preface_submitted_;
+    std::vector<std::uint8_t> storage;
+    try {
+      storage.resize(
+          frame.size() +
+          (include_preface ? MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE : 0));
+    } catch (...) {
+      return false;
+    }
+    cleanse_guard_t storage_guard{storage};
+    std::size_t offset = 0;
+    if (include_preface) {
+      const MoonlightProtocolV1LanePreface preface{
+          .kind = MOONLIGHT_PROTOCOL_V1_LANE_RELIABLE_INPUT,
+          .session_wire_id = session_wire_id,
+      };
+      if (MoonlightProtocolV1EncodeLanePreface(&preface, storage.data(),
+                                               storage.size()) !=
+          MOONLIGHT_PROTOCOL_RESULT_OK) {
+        return false;
+      }
+      offset = MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE;
+    }
+    std::copy(frame.begin(), frame.end(), storage.begin() + offset);
+
+    std::unique_ptr<send_context_t> context{new (std::nothrow) send_context_t};
+    if (!context) {
+      return false;
+    }
+    context->storage = std::move(storage);
+    context->buffer.Length =
+        static_cast<std::uint32_t>(context->storage.size());
+    context->buffer.Buffer = context->storage.data();
+    context->reserved_bytes = context->storage.size();
+    context->kind = send_kind_e::reliable_input;
+    if (!reserve_outbound_send(context->reserved_bytes)) {
+      return false;
+    }
+    send_context_t *const send_context = context.release();
+    const QUIC_STATUS send_status = api->StreamSend(
+        stream, &send_context->buffer, 1, QUIC_SEND_FLAG_NONE, send_context);
+    if (QUIC_FAILED(send_status)) {
+      release_outbound_send(send_context->reserved_bytes);
+      std::unique_ptr<send_context_t> rejected_context{send_context};
+      return false;
+    }
+    input_preface_submitted_ = true;
+    return true;
+  }
+
+  /**
+   * @brief Send one coalescible real-time input DATAGRAM.
+   *
+   * @param datagram Complete canonical input DATAGRAM copied from Java.
+   * @return Whether MsQuic retained the payload for one send attempt.
+   */
+  bool send_direct_input_datagram(std::vector<std::uint8_t> datagram) noexcept {
+    cleanse_guard_t datagram_guard{datagram};
+    if (datagram.size() != MAX_INPUT_DATAGRAM_BYTES) {
+      return false;
+    }
+
+    const QUIC_API_TABLE *api = nullptr;
+    HQUIC connection = nullptr;
+    std::uint32_t session_wire_id = 0;
+    {
+      std::lock_guard lg{state_lock_};
+      if (cleanup_started_ || close_requested_ || phase_ != phase_e::promoted ||
+          !connection_ || !api_ || !input_sender_configured_ ||
+          !realtime_input_enabled_ || !datagram_send_enabled_ ||
+          datagram_max_send_length_ < datagram.size()) {
+        return false;
+      }
+      api = api_;
+      connection = connection_;
+      session_wire_id = input_session_wire_id_;
+      ++active_native_calls_;
+    }
+    native_call_release_t release{*this};
+    if (!valid_touch_move_datagram(session_wire_id, datagram)) {
+      return false;
+    }
+
+    std::unique_ptr<send_context_t> context{new (std::nothrow) send_context_t};
+    if (!context) {
+      return false;
+    }
+    context->storage = std::move(datagram);
+    context->buffer.Length =
+        static_cast<std::uint32_t>(context->storage.size());
+    context->buffer.Buffer = context->storage.data();
+    context->reserved_bytes = context->storage.size();
+    context->kind = send_kind_e::input_datagram;
+    if (!reserve_input_datagram_send(context->reserved_bytes)) {
+      return false;
+    }
+    send_context_t *const send_context = context.release();
+    const QUIC_STATUS send_status =
+        api->DatagramSend(connection, &send_context->buffer, 1,
+                          QUIC_SEND_FLAG_CANCEL_ON_BLOCKED, send_context);
+    if (QUIC_FAILED(send_status)) {
+      release_input_datagram_send(send_context->reserved_bytes);
+      std::unique_ptr<send_context_t> rejected_context{send_context};
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * @brief Request idempotent application shutdown.
    *
    * @param application_code Protocol-v1 application close code.
@@ -911,6 +1203,37 @@ private:
   void release_outbound_send(std::size_t bytes) noexcept {
     std::lock_guard lg{state_lock_};
     if (!outbound_send_budget_.release(bytes)) {
+      std::terminate();
+    }
+  }
+
+  /**
+   * @brief Reserve bounded ownership for one coalescible input DATAGRAM.
+   *
+   * This budget is independent from reliable Control and input-edge sends, so
+   * retained or blocked MOVE updates cannot prevent an UP or CANCEL edge.
+   *
+   * @param bytes Exact canonical input DATAGRAM size.
+   * @return Whether the connection and real-time input budget admitted it.
+   */
+  bool reserve_input_datagram_send(std::size_t bytes) noexcept {
+    std::lock_guard lg{state_lock_};
+    if (cleanup_started_ || close_requested_ || phase_ == phase_e::closing ||
+        phase_ == phase_e::closed || !datagram_send_enabled_ ||
+        datagram_max_send_length_ < bytes) {
+      return false;
+    }
+    return input_datagram_send_budget_.reserve(bytes);
+  }
+
+  /**
+   * @brief Return one terminal input DATAGRAM reservation exactly once.
+   *
+   * @param bytes Exact payload bytes retained by the completed send context.
+   */
+  void release_input_datagram_send(std::size_t bytes) noexcept {
+    std::lock_guard lg{state_lock_};
+    if (!input_datagram_send_budget_.release(bytes)) {
       std::terminate();
     }
   }
@@ -1056,7 +1379,8 @@ private:
   void cleanup_worker() noexcept {
     const QUIC_API_TABLE *api = nullptr;
     HQUIC connection = nullptr;
-    HQUIC stream = nullptr;
+    HQUIC control_stream = nullptr;
+    HQUIC input_stream = nullptr;
     HQUIC configuration = nullptr;
     HQUIC registration = nullptr;
     callback_cookie_t *cookie = nullptr;
@@ -1072,9 +1396,17 @@ private:
       if (stream0_ && retired_stream0_ && stream0_ != retired_stream0_) {
         std::terminate();
       }
-      stream = retired_stream0_ ? retired_stream0_ : stream0_;
+      control_stream = retired_stream0_ ? retired_stream0_ : stream0_;
       stream0_ = nullptr;
       retired_stream0_ = nullptr;
+      if (input_stream_ && retired_input_stream_ &&
+          input_stream_ != retired_input_stream_) {
+        std::terminate();
+      }
+      input_stream =
+          retired_input_stream_ ? retired_input_stream_ : input_stream_;
+      input_stream_ = nullptr;
+      retired_input_stream_ = nullptr;
       configuration = std::exchange(configuration_, nullptr);
       registration = std::exchange(registration_, nullptr);
       cookie = callback_cookie_;
@@ -1082,8 +1414,11 @@ private:
     }
 
     if (api) {
-      if (stream) {
-        api->StreamClose(stream);
+      if (input_stream) {
+        api->StreamClose(input_stream);
+      }
+      if (control_stream) {
+        api->StreamClose(control_stream);
       }
       if (connection) {
         api->ConnectionClose(connection);
@@ -1112,7 +1447,8 @@ private:
 
     {
       std::lock_guard lg{state_lock_};
-      if (!outbound_send_budget_.empty()) {
+      if (!outbound_send_budget_.empty() ||
+          !input_datagram_send_budget_.empty()) {
         std::terminate();
       }
       phase_ = phase_e::closed;
@@ -1657,6 +1993,51 @@ private:
   }
 
   /**
+   * @brief Cache the peer-negotiated DATAGRAM send state.
+   *
+   * @param send_enabled Whether MsQuic currently permits DATAGRAM submission.
+   * @param max_send_length Current maximum complete DATAGRAM payload.
+   */
+  void handle_datagram_state_changed(bool send_enabled,
+                                     std::uint16_t max_send_length) noexcept {
+    std::lock_guard lg{state_lock_};
+    datagram_send_enabled_ = send_enabled;
+    datagram_max_send_length_ = send_enabled ? max_send_length : 0;
+  }
+
+  /**
+   * @brief Release one outbound input DATAGRAM on its terminal send state.
+   *
+   * @param client_context Exact send context passed to MsQuic.
+   * @param state Native DATAGRAM delivery state.
+   */
+  void handle_datagram_send_state(void *client_context,
+                                  QUIC_DATAGRAM_SEND_STATE state) noexcept {
+    switch (state) {
+    case QUIC_DATAGRAM_SEND_ACKNOWLEDGED:
+    case QUIC_DATAGRAM_SEND_ACKNOWLEDGED_SPURIOUS:
+    case QUIC_DATAGRAM_SEND_LOST_DISCARDED:
+    case QUIC_DATAGRAM_SEND_CANCELED: {
+      std::unique_ptr<send_context_t> context{
+          static_cast<send_context_t *>(client_context)};
+      if (!context || context->kind != send_kind_e::input_datagram) {
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+        return;
+      }
+      release_input_datagram_send(context->reserved_bytes);
+      return;
+    }
+    case QUIC_DATAGRAM_SEND_UNKNOWN:
+    case QUIC_DATAGRAM_SEND_SENT:
+    case QUIC_DATAGRAM_SEND_LOST_SUSPECT:
+      return;
+    default:
+      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+      return;
+    }
+  }
+
+  /**
    * @brief Process one MsQuic connection event.
    *
    * @param connection Native connection handle.
@@ -1689,8 +2070,20 @@ private:
       // connection.
       break;
 
+    case QUIC_CONNECTION_EVENT_DATAGRAM_STATE_CHANGED:
+      handle_datagram_state_changed(event.DATAGRAM_STATE_CHANGED.SendEnabled !=
+                                        FALSE,
+                                    event.DATAGRAM_STATE_CHANGED.MaxSendLength);
+      break;
+
     case QUIC_CONNECTION_EVENT_DATAGRAM_RECEIVED:
       handle_datagram_received(event.DATAGRAM_RECEIVED.Buffer);
+      break;
+
+    case QUIC_CONNECTION_EVENT_DATAGRAM_SEND_STATE_CHANGED:
+      handle_datagram_send_state(
+          event.DATAGRAM_SEND_STATE_CHANGED.ClientContext,
+          event.DATAGRAM_SEND_STATE_CHANGED.State);
       break;
 
     case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT: {
@@ -1833,7 +2226,7 @@ private:
     case QUIC_STREAM_EVENT_SEND_COMPLETE: {
       std::unique_ptr<send_context_t> context{
           static_cast<send_context_t *>(event.SEND_COMPLETE.ClientContext)};
-      if (!context) {
+      if (!context || context->kind != send_kind_e::control) {
         begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
         break;
       }
@@ -1911,6 +2304,87 @@ private:
   }
 
   /**
+   * @brief Process one client-initiated Reliable Input Lane event.
+   *
+   * @param stream Native unidirectional stream.
+   * @param event Event supplied by MsQuic.
+   * @return Success after consuming the event.
+   */
+  QUIC_STATUS on_input_stream_event(HQUIC stream,
+                                    QUIC_STREAM_EVENT &event) noexcept {
+    switch (event.Type) {
+    case QUIC_STREAM_EVENT_START_COMPLETE:
+      if (QUIC_FAILED(event.START_COMPLETE.Status) ||
+          event.START_COMPLETE.ID != 2) {
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+      }
+      break;
+
+    case QUIC_STREAM_EVENT_SEND_COMPLETE: {
+      std::unique_ptr<send_context_t> context{
+          static_cast<send_context_t *>(event.SEND_COMPLETE.ClientContext)};
+      if (!context || context->kind != send_kind_e::reliable_input) {
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+        break;
+      }
+      release_outbound_send(context->reserved_bytes);
+      if (event.SEND_COMPLETE.Canceled) {
+        bool connection_closing = false;
+        {
+          std::lock_guard lg{state_lock_};
+          connection_closing = close_requested_ || cleanup_started_;
+        }
+        if (!connection_closing) {
+          begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+        }
+      }
+    } break;
+
+    case QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED:
+      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+      break;
+
+    case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE: {
+      bool shutdown_connection = false;
+      {
+        std::lock_guard lg{state_lock_};
+        if (!cleanup_started_) {
+          if (input_stream_ == stream) {
+            input_stream_ = nullptr;
+          }
+          if (!retired_input_stream_) {
+            retired_input_stream_ = stream;
+          } else if (retired_input_stream_ != stream &&
+                     close_status_ == STATUS_SUCCESS) {
+            close_status_ = STATUS_PROTOCOL_FAILURE;
+            close_app_code_ = APP_CODE_PROTOCOL_FAILURE;
+          }
+          shutdown_connection =
+              !close_requested_ && !event.SHUTDOWN_COMPLETE.ConnectionShutdown;
+        }
+      }
+      if (shutdown_connection) {
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+      }
+    } break;
+
+    case QUIC_STREAM_EVENT_RECEIVE:
+      event.RECEIVE.TotalBufferLength = 0;
+      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+      break;
+
+    case QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN:
+    case QUIC_STREAM_EVENT_PEER_SEND_ABORTED:
+      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+      break;
+
+    default:
+      break;
+    }
+    return QUIC_STATUS_SUCCESS;
+  }
+
+  /**
    * @brief Contain all exceptions at the MsQuic connection callback boundary.
    *
    * @param connection Native connection handle.
@@ -1954,6 +2428,29 @@ private:
     }
     try {
       return cookie->owner->on_stream_event(stream, *event);
+    } catch (...) {
+      cookie->owner->begin_shutdown(STATUS_TRANSPORT_FAILURE,
+                                    APP_CODE_PROTOCOL_FAILURE);
+      return QUIC_STATUS_SUCCESS;
+    }
+  }
+
+  /**
+   * @brief Contain Reliable Input callback exceptions at the native boundary.
+   *
+   * @param stream Native unidirectional input stream.
+   * @param context Shared connection callback cookie.
+   * @param event Native event.
+   * @return Event-specific status.
+   */
+  static QUIC_STATUS QUIC_API input_stream_callback(
+      HQUIC stream, void *context, QUIC_STREAM_EVENT *event) noexcept {
+    auto *cookie = static_cast<callback_cookie_t *>(context);
+    if (!cookie || !cookie->owner || !event) {
+      return QUIC_STATUS_INVALID_PARAMETER;
+    }
+    try {
+      return cookie->owner->on_input_stream_event(stream, *event);
     } catch (...) {
       cookie->owner->begin_shutdown(STATUS_TRANSPORT_FAILURE,
                                     APP_CODE_PROTOCOL_FAILURE);
@@ -2008,6 +2505,8 @@ private:
   HQUIC connection_{};              ///< Active native connection.
   HQUIC stream0_{}; ///< Sole client-initiated bidirectional control stream.
   HQUIC retired_stream0_{}; ///< Terminal stream awaiting public-call rundown.
+  HQUIC input_stream_{}; ///< Sole client-initiated unidirectional input stream.
+  HQUIC retired_input_stream_{}; ///< Terminal input stream awaiting cleanup.
   callback_cookie_t
       *callback_cookie_{};        ///< Cookie deleted after `ConnectionClose`.
   spki_sha256_t expected_spki_{}; ///< Exact Host identity pin.
@@ -2017,6 +2516,8 @@ private:
   std::uint64_t close_app_code_{}; ///< Peer or local application close code.
   std::uint64_t
       stream0_next_receive_offset_{}; ///< Next expected ordered receive offset.
+  std::uint32_t
+      input_session_wire_id_{}; ///< Exact configured direct-display session.
   std::uint64_t next_event_sequence_{
       1}; ///< Shared strictly increasing Java event sequence.
   std::size_t active_native_calls_{}; ///< Public calls that cleanup must drain.
@@ -2026,6 +2527,10 @@ private:
       MAX_OUTSTANDING_STREAM_SENDS,
       MAX_OUTSTANDING_STREAM_SEND_BYTES,
   }; ///< Outstanding MsQuic send ownership protected by `state_lock_`.
+  send_budget_t input_datagram_send_budget_{
+      MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS,
+      MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES,
+  }; ///< Independent coalescible MOVE ownership protected by `state_lock_`.
   std::unique_ptr<video_reassembler_t>
       video_receiver_;     ///< Exact once-configured initial-profile receiver.
   bool released_{};        ///< Java-owner lease was dropped.
@@ -2042,7 +2547,14 @@ private:
                                         ///< allowed attempt.
   bool handshake_delivered_{}; ///< Handshake callback admission barrier opened.
   bool stream0_opened_{}; ///< Stream 0 was allocated and cannot be recreated.
-  bool local_fin_submitted_{}; ///< No additional local sends are allowed.
+  bool input_stream_opened_{};     ///< Reliable Input Lane was allocated once.
+  bool input_preface_submitted_{}; ///< First input send included its preface.
+  bool input_sender_configured_{}; ///< SESSION_READY bound the input sender.
+  bool realtime_input_enabled_{}; ///< Input DATAGRAM capability was negotiated.
+  bool datagram_send_enabled_{};  ///< MsQuic currently permits DATAGRAM sends.
+  std::uint16_t
+      datagram_max_send_length_{}; ///< Current peer-negotiated payload ceiling.
+  bool local_fin_submitted_{};     ///< No additional local sends are allowed.
   bool stream0_receive_fin_delivered_{}; ///< Peer FIN was delivered exactly
                                          ///< once.
   bool closed_dispatched_{}; ///< Closed callback was attempted exactly once.
@@ -2403,6 +2915,113 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeConfigureH2
                      static_cast<std::uint32_t>(maximum_access_unit_bytes))
              ? JNI_TRUE
              : JNI_FALSE;
+}
+
+/**
+ * @brief Bind one direct-display input sender after SESSION_READY success.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param session_wire_id Exact nonzero active Stream Session identifier.
+ * @param realtime_input_enabled Whether the input DATAGRAM capability was
+ * negotiated.
+ * @return Whether native installed the binding exactly once.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeConfigureDirectInputSender(
+    JNIEnv *env, jclass clazz, jlong handle, jlong session_wire_id,
+    jboolean realtime_input_enabled) {
+  (void)env;
+  (void)clazz;
+  using namespace artemis::quic;
+  constexpr jlong MAX_UNSIGNED_INT =
+      static_cast<jlong>(std::numeric_limits<std::uint32_t>::max());
+  if (session_wire_id <= 0 || session_wire_id > MAX_UNSIGNED_INT) {
+    return JNI_FALSE;
+  }
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  return connection && connection->configure_direct_input_sender(
+                           static_cast<std::uint32_t>(session_wire_id),
+                           realtime_input_enabled == JNI_TRUE)
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+/**
+ * @brief Copy and submit one Reliable Input notification.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param frame Complete preface-free notification.
+ * @return Whether native retained the complete record.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendDirectInputReliable(
+    JNIEnv *env, jclass clazz, jlong handle, jbyteArray frame) {
+  (void)clazz;
+  using namespace artemis::quic;
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  if (!connection || !frame) {
+    return JNI_FALSE;
+  }
+  const jsize length = env->GetArrayLength(frame);
+  if (static_cast<std::size_t>(length) != MAX_RELIABLE_INPUT_FRAME_BYTES) {
+    return JNI_FALSE;
+  }
+  std::vector<std::uint8_t> bytes;
+  try {
+    bytes.resize(static_cast<std::size_t>(length));
+  } catch (...) {
+    return JNI_FALSE;
+  }
+  cleanse_guard_t bytes_guard{bytes};
+  env->GetByteArrayRegion(frame, 0, length,
+                          reinterpret_cast<jbyte *>(bytes.data()));
+  if (env->ExceptionCheck()) {
+    return JNI_FALSE;
+  }
+  return connection->send_direct_input_reliable(std::move(bytes)) ? JNI_TRUE
+                                                                  : JNI_FALSE;
+}
+
+/**
+ * @brief Copy and submit one real-time input DATAGRAM.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param datagram Complete canonical input DATAGRAM.
+ * @return Whether native retained the complete payload.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendDirectInputDatagram(
+    JNIEnv *env, jclass clazz, jlong handle, jbyteArray datagram) {
+  (void)clazz;
+  using namespace artemis::quic;
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  if (!connection || !datagram) {
+    return JNI_FALSE;
+  }
+  const jsize length = env->GetArrayLength(datagram);
+  if (static_cast<std::size_t>(length) != MAX_INPUT_DATAGRAM_BYTES) {
+    return JNI_FALSE;
+  }
+  std::vector<std::uint8_t> bytes;
+  try {
+    bytes.resize(static_cast<std::size_t>(length));
+  } catch (...) {
+    return JNI_FALSE;
+  }
+  cleanse_guard_t bytes_guard{bytes};
+  env->GetByteArrayRegion(datagram, 0, length,
+                          reinterpret_cast<jbyte *>(bytes.data()));
+  if (env->ExceptionCheck()) {
+    return JNI_FALSE;
+  }
+  return connection->send_direct_input_datagram(std::move(bytes)) ? JNI_TRUE
+                                                                  : JNI_FALSE;
 }
 
 /**

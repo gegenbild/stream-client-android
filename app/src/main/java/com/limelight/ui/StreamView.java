@@ -21,8 +21,22 @@ public class StreamView extends SurfaceView {
     // commitText() events (e.g. swipe typing). Default disabled.
     private boolean commitTextEnabled = false;
 
+    /**
+     * Sets the encoded-video aspect ratio used to measure this presentation surface.
+     *
+     * @param aspectRatio Positive width-to-height ratio, or zero to fill the available bounds.
+     */
     public void setDesiredAspectRatio(double aspectRatio) {
+        if (Double.isNaN(aspectRatio) || Double.isInfinite(aspectRatio) || aspectRatio < 0) {
+            throw new IllegalArgumentException("aspectRatio must be finite and nonnegative");
+        }
+
+        if (desiredAspectRatio == aspectRatio) {
+            return;
+        }
+
         this.desiredAspectRatio = aspectRatio;
+        requestLayout();
     }
 
     public void setInputCallbacks(InputCallbacks callbacks) {
@@ -30,7 +44,12 @@ public class StreamView extends SurfaceView {
     }
 
     public void setFillDisplay(boolean fillDisplay) {
+        if (this.fillDisplay == fillDisplay) {
+            return;
+        }
+
         this.fillDisplay = fillDisplay;
+        requestLayout();
     }
 
     public void setCommitTextEnabled(boolean enabled) {

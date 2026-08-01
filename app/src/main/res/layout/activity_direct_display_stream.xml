@@ -4,11 +4,11 @@
     android:layout_height="match_parent"
     android:background="@android:color/black">
 
-    <SurfaceView
+    <com.limelight.ui.StreamView
         android:id="@+id/direct_display_stream_video"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="@android:color/black" />
+        android:layout_gravity="center" />
 
     <LinearLayout
         android:id="@+id/direct_display_stream_overlay"
@@ -46,13 +46,27 @@
             android:textSize="15sp"
             android:visibility="gone" />
 
-        <Button
-            android:id="@+id/direct_display_stream_close"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_gravity="end"
             android:layout_marginTop="12dp"
-            android:text="@string/direct_display_stream_close" />
+            android:gravity="end"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/direct_display_stream_rotate"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/game_menu_rotate_screen" />
+
+            <Button
+                android:id="@+id/direct_display_stream_close"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="@string/direct_display_stream_close" />
+
+        </LinearLayout>
 
     </LinearLayout>
 

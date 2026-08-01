@@ -3,8 +3,16 @@ package com.limelight
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.MotionEvent
+import android.view.View
+import android.widget.Button
+import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import com.limelight.nvstream.quic.QuicDisplayTarget
+import com.limelight.ui.StreamView
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -137,9 +145,129 @@ class DirectDisplayStreamActivityTest {
 
         assertFalse(info.exported)
         assertEquals(
+            ActivityInfo.CONFIG_ORIENTATION,
+            info.configChanges and ActivityInfo.CONFIG_ORIENTATION,
+        )
+        assertEquals(
+            ActivityInfo.CONFIG_SCREEN_SIZE,
+            info.configChanges and ActivityInfo.CONFIG_SCREEN_SIZE,
+        )
+        assertEquals(
+            ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE,
+            info.configChanges and ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE,
+        )
+        assertEquals(
             context.getString(R.string.direct_display_stream_title),
             info.loadLabel(context.packageManager).toString(),
         )
+    }
+
+    /**
+     * Verifies the direct stream layout uses a centered FIT-capable Surface and local Rotate action.
+     */
+    @Test
+    fun streamLayoutProvidesCenteredFitSurfaceAndRotateControl() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val root =
+            LayoutInflater
+                .from(context)
+                .inflate(R.layout.activity_direct_display_stream, null)
+        val surface = root.findViewById<StreamView>(R.id.direct_display_stream_video)
+        val surfaceLayout = surface.layoutParams as FrameLayout.LayoutParams
+        val rotate = root.findViewById<Button>(R.id.direct_display_stream_rotate)
+
+        assertEquals(Gravity.CENTER, surfaceLayout.gravity)
+        assertEquals(
+            context.getString(R.string.game_menu_rotate_screen),
+            rotate.text.toString(),
+        )
+    }
+
+    /**
+     * Verifies system Back is the only streaming-menu gesture and toggles the explicit overlay.
+     */
+    @Test
+    fun backActionTogglesOverlayOnlyWhileStreaming() {
+        assertEquals(
+            DirectDisplayStreamBackAction.SHOW_OVERLAY,
+            directDisplayStreamBackAction(
+                DirectDisplayStreamState.STREAMING,
+                overlayVisible = false,
+            ),
+        )
+        assertEquals(
+            DirectDisplayStreamBackAction.HIDE_OVERLAY,
+            directDisplayStreamBackAction(
+                DirectDisplayStreamState.STREAMING,
+                overlayVisible = true,
+            ),
+        )
+        assertEquals(
+            DirectDisplayStreamBackAction.FINISH,
+            directDisplayStreamBackAction(
+                DirectDisplayStreamState.WAITING_FOR_VIDEO,
+                overlayVisible = true,
+            ),
+        )
+        assertEquals(
+            DirectDisplayStreamBackAction.FINISH,
+            directDisplayStreamBackAction(
+                null,
+                overlayVisible = false,
+            ),
+        )
+    }
+
+    /**
+     * Verifies Surface taps are consumed as Host touch input without revealing local controls.
+     */
+    @Test
+    fun videoSurfaceTouchNeverRevealsOverlay() {
+        assumeTrue(BuildConfig.QUIC_TRANSPORT)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val activityController =
+            Robolectric
+                .buildActivity(
+                    DirectDisplayStreamActivity::class.java,
+                    Intent(context, DirectDisplayStreamActivity::class.java),
+                ).create()
+        try {
+            val activity = activityController.get()
+            val surface =
+                activity.findViewById<StreamView>(R.id.direct_display_stream_video)
+            val overlay = activity.findViewById<View>(R.id.direct_display_stream_overlay)
+            surface.layout(0, 0, 200, 100)
+            overlay.visibility = View.GONE
+            val down =
+                MotionEvent.obtain(
+                    1L,
+                    2L,
+                    MotionEvent.ACTION_DOWN,
+                    100.0f,
+                    50.0f,
+                    0,
+                )
+            val up =
+                MotionEvent.obtain(
+                    1L,
+                    3L,
+                    MotionEvent.ACTION_UP,
+                    100.0f,
+                    50.0f,
+                    0,
+                )
+            try {
+                assertTrue(surface.dispatchTouchEvent(down))
+                assertEquals(View.GONE, overlay.visibility)
+                assertTrue(surface.dispatchTouchEvent(up))
+                assertEquals(View.GONE, overlay.visibility)
+            } finally {
+                down.recycle()
+                up.recycle()
+            }
+        } finally {
+            activityController.destroy()
+        }
     }
 
     /**

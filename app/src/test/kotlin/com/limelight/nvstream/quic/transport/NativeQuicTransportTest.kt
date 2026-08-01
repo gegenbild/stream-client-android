@@ -1142,6 +1142,98 @@ class NativeQuicTransportTest {
     }
 
     /**
+     * Verifies direct input configuration is post-promotion, retryable after native rejection,
+     * exact-once after acceptance, and validates the complete unsigned session range.
+     */
+    @Test
+    fun directInputConfigurationIsValidatedAndForwarded() {
+        val bindings = FakeNativeQuicBindings()
+        val transport = NativeQuicTransport({}, bindings)
+        val config = DirectInputSendConfig(0xffff_ffffL, true)
+        try {
+            assertFalse(transport.configureDirectInputSender(config))
+            assertTrue(transport.start(validConfig()))
+            assertFalse(transport.configureDirectInputSender(config))
+            assertTrue(transport.promote())
+
+            bindings.directInputConfigureAccepted = false
+            assertFalse(transport.configureDirectInputSender(config))
+            bindings.directInputConfigureAccepted = true
+            assertTrue(transport.configureDirectInputSender(config))
+            assertEquals(config, bindings.lastDirectInputConfig)
+            assertFalse(transport.configureDirectInputSender(config))
+        } finally {
+            transport.close()
+        }
+        assertFalse(transport.configureDirectInputSender(config))
+
+        for (sessionWireId in listOf(0L, 0x1_0000_0000L)) {
+            try {
+                DirectInputSendConfig(sessionWireId, true)
+                fail("invalid direct input session should be rejected")
+            } catch (_: IllegalArgumentException) {
+                // Expected before any native state can be installed.
+            }
+        }
+    }
+
+    /**
+     * Verifies exact touch records are copied for native ownership, cleared after the synchronous
+     * call, and rejected at both adjacent size boundaries.
+     */
+    @Test
+    fun directInputSendsRequireExactCanonicalSizesAndClearCopies() {
+        val bindings = FakeNativeQuicBindings()
+        val transport = NativeQuicTransport({}, bindings)
+        val reliable = patternedBytes(72, 1)
+        val move = patternedBytes(40, 11)
+        try {
+            assertFalse(transport.sendDirectInputReliable(reliable))
+            assertFalse(transport.sendDirectInputDatagram(move))
+            assertTrue(transport.start(validConfig()))
+            assertTrue(transport.promote())
+            assertTrue(transport.configureDirectInputSender(DirectInputSendConfig(7, true)))
+
+            assertTrue(transport.sendDirectInputReliable(reliable))
+            assertArrayEquals(ByteArray(72), bindings.lastReliableInputReference)
+            assertArrayEquals(patternedBytes(72, 1), reliable)
+            assertTrue(transport.sendDirectInputDatagram(move))
+            assertArrayEquals(ByteArray(40), bindings.lastInputDatagramReference)
+            assertArrayEquals(patternedBytes(40, 11), move)
+
+            for (invalidSize in listOf(71, 73)) {
+                try {
+                    transport.sendDirectInputReliable(ByteArray(invalidSize))
+                    fail("noncanonical TOUCH_EDGE size should be rejected")
+                } catch (_: IllegalArgumentException) {
+                    // Expected before copying or entering native code.
+                }
+            }
+            for (invalidSize in listOf(39, 41)) {
+                try {
+                    transport.sendDirectInputDatagram(ByteArray(invalidSize))
+                    fail("noncanonical TOUCH_MOVE size should be rejected")
+                } catch (_: IllegalArgumentException) {
+                    // Expected before copying or entering native code.
+                }
+            }
+        } finally {
+            transport.close()
+        }
+    }
+
+    /** Verifies configuration cannot split the protocol's atomic direct-touch capability pair. */
+    @Test
+    fun directInputConfigurationRequiresRealtimePair() {
+        try {
+            DirectInputSendConfig(9, false)
+            fail("reliable-only direct touch should be rejected")
+        } catch (_: IllegalArgumentException) {
+            // Expected before a partial input sender can reach native transport.
+        }
+    }
+
+    /**
      * Verifies stable native recovery reasons are serialized and an undefined reason produces the
      * sole protocol terminal event.
      */
@@ -1500,6 +1592,11 @@ class NativeQuicTransportTest {
         var lastFin = false
         var lastTag = 0L
         var lastVideoConfig: H264VideoReceiveConfig? = null
+        var lastDirectInputConfig: DirectInputSendConfig? = null
+        var lastReliableInputReference: ByteArray? = null
+        var lastInputDatagramReference: ByteArray? = null
+        var directInputConfigureAccepted = true
+        var inputDatagramCalls = 0
         var lastCloseCode = -1L
         var closeFailure: Throwable? = null
         var closeAction: (() -> Unit)? = null
@@ -1557,6 +1654,34 @@ class NativeQuicTransportTest {
         ): Boolean {
             assertEquals(0x12345678L, handle)
             lastVideoConfig = config
+            return true
+        }
+
+        override fun configureDirectInputSender(
+            handle: Long,
+            config: DirectInputSendConfig,
+        ): Boolean {
+            assertEquals(0x12345678L, handle)
+            lastDirectInputConfig = config
+            return directInputConfigureAccepted
+        }
+
+        override fun sendDirectInputReliable(
+            handle: Long,
+            frame: ByteArray,
+        ): Boolean {
+            assertEquals(0x12345678L, handle)
+            lastReliableInputReference = frame
+            return true
+        }
+
+        override fun sendDirectInputDatagram(
+            handle: Long,
+            datagram: ByteArray,
+        ): Boolean {
+            assertEquals(0x12345678L, handle)
+            lastInputDatagramReference = datagram
+            ++inputDatagramCalls
             return true
         }
 

@@ -59,7 +59,7 @@ class DirectDisplayVideoPipelineTest {
     @Test
     fun limitsRejectUnboundedOrInternallyInconsistentValues() {
         val defaults = DirectDisplayVideoDecoderLimits()
-        assertEquals(2, defaults.maximumOwnedFrames)
+        assertEquals(3, defaults.maximumOwnedFrames)
         assertEquals(16 * 1024 * 1024, defaults.maximumOwnedBytes)
         assertEquals(8 * 1024 * 1024, defaults.maximumAccessUnitBytes)
         assertEquals(
@@ -866,9 +866,68 @@ class DirectDisplayVideoPipelineTest {
                 frame.all { it == 0.toByte() }
             }
             assertEquals(
-                DirectDisplayVideoSubmitResult.CLOSED,
+                DirectDisplayVideoSubmitResult.DECODER_FAILED,
                 pipeline.submitAccessUnit(accessUnit(), 2, true, 7),
             )
+        } finally {
+            pipeline.close()
+        }
+    }
+
+    /**
+     * Verifies a linearized backend failure remains distinguishable before its asynchronous
+     * terminal callback runs.
+     */
+    @Test
+    fun terminalFailureDispositionPrecedesQueuedFailureCallback() {
+        val callbackExecutor = ManualExecutor()
+        val callbacks = RecordingListener()
+        val factory = FakeBackendFactory()
+        val pipeline =
+            DirectDisplayVideoPipeline(
+                DirectDisplayVideoDecoderLimits(),
+                callbackExecutor,
+                callbacks,
+                factory,
+            )
+        try {
+            pipeline.configure(acceptedVideo())
+            assertTrue(factory.created.await(2, TimeUnit.SECONDS))
+            awaitCondition {
+                callbackExecutor.hasPending()
+            }
+            assertTrue(callbackExecutor.runNext())
+            assertEquals(1, callbacks.configurations.size)
+
+            factory.backend.submitFailure =
+                DirectDisplayVideoBackendException(
+                    DirectDisplayVideoDecoderFailureReason.OUTPUT_FORMAT_MISMATCH,
+                )
+            val failedFrame = accessUnit()
+            assertEquals(
+                DirectDisplayVideoSubmitResult.ACCEPTED,
+                pipeline.submitAccessUnit(failedFrame, 1, true, 7),
+            )
+            assertTrue(factory.backend.firstSubmit.await(2, TimeUnit.SECONDS))
+            awaitCondition {
+                callbackExecutor.hasPending()
+            }
+            assertTrue(callbacks.failures.isEmpty())
+
+            val subsequentFrame = accessUnit(nalType = 1)
+            assertEquals(
+                DirectDisplayVideoSubmitResult.DECODER_FAILED,
+                pipeline.submitAccessUnit(subsequentFrame, 2, false, 7),
+            )
+            assertCleared(subsequentFrame)
+            assertTrue(callbacks.failures.isEmpty())
+
+            assertTrue(callbackExecutor.runNext())
+            assertEquals(
+                DirectDisplayVideoDecoderFailureReason.OUTPUT_FORMAT_MISMATCH,
+                callbacks.failures.single().reason,
+            )
+            assertFalse(callbackExecutor.runNext())
         } finally {
             pipeline.close()
         }

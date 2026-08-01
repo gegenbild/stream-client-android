@@ -21,6 +21,10 @@ import com.limelight.nvstream.quic.StreamingSessionListener
 import com.limelight.nvstream.quic.StreamingSessionSnapshot
 import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
+import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
+import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
+import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderLimits
 import com.limelight.nvstream.quic.video.DirectDisplayVideoSubmitResult
@@ -110,6 +114,56 @@ class DirectDisplayStreamControllerTest {
             controller.close()
         }
         assertEquals(1, handle.closeCalls.get())
+    }
+
+    /**
+     * Verifies touch input can reach only the exact direct session activated by SESSION_READY.
+     */
+    @Test
+    fun touchUpdatesRouteOnlyThroughActiveDirectSession() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val controller = controller(gateway)
+        val down = touchUpdate(DirectDisplayTouchPhase.DOWN, contactId = 7L)
+        val move = touchUpdate(DirectDisplayTouchPhase.MOVE, contactId = 7L)
+        try {
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                controller.submitTouchUpdate(down),
+            )
+            negotiateThroughStartResponse(gateway, handle, controller)
+            assertEquals(DirectDisplayStreamState.CONFIRMING_SESSION, controller.model.state)
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                controller.submitTouchUpdate(down),
+            )
+
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                controller.submitTouchUpdate(down),
+            )
+
+            controller.onFirstFrameRendered(FRAME_ID)
+            handle.touchSubmitResult = DirectDisplayInputSubmitResult.DROPPED
+            assertEquals(
+                DirectDisplayInputSubmitResult.DROPPED,
+                controller.submitTouchUpdate(move),
+            )
+            assertEquals(listOf(down, move), handle.touchUpdates)
+
+            controller.stop()
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                controller.submitTouchUpdate(
+                    touchUpdate(DirectDisplayTouchPhase.CANCEL, contactId = 7L),
+                ),
+            )
+            assertEquals(listOf(down, move), handle.touchUpdates)
+        } finally {
+            controller.close()
+        }
     }
 
     /**
@@ -751,6 +805,43 @@ class DirectDisplayStreamControllerTest {
     }
 
     /**
+     * Verifies a decoder failure linearized before its listener callback retains the more precise
+     * decoder category when the next access unit observes it.
+     */
+    @Test
+    fun videoSubmissionDecoderFailureClosesWithDecoderCategory() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer =
+            FakeVideoConsumer(
+                submitResult = DirectDisplayVideoSubmitResult.DECODER_FAILED,
+            )
+        val controller = controller(gateway, videoConsumer = videoConsumer)
+        try {
+            val startResponse =
+                negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            gateway.emitVideoAccessUnit(
+                byteArrayOf(0, 0, 0, 1, 0x41),
+                frameId = FRAME_ID,
+                keyFrame = false,
+                codecConfigurationGeneration =
+                    startResponse.video.codecConfigurationGeneration,
+            )
+
+            assertEquals(1, videoConsumer.submitCalls.get())
+            assertEquals(DirectDisplayStreamState.FAILED, controller.model.state)
+            assertEquals(
+                DirectDisplayStreamFailure.VIDEO_DECODER_FAILED,
+                controller.model.failure,
+            )
+            assertEquals(1, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
      * Verifies bounded decoder backpressure drops Video without releasing the selected Host.
      */
     @Test
@@ -941,6 +1032,34 @@ class DirectDisplayStreamControllerTest {
         }
         return startResponse
     }
+
+    /**
+     * Construct one canonical touch update for controller-routing tests.
+     *
+     * @param phase Touch lifecycle phase.
+     * @param contactId Opaque contact identifier.
+     * @return Immutable normalized update.
+     */
+    private fun touchUpdate(
+        phase: DirectDisplayTouchPhase,
+        contactId: Long,
+    ): DirectDisplayTouchUpdate =
+        DirectDisplayTouchUpdate(
+            phase,
+            if (phase == DirectDisplayTouchPhase.CANCEL) {
+                DirectDisplayTouchContact.cancelled(contactId)
+            } else {
+                DirectDisplayTouchContact(
+                    contactId = contactId,
+                    normalizedX = 100,
+                    normalizedY = 200,
+                    normalizedPressure = 300,
+                    normalizedMajor = 400,
+                    normalizedMinor = 200,
+                    rotationCentidegrees = -250,
+                )
+            },
+        )
 
     /**
      * Construct the standard controller fixture.
@@ -1187,6 +1306,7 @@ class DirectDisplayStreamControllerTest {
         val requestIdrCalls = AtomicInteger()
         val requestFreshIdrCalls = AtomicInteger()
         val confirmVideoRecoveryCalls = AtomicInteger()
+        val touchUpdates = ArrayList<DirectDisplayTouchUpdate>()
         val closeCalls = AtomicInteger()
         var startRequest: StartSessionRequest? = null
         var readyRequest: SessionReadyRequest? = null
@@ -1196,6 +1316,7 @@ class DirectDisplayStreamControllerTest {
         var requestIdrCorrelation: Long? = 44L
         var requestFreshIdrFailure: RuntimeException? = null
         var confirmedRecoveryFrameId = 0L
+        var touchSubmitResult = DirectDisplayInputSubmitResult.ACCEPTED
 
         override fun sendControlRequest(
             messageType: Int,
@@ -1243,6 +1364,13 @@ class DirectDisplayStreamControllerTest {
             confirmVideoRecoveryCalls.incrementAndGet()
             confirmedRecoveryFrameId = frameId
             return false
+        }
+
+        override fun sendDirectDisplayTouch(
+            update: DirectDisplayTouchUpdate,
+        ): DirectDisplayInputSubmitResult {
+            touchUpdates.add(update)
+            return touchSubmitResult
         }
 
         override fun sendPingResponse(

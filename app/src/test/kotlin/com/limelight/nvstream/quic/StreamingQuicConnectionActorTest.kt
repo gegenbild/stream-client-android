@@ -1,5 +1,11 @@
 package com.limelight.nvstream.quic
 
+import com.limelight.nvstream.quic.input.DirectDisplayInputCodec
+import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
+import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
+import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
+import com.limelight.nvstream.quic.transport.DirectInputSendConfig
 import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
 import com.limelight.nvstream.quic.transport.QuicNativeStatus
 import com.limelight.nvstream.quic.transport.QuicTransport
@@ -353,6 +359,273 @@ class StreamingQuicConnectionActorTest {
             assertNull(fixture.actor.sendSessionReadyRequest(ready))
             assertEquals(2, fixture.controlData.size)
             assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies SESSION_READY installs exactly one sender bound to the accepted Stream Session
+     * before any direct input can be submitted.
+     */
+    @Test
+    fun sessionReadyConfiguresExactDirectInputSender() {
+        val fixture = Fixture()
+        try {
+            val ready = fixture.becomeDirectStreaming()
+
+            assertEquals(1, fixture.transport.inputConfigureCalls.get())
+            val configuredInput = requireNotNull(fixture.transport.configuredInput.get())
+            assertEquals(ready.sessionWireId, configuredInput.sessionWireId)
+            assertTrue(configuredInput.realtimeInputEnabled)
+            assertTrue(fixture.transport.reliableInputFrames.isEmpty())
+            assertTrue(fixture.transport.inputDatagrams.isEmpty())
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies lifecycle edges and real-time moves share one nonzero sequence, a rejected MOVE
+     * does not consume it, and every transient codec array is overwritten after native returns.
+     */
+    @Test
+    fun directTouchUsesSharedSequenceAndClearsEncodedArrays() {
+        val fixture = Fixture()
+        try {
+            val ready = fixture.becomeDirectStreaming()
+            val down = directTouchUpdate(DirectDisplayTouchPhase.DOWN)
+            val firstMove = directTouchUpdate(DirectDisplayTouchPhase.MOVE)
+            val secondMove = directTouchUpdate(DirectDisplayTouchPhase.MOVE)
+            val up = directTouchUpdate(DirectDisplayTouchPhase.UP)
+            val cancel = directTouchUpdate(DirectDisplayTouchPhase.CANCEL)
+
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(down),
+            )
+            fixture.transport.acceptInputDatagram.set(false)
+            assertEquals(
+                DirectDisplayInputSubmitResult.DROPPED,
+                fixture.actor.sendDirectDisplayTouch(firstMove),
+            )
+            fixture.transport.acceptInputDatagram.set(true)
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(secondMove),
+            )
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(up),
+            )
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(cancel),
+            )
+
+            assertEquals(
+                listOf(1L, 2L, 2L, 3L, 4L),
+                fixture.inputCodec.calls.map { it.inputSequence },
+            )
+            assertTrue(fixture.inputCodec.calls.all { it.inputSequence != 0L })
+            assertEquals(
+                listOf(
+                    DirectDisplayTouchPhase.DOWN,
+                    DirectDisplayTouchPhase.MOVE,
+                    DirectDisplayTouchPhase.MOVE,
+                    DirectDisplayTouchPhase.UP,
+                    DirectDisplayTouchPhase.CANCEL,
+                ),
+                fixture.inputCodec.calls.map { it.phase },
+            )
+            assertEquals(
+                listOf(null, ready.sessionWireId, ready.sessionWireId, null, null),
+                fixture.inputCodec.calls.map { it.sessionWireId },
+            )
+            assertEquals(3, fixture.transport.reliableInputFrames.size)
+            assertEquals(2, fixture.transport.inputDatagrams.size)
+            assertTrue(
+                fixture.inputCodec.encodedReferences.all { encoded ->
+                    encoded.all { it == 0.toByte() }
+                },
+            )
+            assertTrue(
+                fixture.transport.reliableInputReferences.all { encoded ->
+                    encoded.all { it == 0.toByte() }
+                },
+            )
+            assertTrue(
+                fixture.transport.inputDatagramReferences.all { encoded ->
+                    encoded.all { it == 0.toByte() }
+                },
+            )
+            assertTrue(
+                fixture.transport.reliableInputFrames.all { encoded ->
+                    encoded.any { it != 0.toByte() }
+                },
+            )
+            assertTrue(
+                fixture.transport.inputDatagrams.all { encoded ->
+                    encoded.any { it != 0.toByte() }
+                },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a reliable lifecycle edge can never be treated as coalescible: native rejection
+     * returns FAILED and closes the connection with the bounded-resource code.
+     */
+    @Test
+    fun rejectedReliableDirectTouchFailsClosed() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+            fixture.transport.acceptReliableInput.set(false)
+
+            assertEquals(
+                DirectDisplayInputSubmitResult.FAILED,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.DOWN),
+                ),
+            )
+
+            assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
+            assertEquals(0x1004L, fixture.transport.lastCloseCode.get())
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.UP),
+                ),
+            )
+            assertTrue(
+                fixture.inputCodec.encodedReferences.single().all {
+                    it == 0.toByte()
+                },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies direct touch remains outside the codec and native boundary before SESSION_READY and
+     * after caller close has fenced the actor.
+     */
+    @Test
+    fun directTouchIsGatedBeforeStreamingAndAfterClose() {
+        val fixture = Fixture()
+        val update = directTouchUpdate(DirectDisplayTouchPhase.DOWN)
+        try {
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                fixture.actor.sendDirectDisplayTouch(update),
+            )
+            fixture.becomeReady()
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                fixture.actor.sendDirectDisplayTouch(update),
+            )
+            assertTrue(fixture.inputCodec.calls.isEmpty())
+
+            fixture.actor.close()
+            assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                fixture.actor.sendDirectDisplayTouch(update),
+            )
+            assertTrue(fixture.inputCodec.calls.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a Host that omitted the atomic direct-input capability cannot activate input after
+     * SESSION_READY, even when the Client advertised it.
+     */
+    @Test
+    fun sessionReadyFailsClosedWithoutHostDirectInputCapability() {
+        val fixture =
+            Fixture(
+                hostCapabilityBits = 0x3fL and (1L shl 1).inv(),
+            )
+        try {
+            fixture.advanceToSessionReadyResponse()
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0321, 4, ByteArray(0)),
+            )
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertEquals(0, fixture.transport.inputConfigureCalls.get())
+            assertTrue(fixture.sessionReadySuccesses.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies durable authorization must include SEND_INPUT at SESSION_READY and that missing
+     * permission fails before native sender configuration.
+     */
+    @Test
+    fun sessionReadyFailsClosedWithoutSendInputAuthorization() {
+        val fixture =
+            Fixture(
+                observedAcl =
+                    0x7fL and HostSecurityBinding.ACL_PERMISSION_SEND_INPUT.inv(),
+            )
+        try {
+            fixture.advanceToSessionReadyResponse()
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0321, 4, ByteArray(0)),
+            )
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertEquals(0, fixture.transport.inputConfigureCalls.get())
+            assertTrue(fixture.sessionReadySuccesses.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies native sender configuration is part of the SESSION_READY security boundary and a
+     * rejection prevents publication of a streaming session.
+     */
+    @Test
+    fun sessionReadyFailsClosedWhenDirectInputSenderCannotBeConfigured() {
+        val fixture = Fixture()
+        try {
+            val ready = fixture.advanceToSessionReadyResponse()
+            fixture.transport.acceptInputConfiguration.set(false)
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0321, 4, ByteArray(0)),
+            )
+
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(
+                StreamingConnectionFailure.PROTOCOL_FAILED,
+                requireNotNull(fixture.failed.get()).reason,
+            )
+            assertEquals(1, fixture.transport.inputConfigureCalls.get())
+            val configuredInput = requireNotNull(fixture.transport.configuredInput.get())
+            assertEquals(ready.sessionWireId, configuredInput.sessionWireId)
+            assertTrue(configuredInput.realtimeInputEnabled)
+            assertTrue(fixture.sessionReadySuccesses.isEmpty())
         } finally {
             fixture.close()
         }
@@ -2756,6 +3029,9 @@ class StreamingQuicConnectionActorTest {
         timeoutMillis: Long = 1_000,
         connectionTimeoutMillis: Long = 1_000,
         actorQueueCapacity: Int = 32,
+        clientCapabilityBits: Long = 0x3f,
+        hostCapabilityBits: Long = 0x3f,
+        observedAcl: Long = 0x7f,
     ) {
         val hostId = ByteArray(16) { (it + 1).toByte() }
         val hostIdentity = ByteArray(32) { (it + 33).toByte() }
@@ -2769,7 +3045,7 @@ class StreamingQuicConnectionActorTest {
                 ByteArray(32) { (it + 97).toByte() },
                 1,
                 1,
-                0x7f,
+                observedAcl,
                 HostSecurityBinding.VISIBILITY_OWNER_ONLY,
                 null,
             )
@@ -2779,6 +3055,8 @@ class StreamingQuicConnectionActorTest {
             FakeAdmissionCodec(
                 responseHostId ?: hostId,
                 maximumControlPayload,
+                clientCapabilityBits,
+                hostCapabilityBits,
             )
         val ready = AtomicReference<StreamingConnectionEvent.Ready?>()
         val closed = AtomicReference<StreamingConnectionEvent.Closed?>()
@@ -2811,6 +3089,7 @@ class StreamingQuicConnectionActorTest {
         val actorFatalFailure = AtomicReference<Throwable?>()
         val scheduler = ScheduledThreadPoolExecutor(1)
         val controlCodec = FakeControlCodec()
+        val inputCodec = FakeDirectDisplayInputCodec()
         val persistedGeneration = AtomicReference<Long?>()
         val persistedAcl = AtomicReference<Long?>()
         val persistedVisibility = AtomicReference<Int?>()
@@ -2823,7 +3102,7 @@ class StreamingQuicConnectionActorTest {
                 "host.example",
                 47989,
                 binding,
-                0x3f,
+                clientCapabilityBits,
                 "Artemis/test".toByteArray(),
                 proofs,
                 {
@@ -2871,6 +3150,7 @@ class StreamingQuicConnectionActorTest {
                 },
                 codec,
                 controlCodec,
+                inputCodec,
                 authorizationUpdater =
                     ObservedAuthorizationUpdater {
                         updatedHostId,
@@ -2921,7 +3201,7 @@ class StreamingQuicConnectionActorTest {
             }
         }
 
-        fun becomeDirectStreaming(): SessionReadyRequest {
+        fun advanceToSessionReadyResponse(): SessionReadyRequest {
             becomeReady()
             val response = startSessionResponse(correlationId = 3)
             controlCodec.startSessionResponse = response
@@ -2941,6 +3221,11 @@ class StreamingQuicConnectionActorTest {
                 )
             assertEquals(4L, actor.sendSessionReadyRequest(readyRequest))
             assertTrue(waitUntil { transport.sends.size == 3 })
+            return readyRequest
+        }
+
+        fun becomeDirectStreaming(): SessionReadyRequest {
+            val readyRequest = advanceToSessionReadyResponse()
             emitNextDirectControlFrame(
                 controlResponseFrame(0x0321, 4, ByteArray(0)),
             )
@@ -2982,6 +3267,12 @@ class StreamingQuicConnectionActorTest {
         val promoteCalls = AtomicInteger()
         val videoConfigureCalls = AtomicInteger()
         val configuredVideo = AtomicReference<H264VideoReceiveConfig?>()
+        val inputConfigureCalls = AtomicInteger()
+        val configuredInput = AtomicReference<DirectInputSendConfig?>()
+        val reliableInputFrames = CopyOnWriteArrayList<ByteArray>()
+        val inputDatagrams = CopyOnWriteArrayList<ByteArray>()
+        val reliableInputReferences = CopyOnWriteArrayList<ByteArray>()
+        val inputDatagramReferences = CopyOnWriteArrayList<ByteArray>()
         val emittedVideoByteReferences = CopyOnWriteArrayList<ByteArray>()
         val lastSend = AtomicReference<ByteArray?>()
         val sends = CopyOnWriteArrayList<Send>()
@@ -2993,6 +3284,9 @@ class StreamingQuicConnectionActorTest {
         var closeFailure: Throwable? = null
         val acceptSends = AtomicBoolean(true)
         val acceptVideoConfiguration = AtomicBoolean(true)
+        val acceptInputConfiguration = AtomicBoolean(true)
+        val acceptReliableInput = AtomicBoolean(true)
+        val acceptInputDatagram = AtomicBoolean(true)
 
         override fun start(config: QuicTransportConfig): Boolean {
             assertEquals("host.example", config.host)
@@ -3027,6 +3321,24 @@ class StreamingQuicConnectionActorTest {
             videoConfigureCalls.incrementAndGet()
             configuredVideo.set(config)
             return acceptVideoConfiguration.get()
+        }
+
+        override fun configureDirectInputSender(config: DirectInputSendConfig): Boolean {
+            inputConfigureCalls.incrementAndGet()
+            configuredInput.set(config)
+            return acceptInputConfiguration.get()
+        }
+
+        override fun sendDirectInputReliable(frame: ByteArray): Boolean {
+            reliableInputReferences.add(frame)
+            reliableInputFrames.add(frame.clone())
+            return acceptReliableInput.get()
+        }
+
+        override fun sendDirectInputDatagram(datagram: ByteArray): Boolean {
+            inputDatagramReferences.add(datagram)
+            inputDatagrams.add(datagram.clone())
+            return acceptInputDatagram.get()
         }
 
         override fun close(appCode: Long) {
@@ -3209,6 +3521,8 @@ class StreamingQuicConnectionActorTest {
     private class FakeAdmissionCodec(
         private val responseHostId: ByteArray,
         private val maximumControlPayload: Int,
+        private val expectedClientCapabilityBits: Long,
+        private val responseHostCapabilityBits: Long,
     ) : StreamingAdmissionCodec {
         val admissionHash = ByteArray(32) { (it + 5).toByte() }
         val admission = byteArrayOf(2, 4, 6, 8)
@@ -3222,7 +3536,7 @@ class StreamingQuicConnectionActorTest {
             capabilityBits: Long,
             softwareVersionUtf8: ByteArray,
         ): StreamingAdmissionRequest {
-            assertEquals(0x3f, capabilityBits)
+            assertEquals(expectedClientCapabilityBits, capabilityBits)
             lastSoftwareVersionReference.set(softwareVersionUtf8)
             prepareAction?.invoke(softwareVersionUtf8)
             assertArrayEquals("Artemis/test".toByteArray(), softwareVersionUtf8)
@@ -3246,11 +3560,54 @@ class StreamingQuicConnectionActorTest {
             assertEquals(122, responseBytes.size)
             decodeAction?.invoke()
             return StreamingAdmissionResponse(
-                0x3f,
+                responseHostCapabilityBits,
                 responseHostId,
                 maximumControlPayload,
                 16777216,
             )
+        }
+    }
+
+    private class FakeDirectDisplayInputCodec : DirectDisplayInputCodec {
+        data class Call(
+            val inputSequence: Long,
+            val phase: DirectDisplayTouchPhase,
+            val sessionWireId: Long?,
+            val contact: DirectDisplayTouchContact,
+        )
+
+        val calls = CopyOnWriteArrayList<Call>()
+        val encodedReferences = CopyOnWriteArrayList<ByteArray>()
+
+        override fun encodeReliableTouchEdge(
+            inputSequence: Long,
+            update: DirectDisplayTouchUpdate,
+        ): ByteArray {
+            calls.add(
+                Call(
+                    inputSequence,
+                    update.phase,
+                    null,
+                    update.contact,
+                ),
+            )
+            return ByteArray(72) { 0x5a }.also(encodedReferences::add)
+        }
+
+        override fun encodeTouchMoveDatagram(
+            sessionWireId: Long,
+            inputSequence: Long,
+            contact: DirectDisplayTouchContact,
+        ): ByteArray {
+            calls.add(
+                Call(
+                    inputSequence,
+                    DirectDisplayTouchPhase.MOVE,
+                    sessionWireId,
+                    contact,
+                ),
+            )
+            return ByteArray(40) { 0x6b }.also(encodedReferences::add)
         }
     }
 
@@ -3425,6 +3782,27 @@ class StreamingQuicConnectionActorTest {
 
     private companion object {
         const val DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES = 8 * 1024 * 1024
+
+        fun directTouchUpdate(
+            phase: DirectDisplayTouchPhase,
+            contactId: Long = 17,
+        ): DirectDisplayTouchUpdate {
+            val contact =
+                if (phase == DirectDisplayTouchPhase.CANCEL) {
+                    DirectDisplayTouchContact.cancelled(contactId)
+                } else {
+                    DirectDisplayTouchContact(
+                        contactId = contactId,
+                        normalizedX = 12_345,
+                        normalizedY = 23_456,
+                        normalizedPressure = 34_567,
+                        normalizedMajor = 4_096,
+                        normalizedMinor = 2_048,
+                        rotationCentidegrees = -4_500,
+                    )
+                }
+            return DirectDisplayTouchUpdate(phase, contact)
+        }
 
         fun startSessionRequest(): StartSessionRequest =
             StartSessionRequest(

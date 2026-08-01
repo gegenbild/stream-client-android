@@ -1,18 +1,28 @@
 package com.limelight
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import com.limelight.nvstream.quic.AcceptedVideoConfiguration
+import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayTouchBatch
+import com.limelight.nvstream.quic.input.DirectDisplayTouchMapper
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoder
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderFailure
@@ -20,6 +30,7 @@ import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderLimits
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderListener
 import com.limelight.nvstream.quic.video.DirectDisplayVideoSubmitResult
 import com.limelight.preferences.PreferenceConfiguration
+import com.limelight.ui.StreamView
 import java.io.Closeable
 
 /**
@@ -45,8 +56,10 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
         }
     private lateinit var statusView: TextView
     private lateinit var screenView: TextView
-    private lateinit var videoSurface: SurfaceView
+    private lateinit var videoSurface: StreamView
     private lateinit var overlayView: View
+    private val orientationPolicy = DirectDisplayStreamOrientationPolicy()
+    private val touchMapper = DirectDisplayTouchMapper()
     private var gateway: PairedQuicHostsGateway? = null
     private var launchTarget: DirectDisplayLaunchTarget? = null
     private var videoPreferences: DirectDisplayVideoPreferences? = null
@@ -85,6 +98,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
      *
      * @param savedInstanceState Framework state bundle.
      */
+    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_direct_display_stream)
@@ -93,16 +107,28 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
         videoSurface = findViewById(R.id.direct_display_stream_video)
         overlayView = findViewById(R.id.direct_display_stream_overlay)
         videoSurface.holder.addCallback(surfaceCallback)
-        videoSurface.setOnClickListener {
-            overlayView.visibility =
-                if (overlayView.visibility == View.VISIBLE) {
-                    View.GONE
-                } else {
-                    View.VISIBLE
-                }
+        videoSurface.setOnTouchListener(::onVideoSurfaceTouch)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            videoSurface.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
         }
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    handleStreamBack()
+                }
+            },
+        )
         findViewById<Button>(R.id.direct_display_stream_close).setOnClickListener {
             finish()
+        }
+        findViewById<Button>(R.id.direct_display_stream_rotate).setOnClickListener {
+            applyPresentationOrientation(
+                orientationPolicy.rotate(currentPresentationOrientation()),
+            )
+            if (controller?.model?.state == DirectDisplayStreamState.STREAMING) {
+                overlayView.visibility = View.GONE
+            }
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
@@ -155,6 +181,28 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
     }
 
     /**
+     * Remeasure the FIT presentation Surface after an in-place window orientation change.
+     *
+     * @param newConfig Updated Android resource configuration.
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        videoSurface.requestLayout()
+    }
+
+    /**
+     * Reliably cancel every locally active contact before this window loses input focus.
+     *
+     * @param hasFocus Whether this Activity window now owns input focus.
+     */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        if (!hasFocus) {
+            cancelActiveTouches()
+        }
+        super.onWindowFocusChanged(hasFocus)
+    }
+
+    /**
      * Synchronously release the exact Host reservation before leaving the foreground.
      */
     override fun onStop() {
@@ -201,8 +249,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                     surface,
                     object : DirectDisplayVideoDecoderListener {
                         override fun onConfigurationReady(
-                            configuration:
-                                com.limelight.nvstream.quic.AcceptedVideoConfiguration,
+                            configuration: AcceptedVideoConfiguration,
                         ) {
                             createdAttemptGate.dispatch {
                                 attemptController?.onVideoConfigurationReady(configuration)
@@ -230,6 +277,10 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                         override fun onTerminalFailure(
                             failure: DirectDisplayVideoDecoderFailure,
                         ) {
+                            LimeLog.warning(
+                                "Direct display decoder failed: reason=${failure.reason}, " +
+                                    "cause=${failure.cause?.javaClass?.simpleName ?: "none"}",
+                            )
                             createdAttemptGate.dispatch {
                                 attemptController?.onVideoDecoderFailure()
                             }
@@ -251,8 +302,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                     decoderLimits.maximumAccessUnitBytes
 
                 override fun configure(
-                    configuration:
-                        com.limelight.nvstream.quic.AcceptedVideoConfiguration,
+                    configuration: AcceptedVideoConfiguration,
                 ): DirectDisplayVideoConfigureResult =
                     createdDecoder.configure(configuration)
 
@@ -293,6 +343,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
      * Synchronously stop network publication before releasing the render Surface decoder.
      */
     private fun stopActiveStream() {
+        cancelActiveTouches()
         val activeAttemptGate = attemptGate
         attemptGate = null
         activeAttemptGate?.detach()
@@ -302,6 +353,102 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
         val activeDecoder = decoder
         decoder = null
         activeDecoder?.close()
+    }
+
+    /**
+     * Map one Surface-local Android event and forward every canonical contact update.
+     *
+     * <p>The video Surface consumes touch gestures exclusively for Host input. It never interprets
+     * a tap as a menu gesture. System Back is the explicit menu entry point.
+     *
+     * @param touchedView Direct video Surface receiving local coordinates.
+     * @param event Android pointer event.
+     * @return Whether this is a supported touch lifecycle action.
+     */
+    private fun onVideoSurfaceTouch(
+        touchedView: View,
+        event: MotionEvent,
+    ): Boolean {
+        val supported =
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.ACTION_POINTER_DOWN,
+                MotionEvent.ACTION_MOVE,
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_POINTER_UP,
+                MotionEvent.ACTION_CANCEL,
+                -> true
+
+                else -> false
+            }
+        if (!supported) {
+            return false
+        }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            touchedView.requestUnbufferedDispatch(event)
+        }
+        touchMapper
+            .mapMotionEvent(touchedView, event)
+            ?.let(::submitTouchBatch)
+        return true
+    }
+
+    /**
+     * Submit an ordered mapper batch without turning coalescible MOVE loss into stream failure.
+     *
+     * @param batch Immutable touch updates from one Android event.
+     */
+    private fun submitTouchBatch(batch: DirectDisplayTouchBatch) {
+        val activeController = controller ?: return
+        for (update in batch.updates) {
+            when (activeController.submitTouchUpdate(update)) {
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                DirectDisplayInputSubmitResult.DROPPED,
+                -> Unit
+
+                DirectDisplayInputSubmitResult.NOT_READY,
+                DirectDisplayInputSubmitResult.FAILED,
+                -> {
+                    touchMapper.cancelActiveContacts()
+                    return
+                }
+            }
+        }
+    }
+
+    /**
+     * Emit reliable per-contact cancellation before local input ownership disappears.
+     */
+    private fun cancelActiveTouches() {
+        touchMapper.cancelActiveContacts()?.let(::submitTouchBatch)
+    }
+
+    /**
+     * Use system Back as the explicit streaming-menu entry point.
+     *
+     * <p>While streaming, Back toggles only the overlay. During setup or failure it retains normal
+     * Activity-exit behavior.
+     */
+    private fun handleStreamBack() {
+        when (
+            directDisplayStreamBackAction(
+                controller?.model?.state,
+                overlayView.visibility == View.VISIBLE,
+            )
+        ) {
+            DirectDisplayStreamBackAction.SHOW_OVERLAY -> {
+                cancelActiveTouches()
+                overlayView.visibility = View.VISIBLE
+            }
+
+            DirectDisplayStreamBackAction.HIDE_OVERLAY -> {
+                overlayView.visibility = View.GONE
+            }
+
+            DirectDisplayStreamBackAction.FINISH -> {
+                finish()
+            }
+        }
     }
 
     /**
@@ -336,6 +483,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
         if (isDestroyed) {
             return
         }
+        model.acceptedVideo?.let(::applyAcceptedVideoPresentation)
         statusView.text =
             when (model.state) {
                 DirectDisplayStreamState.STOPPED -> {
@@ -398,6 +546,11 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
             }
         if (model.state == DirectDisplayStreamState.FAILED && !failureShown) {
             failureShown = true
+            LimeLog.warning(
+                "Direct display stream failed: failure=${model.failure}, " +
+                    "protocolStatus=${model.protocolStatus}, " +
+                    "transportFailure=${model.transportFailure}",
+            )
             Toast
                 .makeText(
                     this,
@@ -408,6 +561,76 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                     Toast.LENGTH_LONG,
                 ).show()
             finish()
+        }
+    }
+
+    /**
+     * Apply authenticated encoded dimensions only to local FIT layout and orientation policy.
+     *
+     * <p>The accepted object remains the immutable decoder and protocol contract. This method does
+     * not rewrite it, the request preferences, or the exact Display target.
+     *
+     * @param configuration Authenticated Host Video configuration.
+     */
+    private fun applyAcceptedVideoPresentation(
+        configuration: AcceptedVideoConfiguration,
+    ) {
+        videoSurface.setDesiredAspectRatio(
+            configuration.width.toDouble() / configuration.height.toDouble(),
+        )
+        applyPresentationOrientation(
+            orientationPolicy.onAcceptedVideoDimensions(
+                configuration.width,
+                configuration.height,
+                currentPresentationOrientation(),
+            ),
+        )
+    }
+
+    /**
+     * Return the current local window orientation without consulting encoded Video state.
+     *
+     * @return Current local presentation orientation.
+     */
+    private fun currentPresentationOrientation(): DirectDisplayPresentationOrientation =
+        when (resources.configuration.orientation) {
+            Configuration.ORIENTATION_PORTRAIT -> {
+                DirectDisplayPresentationOrientation.PORTRAIT
+            }
+
+            Configuration.ORIENTATION_LANDSCAPE -> {
+                DirectDisplayPresentationOrientation.LANDSCAPE
+            }
+
+            else -> {
+                if (videoSurface.height > videoSurface.width) {
+                    DirectDisplayPresentationOrientation.PORTRAIT
+                } else {
+                    DirectDisplayPresentationOrientation.LANDSCAPE
+                }
+            }
+        }
+
+    /**
+     * Request one local Activity orientation without changing stream or decoder dimensions.
+     *
+     * @param orientation Desired local presentation orientation.
+     */
+    private fun applyPresentationOrientation(
+        orientation: DirectDisplayPresentationOrientation,
+    ) {
+        val activityOrientation =
+            when (orientation) {
+                DirectDisplayPresentationOrientation.LANDSCAPE -> {
+                    ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
+                }
+
+                DirectDisplayPresentationOrientation.PORTRAIT -> {
+                    ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+                }
+            }
+        if (requestedOrientation != activityOrientation) {
+            requestedOrientation = activityOrientation
         }
     }
 
@@ -551,6 +774,39 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
         }
     }
 }
+
+/**
+ * Explicit result of pressing system Back from the direct-display Activity.
+ */
+internal enum class DirectDisplayStreamBackAction {
+    /** Reveal the rotation and close controls over an active stream. */
+    SHOW_OVERLAY,
+
+    /** Return from the explicit controls to unobstructed touch streaming. */
+    HIDE_OVERLAY,
+
+    /** Leave an Activity that has not reached active streaming. */
+    FINISH,
+}
+
+/**
+ * Resolve system Back without assigning any gesture on the video Surface to local UI.
+ *
+ * @param streamState Current controller state, or `null` before controller construction.
+ * @param overlayVisible Whether the explicit stream controls are currently visible.
+ * @return Deterministic Back action.
+ */
+internal fun directDisplayStreamBackAction(
+    streamState: DirectDisplayStreamState?,
+    overlayVisible: Boolean,
+): DirectDisplayStreamBackAction =
+    if (streamState != DirectDisplayStreamState.STREAMING) {
+        DirectDisplayStreamBackAction.FINISH
+    } else if (overlayVisible) {
+        DirectDisplayStreamBackAction.HIDE_OVERLAY
+    } else {
+        DirectDisplayStreamBackAction.SHOW_OVERLAY
+    }
 
 /**
  * Fences every decoder and presentation callback to one Activity-owned stream attempt.

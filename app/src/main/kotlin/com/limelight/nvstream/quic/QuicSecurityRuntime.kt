@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import com.limelight.BuildConfig
+import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import java.io.Closeable
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -1025,6 +1027,11 @@ class QuicSecurityRuntime private constructor(
                         override fun confirmVideoRecovery(frameId: Long): Boolean =
                             actor.confirmVideoRecovery(frameId)
 
+                        override fun sendDirectDisplayTouch(
+                            update: DirectDisplayTouchUpdate,
+                        ): DirectDisplayInputSubmitResult =
+                            actor.sendDirectDisplayTouch(update)
+
                         override fun sendPingResponse(
                             correlationId: Long,
                             token: ByteArray,
@@ -1174,7 +1181,8 @@ class QuicSecurityRuntime private constructor(
         }
 
         private val LOCALE_ROOT = Locale.ROOT
-        private const val DEFAULT_STREAMING_CAPABILITY_BITS = 0L
+        private const val DEFAULT_STREAMING_CAPABILITY_BITS =
+            1L shl 1 // REALTIME_INPUT_DATAGRAM
         private const val STREAMING_SOFTWARE_NAME = "Artemis"
         private const val MAXIMUM_SESSIONS = 32
         private const val MAXIMUM_OBSERVERS_PER_SESSION = 8

@@ -31,6 +31,11 @@ public final class HostSecurityBinding {
     public static final long ACL_PERMISSION_START_STREAM_SESSION = 0x01L;
 
     /**
+     * ACL permission required to send input to an owned Stream Session.
+     */
+    public static final long ACL_PERMISSION_SEND_INPUT = 0x08L;
+
+    /**
      * ACL permission required to read the available Host Display catalog.
      */
     public static final long ACL_PERMISSION_VIEW_DISPLAYS = 0x10L;
