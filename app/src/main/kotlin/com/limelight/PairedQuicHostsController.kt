@@ -111,8 +111,9 @@ internal enum class PairedQuicHostFailure {
  * Immutable UI model for one paired QUIC Host.
  *
  * @property hostId Canonical cryptographic Host UUID.
- * @property routeHost Current durable canonical enabled routing host, or `null`.
- * @property quicPort Current enabled Route UDP port, or `null`.
+ * @property routeHost Canonical Route used by the current or last successful connection. Before
+ * any Route succeeds, this is the durable fallback candidate; `null` means no Route is enabled.
+ * @property quicPort UDP port belonging to [routeHost], or `null`.
  * @property connectionState Current authenticated Picker Connection state.
  * @property hostInfoProbeState Authenticated Host-information request state.
  * @property hostInfoCorrelationId Correlation ID allocated locally when [hostInfoProbeState] is
@@ -721,9 +722,15 @@ internal class PairedQuicHostsController(
                             }
 
                             StreamingSessionState.READY -> {
+                                val authenticatedRoute =
+                                    checkNotNull(event.snapshot.authenticatedRoute) {
+                                        "READY session omitted authenticated Route coordinates"
+                                    }
                                 entry.readyGeneration = event.snapshot.generation
                                 entry.model =
                                     entry.model.copy(
+                                        routeHost = authenticatedRoute.routeHost,
+                                        quicPort = authenticatedRoute.quicPort,
                                         connectionState = PairedQuicHostConnectionState.READY,
                                         failure = null,
                                         transportFailure = null,

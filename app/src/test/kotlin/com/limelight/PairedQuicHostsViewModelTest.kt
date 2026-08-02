@@ -9,6 +9,7 @@ import com.limelight.nvstream.quic.StartSessionRequest
 import com.limelight.nvstream.quic.StreamingSessionEvent
 import com.limelight.nvstream.quic.StreamingSessionHandle
 import com.limelight.nvstream.quic.StreamingSessionListener
+import com.limelight.nvstream.quic.StreamingRouteCoordinates
 import com.limelight.nvstream.quic.StreamingSessionSnapshot
 import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
@@ -249,6 +250,7 @@ class PairedQuicHostsViewModelTest {
                         READY_GENERATION,
                         null,
                         null,
+                        StreamingRouteCoordinates("winner.example", 48000),
                     ),
                 ),
             )
@@ -261,6 +263,7 @@ class PairedQuicHostsViewModelTest {
             StreamingSessionSnapshot(
                 HOST_ID_TEXT,
                 StreamingSessionState.STARTING,
+                null,
                 null,
                 null,
                 null,

@@ -261,20 +261,28 @@ class RouteRacingStreamingSessionActorTest {
         val preferred = factory.actors[0]
         val fallback = factory.actors[1]
 
-        val ready = readyEvent(22)
+        val ready = readyEvent(22, "untrusted-callback.example", 60_022)
         fallback.ready(ready)
 
-        assertSame(ready, events.single())
+        val publishedReady = events.single() as StreamingConnectionEvent.Ready
+        assertEquals(22L, publishedReady.generation)
+        assertSame(ready.response, publishedReady.response)
+        assertEquals(ready.negotiatedCapabilityBits, publishedReady.negotiatedCapabilityBits)
+        assertEquals("route-2.example", publishedReady.authenticatedRoute.routeHost)
+        assertEquals(47_991, publishedReady.authenticatedRoute.quicPort)
         assertEquals(1, preferred.closeCalls.get())
         assertEquals(0, fallback.closeCalls.get())
         assertEquals(7L, actor.sendGetHostInfoRequest())
         assertEquals(0, preferred.hostInfoCalls.get())
         assertEquals(1, fallback.hostInfoCalls.get())
 
-        preferred.ready(readyEvent(11))
+        preferred.ready(readyEvent(11, "late-loser.example", 60_011))
         preferred.fail(StreamingConnectionFailure.HANDSHAKE_FAILED)
         preferred.control(11)
         assertEquals(1, events.size)
+        val retainedReady = events.single() as StreamingConnectionEvent.Ready
+        assertEquals("route-2.example", retainedReady.authenticatedRoute.routeHost)
+        assertEquals(47_991, retainedReady.authenticatedRoute.quicPort)
         assertEquals(1, fallback.hostInfoCalls.get())
         assertEquals(2, factory.actors.size)
     }
@@ -291,7 +299,7 @@ class RouteRacingStreamingSessionActorTest {
         assertTrue(actor.start())
         scheduler.runNext()
         val loser = factory.actors[0]
-        factory.actors[1].ready(readyEvent(2))
+        factory.actors[1].ready(readyEvent(2, "actor-reported.example", 60_002))
         val accessUnit = byteArrayOf(0, 0, 0, 1, 5, 9)
         val pcm = shortArrayOf(11, -12, 13, -14)
 
@@ -317,7 +325,9 @@ class RouteRacingStreamingSessionActorTest {
         assertTrue(accessUnit.all { it == 0.toByte() })
         assertTrue(pcm.all { it == 0.toShort() })
         assertEquals(1, events.size)
-        assertTrue(events.single() is StreamingConnectionEvent.Ready)
+        val publishedReady = events.single() as StreamingConnectionEvent.Ready
+        assertEquals("route-2.example", publishedReady.authenticatedRoute.routeHost)
+        assertEquals(47_991, publishedReady.authenticatedRoute.quicPort)
     }
 
     /**
@@ -346,18 +356,21 @@ class RouteRacingStreamingSessionActorTest {
         assertTrue(done.await(5, TimeUnit.SECONDS))
         threads.forEach { it.join(5_000) }
 
-        assertEquals(1, events.filterIsInstance<StreamingConnectionEvent.Ready>().size)
+        val publishedReady = events.filterIsInstance<StreamingConnectionEvent.Ready>().single()
+        val winner = factory.actors.single { it.closeCalls.get() == 0 }
+        assertEquals(winner.routeHost, publishedReady.authenticatedRoute.routeHost)
+        assertEquals(
+            if (winner.routeHost == "route-1.example") 47_990 else 47_991,
+            publishedReady.authenticatedRoute.quicPort,
+        )
         assertEquals(1, factory.actors.sumOf { it.closeCalls.get() })
         assertEquals(7L, actor.sendGetHostInfoRequest())
         assertEquals(1, factory.actors.sumOf { it.hostInfoCalls.get() })
     }
 
-    /**
-     * Verifies READY is published before best-effort history and unauthenticated failures do not
-     * write route preference.
-     */
+    /** Verifies winner selection records READY before publication and failures record nothing. */
     @Test
-    fun recordsOnlyPublishedAuthenticatedWinnerReady() {
+    fun recordsSelectedAuthenticatedWinnerBeforePublication() {
         val scheduler = FakeScheduler()
         val factory = FakeActorFactory()
         val readyPublished = AtomicBoolean(false)
@@ -371,7 +384,7 @@ class RouteRacingStreamingSessionActorTest {
                 factory,
                 scheduler,
                 readyRecorder = { hostId, routeId, generation, routeHost, quicPort, readyAt ->
-                    assertTrue(readyPublished.get())
+                    assertFalse(readyPublished.get())
                     records.add(
                         RecordedReady(
                             hostId.clone(),
@@ -406,6 +419,44 @@ class RouteRacingStreamingSessionActorTest {
         assertEquals(47_991, records.single().quicPort)
         assertEquals(1234L, records.single().readyAtEpochMillis)
         assertEquals(7L, actor.sendGetHostInfoRequest())
+    }
+
+    /**
+     * Verifies a READY listener that closes and reconnects the same Host cannot reverse durable
+     * observation order.
+     */
+    @Test
+    fun reentrantSameHostReconnectPreservesReadyObservationOrder() {
+        val recordedRouteIds = ArrayList<Long>()
+        val secondFactory = FakeActorFactory()
+        val secondActor =
+            actor(
+                listOf(route(2, priority = 0)),
+                secondFactory,
+                FakeScheduler(),
+                readyRecorder = { _, routeId, _, _, _, _ -> recordedRouteIds.add(routeId) },
+            )
+        val firstFactory = FakeActorFactory()
+        lateinit var firstActor: RouteRacingStreamingSessionActor
+        firstActor =
+            actor(
+                listOf(route(1, priority = 0)),
+                firstFactory,
+                FakeScheduler(),
+                readyRecorder = { _, routeId, _, _, _, _ -> recordedRouteIds.add(routeId) },
+                listener = { event ->
+                    if (event is StreamingConnectionEvent.Ready) {
+                        firstActor.close()
+                        assertTrue(secondActor.start())
+                        secondFactory.actors.single().ready(readyEvent(2))
+                    }
+                },
+            )
+        assertTrue(firstActor.start())
+
+        firstFactory.actors.single().ready(readyEvent(1))
+
+        assertEquals(listOf(1L, 2L), recordedRouteIds)
     }
 
     /**
@@ -913,7 +964,11 @@ class RouteRacingStreamingSessionActorTest {
                 null,
             )
 
-        fun readyEvent(generation: Long): StreamingConnectionEvent.Ready =
+        fun readyEvent(
+            generation: Long,
+            routeHost: String = "actor-reported.example",
+            quicPort: Int = 60_000,
+        ): StreamingConnectionEvent.Ready =
             StreamingConnectionEvent.Ready(
                 generation,
                 StreamingAdmissionResponse(
@@ -923,6 +978,7 @@ class RouteRacingStreamingSessionActorTest {
                     16_777_216,
                 ),
                 0x7f,
+                StreamingRouteCoordinates(routeHost, quicPort),
             )
 
         fun touchUpdate(): DirectDisplayTouchUpdate =

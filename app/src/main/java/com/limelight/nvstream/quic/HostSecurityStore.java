@@ -252,13 +252,15 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
     }
 
     /**
-     * Load the highest-priority enabled Route as a compatibility endpoint.
+     * Load the preferred enabled Route as a compatibility endpoint.
      *
-     * <p>A Paired Host with no enabled Route returns {@code null}; disabled Routes are never used
-     * as a hidden fallback.
+     * <p>The most recently authenticated enabled Route is preferred. When no enabled Route has
+     * authenticated successfully, explicit priority and stable local Route ID provide the
+     * deterministic fallback. A Paired Host with no enabled Route returns {@code null}; disabled
+     * Routes are never used as a hidden fallback.
      *
      * @param hostId Exact 16-byte cryptographic Host ID.
-     * @return Immutable endpoint for the first enabled Route, or {@code null} when unavailable.
+     * @return Immutable endpoint for the preferred enabled Route, or {@code null} when unavailable.
      */
     public synchronized PairedHostEndpoint loadEndpointByHostId(byte[] hostId) {
         ClientProofTranscript.requireLength(hostId, 16, "hostId");
@@ -275,8 +277,9 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
     /**
      * List a bounded deterministic prefix of paired Hosts that have an enabled Route.
      *
-     * <p>Each Host contributes only its highest-priority enabled Route. Hosts and Routes are
-     * ordered deterministically by Host ID, priority, and stable local Route ID.
+     * <p>Each Host contributes only its preferred enabled Route. The latest authenticated Route
+     * wins; priority and stable local Route ID are the deterministic fallback for Routes without
+     * READY history. Hosts are ordered deterministically by Host ID.
      *
      * @param maximumResults Maximum number of endpoints to return.
      * @return Unmodifiable endpoint list containing at most {@code maximumResults} entries.
@@ -295,8 +298,8 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
                         " WHERE route." + ENABLED + "=1 AND route." + ROUTE_ID + "=(" +
                         "SELECT candidate." + ROUTE_ID + " FROM " + ROUTES_TABLE +
                         " candidate WHERE candidate." + HOST_ID + "=route." + HOST_ID +
-                        " AND candidate." + ENABLED + "=1 ORDER BY candidate." + PRIORITY +
-                        " ASC,candidate." + ROUTE_ID + " ASC LIMIT 1)" +
+                        " AND candidate." + ENABLED + "=1 ORDER BY " +
+                        preferredRouteOrder("candidate") + " LIMIT 1)" +
                         " ORDER BY hex(route." + HOST_ID + ") ASC LIMIT ?";
         ArrayList<PairedHostEndpoint> endpoints = new ArrayList<>(maximumResults);
         try (Cursor cursor = getReadableDatabase().rawQuery(
@@ -317,8 +320,9 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
      * List Paired Host identities independently from enabled reconnect endpoints.
      *
      * <p>Every binding contributes exactly one summary, including Hosts with zero Routes or only
-     * disabled Routes. Optional preferred coordinates always come from the same
-     * highest-priority enabled Route and remain mutable routing state rather than Host identity.
+     * disabled Routes. Optional preferred coordinates always come from the same enabled Route:
+     * the latest authenticated Route when READY history exists, otherwise the highest-priority
+     * Route. Coordinates remain mutable routing state rather than Host identity.
      *
      * @param maximumResults Maximum number of Host summaries to return.
      * @return Unmodifiable deterministic summary list.
@@ -338,8 +342,8 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
         String selectedRouteId =
                 "SELECT selected." + ROUTE_ID + " FROM " + ROUTES_TABLE +
                         " selected WHERE selected." + HOST_ID + "=binding." + HOST_ID +
-                        " AND selected." + ENABLED + "=1 ORDER BY selected." + PRIORITY +
-                        " ASC,selected." + ROUTE_ID + " ASC LIMIT 1";
+                        " AND selected." + ENABLED + "=1 ORDER BY " +
+                        preferredRouteOrder("selected") + " LIMIT 1";
         String preferredRouteHost =
                 "(SELECT preferredHost." + ROUTE_HOST + " FROM " + ROUTES_TABLE +
                         " preferredHost WHERE preferredHost." + ROUTE_ID + "=(" +
@@ -1188,10 +1192,28 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
                 new String[]{toHex(hostId)},
                 null,
                 null,
-                PRIORITY + " ASC," + ROUTE_ID + " ASC",
+                preferredRouteOrder(""),
                 "1")) {
             return cursor.moveToFirst() ? routeFromCursor(cursor) : null;
         }
+    }
+
+    /**
+     * Build the deterministic preference order shared by every selected-Route query.
+     *
+     * <p>Non-null READY sequences sort before Routes that have never authenticated. The greatest
+     * Host-local sequence wins, independently from wall-clock changes. Priority and stable Route
+     * ID then provide a total fallback order.
+     *
+     * @param qualifier Trusted internal table alias, or an empty string for an unqualified query.
+     * @return SQL ordering expression without the {@code ORDER BY} keyword.
+     */
+    private static String preferredRouteOrder(String qualifier) {
+        String prefix = qualifier.isEmpty() ? "" : qualifier + ".";
+        return "CASE WHEN " + prefix + READY_SEQUENCE + " IS NULL THEN 1 ELSE 0 END ASC," +
+                prefix + READY_SEQUENCE + " DESC," +
+                prefix + PRIORITY + " ASC," +
+                prefix + ROUTE_ID + " ASC";
     }
 
     private static List<PairedHostRoute> loadRoutesByHostId(

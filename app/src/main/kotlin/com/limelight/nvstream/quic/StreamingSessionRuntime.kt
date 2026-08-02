@@ -96,6 +96,8 @@ enum class StreamingSessionState {
  * @property state Current lifecycle state.
  * @property generation Transport generation after the actor publishes an event, otherwise `null`.
  * @property response Validated admission response only while [state] is [StreamingSessionState.READY].
+ * @property authenticatedRoute Exact Route used by the authenticated READY transport, otherwise
+ * `null`.
  * @property negotiatedCapabilityBits Exact Client/Host capability intersection while READY,
  * otherwise zero.
  * @property failure Stable terminal category only while [state] is [StreamingSessionState.FAILED].
@@ -106,8 +108,15 @@ class StreamingSessionSnapshot internal constructor(
     val generation: Long?,
     val response: StreamingAdmissionResponse?,
     val failure: StreamingConnectionFailure?,
+    val authenticatedRoute: StreamingRouteCoordinates?,
     val negotiatedCapabilityBits: Long = 0L,
-)
+) {
+    init {
+        require((state == StreamingSessionState.READY) == (authenticatedRoute != null)) {
+            "authenticatedRoute must be present only while READY"
+        }
+    }
+}
 
 /**
  * Sanitized event published by one runtime-owned Streaming session.
@@ -813,6 +822,7 @@ internal class StreamingSessionRuntime(
                 null,
                 null,
                 null,
+                null,
             )
         var actor: StreamingSessionActor? = null
         val callbackQueue = ArrayDeque<StreamingSessionEvent>()
@@ -1120,6 +1130,7 @@ internal class StreamingSessionRuntime(
                         session.snapshot.generation,
                         null,
                         null,
+                        null,
                     )
             }
         }
@@ -1182,6 +1193,7 @@ internal class StreamingSessionRuntime(
                                 event.generation,
                                 event.response,
                                 null,
+                                event.authenticatedRoute,
                                 event.negotiatedCapabilityBits,
                             )
                         session.snapshot = snapshot
@@ -1396,6 +1408,7 @@ internal class StreamingSessionRuntime(
                                 event.generation,
                                 null,
                                 null,
+                                null,
                             )
                         session.snapshot = snapshot
                         session.actor = null
@@ -1411,6 +1424,7 @@ internal class StreamingSessionRuntime(
                                 event.generation,
                                 null,
                                 event.reason,
+                                null,
                             )
                         session.snapshot = snapshot
                         session.actor = null
@@ -1450,6 +1464,7 @@ internal class StreamingSessionRuntime(
                     session.snapshot.generation,
                     null,
                     StreamingConnectionFailure.START_FAILED,
+                    null,
                 )
             session.snapshot = snapshot
             actor = session.actor
@@ -1768,6 +1783,7 @@ internal class StreamingSessionRuntime(
                     session.snapshot.generation,
                     null,
                     null,
+                    null,
                 )
             session.snapshot = snapshot
             actor = session.actor
@@ -2029,6 +2045,7 @@ internal class StreamingSessionRuntime(
                     session.snapshot.generation,
                     null,
                     StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
+                    null,
                 )
             session.snapshot = snapshot
             actor = session.actor

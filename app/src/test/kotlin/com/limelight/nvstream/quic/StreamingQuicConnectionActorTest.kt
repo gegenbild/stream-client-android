@@ -1872,7 +1872,9 @@ class StreamingQuicConnectionActorTest {
 
             assertTrue(waitUntil { fixture.controlData.size == 1 })
             assertEquals(2, fixture.events.size)
-            assertTrue(fixture.events[0] is StreamingConnectionEvent.Ready)
+            val ready = fixture.events[0] as StreamingConnectionEvent.Ready
+            assertEquals("host.example", ready.authenticatedRoute.routeHost)
+            assertEquals(47_989, ready.authenticatedRoute.quicPort)
             assertTrue(fixture.events[1] is StreamingConnectionEvent.ControlData)
             val control = fixture.controlData.single()
             assertEquals(122L, control.offset)

@@ -71,6 +71,8 @@ class StreamingSessionRuntimeTest {
             assertEquals(41L, handle.snapshot.generation)
             assertSame(response, handle.snapshot.response)
             assertNull(handle.snapshot.failure)
+            assertEquals("2001:db8::7", handle.snapshot.authenticatedRoute?.routeHost)
+            assertEquals(47_989, handle.snapshot.authenticatedRoute?.quicPort)
             assertEquals(0x7f, handle.snapshot.negotiatedCapabilityBits)
             assertEquals(
                 listOf(StreamingSessionState.STARTING, StreamingSessionState.READY),
@@ -82,6 +84,7 @@ class StreamingSessionRuntimeTest {
             assertEquals(StreamingSessionState.CLOSED, handle.snapshot.state)
             assertEquals(41L, handle.snapshot.generation)
             assertNull(handle.snapshot.response)
+            assertNull(handle.snapshot.authenticatedRoute)
         } finally {
             runtime.close()
         }
@@ -170,6 +173,8 @@ class StreamingSessionRuntimeTest {
             factory.actors[1].ready(admissionResponse())
 
             assertEquals(StreamingSessionState.READY, handle.snapshot.state)
+            assertEquals("tunnel.example", handle.snapshot.authenticatedRoute?.routeHost)
+            assertEquals(48_989, handle.snapshot.authenticatedRoute?.quicPort)
             assertEquals(1, factory.actors[0].closeCalls.get())
             assertEquals(2L, recordedRoute.get())
             assertEquals(7L, recordedCoordinateGeneration.get())
@@ -2028,6 +2033,7 @@ class StreamingSessionRuntimeTest {
                     41,
                     response,
                     negotiatedCapabilityBits,
+                    StreamingRouteCoordinates(routeHost, port),
                 ),
             )
         }

@@ -564,11 +564,13 @@ sealed class StreamingConnectionEvent {
      * @property generation Process-local transport generation.
      * @property response Validated Host capability and limit snapshot.
      * @property negotiatedCapabilityBits Exact Client/Host capability intersection.
+     * @property authenticatedRoute Exact network Route that authenticated this Host.
      */
     class Ready(
         val generation: Long,
         val response: StreamingAdmissionResponse,
         val negotiatedCapabilityBits: Long,
+        val authenticatedRoute: StreamingRouteCoordinates,
     ) : StreamingConnectionEvent() {
         init {
             require(
@@ -3115,6 +3117,7 @@ internal class StreamingQuicConnectionActor
                             transport.generation,
                             response,
                             capabilityBits and response.capabilityBits,
+                            StreamingRouteCoordinates(host, port),
                         ),
                     )
                 ) {

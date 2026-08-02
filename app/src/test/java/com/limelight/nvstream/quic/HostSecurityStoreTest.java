@@ -986,6 +986,45 @@ public class HostSecurityStoreTest {
     }
 
     /**
+     * Verifies every selected-Route view follows READY order and excludes disabled history.
+     */
+    @Test
+    public void preferredRouteUsesLatestEnabledReadySequenceWithPriorityFallback() {
+        HostSecurityBinding binding = binding(
+                30,
+                "alias-thirty",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        store.activatePairing(binding, endpoint(binding, "priority.example", 47989));
+        PairedHostRoute latest = store.addRoute(
+                binding.getHostId(),
+                "latest.example",
+                48000,
+                true,
+                null,
+                HostRouteSource.MANUAL);
+        PairedHostRoute priority = store.loadRoutesByHostId(binding.getHostId()).get(0);
+
+        assertPreferredRoute(binding, priority);
+
+        priority = recordReady(binding, priority, 1_000L);
+        latest = recordReady(binding, latest, 500L);
+        assertEquals(1L, priority.getReadySequence().longValue());
+        assertEquals(2L, latest.getReadySequence().longValue());
+        assertPreferredRoute(binding, latest);
+
+        latest = store.setRouteEnabled(
+                binding.getHostId(),
+                latest.getRouteId(),
+                latest.getEditRevision(),
+                false);
+        assertFalse(latest.getEnabled());
+        assertPreferredRoute(binding, priority);
+    }
+
+    /**
      * Verifies identity summaries retain Hosts with disabled-only or empty Route Sets.
      */
     @Test
@@ -1325,6 +1364,31 @@ public class HostSecurityStoreTest {
                 route.getRouteHost(),
                 route.getQuicPort(),
                 readyAtEpochMillis);
+    }
+
+    /**
+     * Assert that compatibility endpoint and Host-summary queries select the same Route.
+     *
+     * @param binding Host identity being queried.
+     * @param expected Expected preferred enabled Route.
+     */
+    private void assertPreferredRoute(
+            HostSecurityBinding binding,
+            PairedHostRoute expected) {
+        PairedHostEndpoint loaded = store.loadEndpointByHostId(binding.getHostId());
+        assertNotNull(loaded);
+        assertEquals(expected.getRouteHost(), loaded.getRouteHost());
+        assertEquals(expected.getQuicPort(), loaded.getQuicPort());
+
+        List<PairedHostEndpoint> endpoints = store.listEndpoints(10);
+        assertEquals(1, endpoints.size());
+        assertEquals(expected.getRouteHost(), endpoints.get(0).getRouteHost());
+        assertEquals(expected.getQuicPort(), endpoints.get(0).getQuicPort());
+
+        List<PairedHostSummary> hosts = store.listPairedHosts(10);
+        assertEquals(1, hosts.size());
+        assertEquals(expected.getRouteHost(), hosts.get(0).getRouteHost());
+        assertEquals(Integer.valueOf(expected.getQuicPort()), hosts.get(0).getQuicPort());
     }
 
     private void createVersionThreeDatabase(

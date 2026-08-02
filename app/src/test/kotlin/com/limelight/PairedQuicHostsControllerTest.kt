@@ -9,6 +9,7 @@ import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.nvstream.quic.SessionReadyRequest
 import com.limelight.nvstream.quic.StartSessionRequest
 import com.limelight.nvstream.quic.StreamingConnectionFailure
+import com.limelight.nvstream.quic.StreamingRouteCoordinates
 import com.limelight.nvstream.quic.StreamingSessionEvent
 import com.limelight.nvstream.quic.StreamingSessionHandle
 import com.limelight.nvstream.quic.StreamingSessionListener
@@ -127,6 +128,8 @@ class PairedQuicHostsControllerTest {
             assertEquals(1, handle.hostInfoRequestCalls.get())
             val ready = models.last().hosts.single()
             assertEquals(PairedQuicHostConnectionState.READY, ready.connectionState)
+            assertEquals("winner.example", ready.routeHost)
+            assertEquals(48000, ready.quicPort)
             assertEquals(PairedQuicHostInfoProbeState.ACCEPTED_LOCALLY, ready.hostInfoProbeState)
             assertEquals(41L, ready.hostInfoCorrelationId)
             assertNull(ready.hostInfo)
@@ -426,6 +429,7 @@ class PairedQuicHostsControllerTest {
         try {
             controller.refresh()
             controller.loadScreensForHost(HOST_ID_TEXT)
+            gateway.emit(StreamingSessionState.READY)
             gateway.emit(
                 StreamingSessionState.FAILED,
                 StreamingConnectionFailure.HANDSHAKE_FAILED,
@@ -436,12 +440,17 @@ class PairedQuicHostsControllerTest {
                 StreamingConnectionFailure.HANDSHAKE_FAILED,
                 failed.transportFailure,
             )
+            assertEquals("winner.example", failed.routeHost)
+            assertEquals(48000, failed.quicPort)
 
             controller.loadScreensForHost(HOST_ID_TEXT)
+            gateway.emit(StreamingSessionState.READY)
             gateway.emit(StreamingSessionState.CLOSED)
             failed = models.last().hosts.single()
             assertEquals(PairedQuicHostConnectionState.FAILED, failed.connectionState)
             assertEquals(PairedQuicHostFailure.SESSION_CLOSED, failed.failure)
+            assertEquals("winner.example", failed.routeHost)
+            assertEquals(48000, failed.quicPort)
         } finally {
             controller.close()
         }
@@ -498,6 +507,8 @@ class PairedQuicHostsControllerTest {
             assertEquals(PairedQuicHostInfoProbeState.NOT_SENT, released.hostInfoProbeState)
             assertTrue(released.displays.isEmpty())
             assertEquals("Sunshine test", released.lastAuthenticatedDisplayName)
+            assertEquals("winner.example", released.routeHost)
+            assertEquals(48000, released.quicPort)
             gateway.emit(StreamingSessionState.FAILED, StreamingConnectionFailure.TRANSPORT_CLOSED)
             assertEquals(
                 PairedQuicHostConnectionState.IDLE,
@@ -741,6 +752,11 @@ class PairedQuicHostsControllerTest {
                         if (state == StreamingSessionState.READY) 41L else null,
                         null,
                         failure,
+                        if (state == StreamingSessionState.READY) {
+                            StreamingRouteCoordinates("winner.example", 48000)
+                        } else {
+                            null
+                        },
                     ),
                 ),
             )
@@ -803,6 +819,7 @@ class PairedQuicHostsControllerTest {
             StreamingSessionSnapshot(
                 HOST_ID_TEXT,
                 StreamingSessionState.STARTING,
+                null,
                 null,
                 null,
                 null,

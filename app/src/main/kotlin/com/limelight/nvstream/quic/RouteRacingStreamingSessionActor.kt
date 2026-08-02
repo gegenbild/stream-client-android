@@ -802,9 +802,22 @@ internal class RouteRacingStreamingSessionActor(
         }
         closeQuietly(selection.first)
         selection.second.forEach(::closeActorQuietly)
+        val selectedEvent =
+            StreamingConnectionEvent.Ready(
+                event.generation,
+                event.response,
+                event.negotiatedCapabilityBits,
+                StreamingRouteCoordinates(
+                    attempt.route.routeHost,
+                    attempt.route.quicPort,
+                ),
+            )
         try {
-            listener.onEvent(event)
+            // Queue durable history at the winner-selection linearization point. An upper-layer
+            // READY callback may synchronously close and reconnect the same Host, so deferring
+            // this enqueue until after publication could reverse the two READY observations.
             recordReadyBestEffort(selection.third, attempt.route)
+            listener.onEvent(selectedEvent)
         } finally {
             Arrays.fill(selection.third, 0.toByte())
         }
@@ -895,7 +908,7 @@ internal class RouteRacingStreamingSessionActor(
         listener.onEvent(event)
     }
 
-    /** Record only an already-published authenticated READY result. */
+    /** Record one selected authenticated winner before its reentrant upper-layer publication. */
     private fun recordReadyBestEffort(
         hostId: ByteArray,
         route: PairedHostRoute,

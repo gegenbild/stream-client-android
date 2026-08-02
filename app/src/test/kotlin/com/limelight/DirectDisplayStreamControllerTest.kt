@@ -16,6 +16,7 @@ import com.limelight.nvstream.quic.StartSessionRequest
 import com.limelight.nvstream.quic.StartSessionResponse
 import com.limelight.nvstream.quic.StreamingAdmissionResponse
 import com.limelight.nvstream.quic.StreamingConnectionFailure
+import com.limelight.nvstream.quic.StreamingRouteCoordinates
 import com.limelight.nvstream.quic.StreamingSessionEvent
 import com.limelight.nvstream.quic.StreamingSessionHandle
 import com.limelight.nvstream.quic.StreamingSessionListener
@@ -1622,6 +1623,11 @@ class DirectDisplayStreamControllerTest {
                         },
                         failure,
                         if (state == StreamingSessionState.READY) {
+                            StreamingRouteCoordinates("winner.example", 48000)
+                        } else {
+                            null
+                        },
+                        if (state == StreamingSessionState.READY) {
                             negotiatedCapabilityBits
                         } else {
                             0L
@@ -1812,6 +1818,7 @@ class DirectDisplayStreamControllerTest {
             StreamingSessionSnapshot(
                 HOST_ID_TEXT,
                 StreamingSessionState.STARTING,
+                null,
                 null,
                 null,
                 null,

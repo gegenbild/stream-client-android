@@ -11,7 +11,8 @@ import java.security.MessageDigest
  *
  * @property routeCount Number of durable Routes owned by the Host.
  * @property enabledRouteCount Number of Routes eligible for new connection attempts.
- * @property routeHost Canonical highest-priority enabled Route locator, or `null`.
+ * @property routeHost Canonical preferred enabled Route locator, or `null`. The most recently
+ * authenticated Route is preferred; priority is the fallback when no READY history exists.
  * @property quicPort Port belonging to [routeHost], or `null`.
  * @constructor Validate and defensively retain one directory summary.
  * @param hostId Exact 16-byte cryptographic Host ID.
@@ -26,7 +27,7 @@ class PairedHostSummary(
     private val retainedHostId = hostId.clone()
     private val locator = routeHost?.let(HostRouteLocator::parse)
 
-    /** Canonical highest-priority enabled Route locator, or `null` when none is enabled. */
+    /** Canonical preferred enabled Route locator, or `null` when none is enabled. */
     val routeHost: String? = locator?.value
 
     /** Defensive copy of the cryptographic identity used for runtime admission. */
