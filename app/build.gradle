@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId "com.limelight"
-        minSdk 21
+        minSdk 23
         targetSdk 34
 
         versionName "20.2.6"
@@ -39,6 +39,7 @@ android {
 
     buildFeatures {
         buildConfig = true
+        viewBinding = true
         // AGP 9 disables custom resource values by default. Re-enable them for
         // the build-type app label and the single-product Obtainium URL.
         resValues = true
@@ -153,6 +154,8 @@ dependencies {
     implementation 'androidx.annotation:annotation:1.9.1'
     implementation 'androidx.cardview:cardview:1.0.0'
     implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.11.0'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel:2.11.0'
     implementation 'androidx.preference:preference:1.2.1'
     implementation 'androidx.recyclerview:recyclerview:1.4.0'
     implementation 'com.google.android.material:material:1.13.0'

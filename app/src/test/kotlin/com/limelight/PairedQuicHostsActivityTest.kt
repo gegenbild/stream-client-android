@@ -7,12 +7,15 @@ import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.preferences.StreamSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -396,6 +399,45 @@ class PairedQuicHostsActivityTest {
                 StreamSettings::class.java.name,
                 shadowOf(activity).nextStartedActivity.component?.className,
             )
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Verifies configuration replacement retains state ownership but creates a fresh view tree. */
+    @Test
+    fun configurationChangeRetainsViewModelAndReplacesActivityViews() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val firstActivity = controller.get()
+            val firstOwner =
+                ViewModelProvider(firstActivity)[PairedQuicHostsViewModel::class.java]
+            val firstModel = firstOwner.models.value
+            val firstContainer =
+                firstActivity.findViewById<View>(R.id.paired_quic_hosts_container)
+
+            controller.recreate()
+
+            val replacementActivity = controller.get()
+            val replacementOwner =
+                ViewModelProvider(replacementActivity)[PairedQuicHostsViewModel::class.java]
+            val replacementContainer =
+                replacementActivity.findViewById<View>(R.id.paired_quic_hosts_container)
+            assertNotSame(firstActivity, replacementActivity)
+            assertSame(firstOwner, replacementOwner)
+            assertEquals(firstModel, replacementOwner.models.value)
+            assertNotSame(firstContainer, replacementContainer)
         } finally {
             controller.pause().stop().destroy()
             val application =

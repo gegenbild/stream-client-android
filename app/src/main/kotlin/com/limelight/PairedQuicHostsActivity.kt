@@ -3,30 +3,33 @@ package com.limelight
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import android.os.Looper
-import android.view.LayoutInflater
 import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.limelight.databinding.ActivityPairedQuicHostsBinding
+import com.limelight.databinding.ItemPairedQuicHostBinding
 import com.limelight.nvstream.quic.HostSecurityBinding
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.preferences.StreamSettings
 import java.util.Arrays
+import kotlinx.coroutines.launch
 
 /**
  * Displays durable paired QUIC endpoints and their authenticated Host Display choices.
  *
  * <p>Selecting a Host first establishes an authenticated connection and retrieves its current
  * Display Catalog. A Display button always selects its opaque ID; labels are presentation-only.
+ * Views belong only to this Activity instance, while [PairedQuicHostsViewModel] retains the
+ * controller and its Picker Connection across configuration replacement.
  */
 class PairedQuicHostsActivity : AppCompatActivity() {
-    private lateinit var hostContainer: LinearLayout
-    private lateinit var emptyView: TextView
-    private lateinit var loadErrorView: TextView
-    private lateinit var refreshButton: Button
-    private var controller: PairedQuicHostsController? = null
+    private var binding: ActivityPairedQuicHostsBinding? = null
+    private var stateOwner: PairedQuicHostsViewModel? = null
 
     /**
      * Narrow launch seam replaced by tests without exposing runtime or credential state.
@@ -44,8 +47,10 @@ class PairedQuicHostsActivity : AppCompatActivity() {
      */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_paired_quic_hosts)
-        bindViews()
+        val activityBinding = ActivityPairedQuicHostsBinding.inflate(layoutInflater)
+        binding = activityBinding
+        setContentView(activityBinding.root)
+        bindNavigation(activityBinding)
 
         val runtime =
             try {
@@ -54,15 +59,24 @@ class PairedQuicHostsActivity : AppCompatActivity() {
                 showUnavailable()
                 return
             }
-        controller =
-            PairedQuicHostsController(
-                RuntimePairedQuicHostsGateway(runtime),
-            ) { model ->
-                publishModel(model)
+        val owner =
+            ViewModelProvider(
+                this,
+                PairedQuicHostsViewModelFactory(
+                    RuntimePairedQuicHostsGateway(runtime),
+                ),
+            )[PairedQuicHostsViewModel::class.java]
+        stateOwner = owner
+        streamLaunchPreparer = owner::prepareStreamLaunch
+        activityBinding.pairedQuicHostsRefresh.setOnClickListener {
+            owner.refresh()
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                owner.models.collect { model ->
+                    render(model)
+                }
             }
-        streamLaunchPreparer = controller?.let { owner -> owner::prepareStreamLaunch }
-        refreshButton.setOnClickListener {
-            controller?.refresh()
         }
     }
 
@@ -71,55 +85,44 @@ class PairedQuicHostsActivity : AppCompatActivity() {
      */
     override fun onStart() {
         super.onStart()
-        controller?.refresh()
+        stateOwner?.enterForeground()
     }
 
     /**
-     * Close every active Streaming handle before the Activity leaves the foreground.
+     * Close every active Streaming handle before a real background transition.
+     *
+     * <p>Configuration replacement keeps the ViewModel-owned Picker Connection alive; the new
+     * Activity instance resumes collection from the same immutable model.
      */
     override fun onStop() {
-        controller?.stop()
+        stateOwner?.leaveForeground(isChangingConfigurations)
         super.onStop()
     }
 
     /**
-     * Permanently release the controller.
+     * Release only Activity-owned references.
+     *
+     * <p>The framework clears the ViewModel and closes its controller after the screen scope is
+     * truly discarded, but retains it across configuration replacement.
      */
     override fun onDestroy() {
-        controller?.close()
-        controller = null
         streamLaunchPreparer = null
+        stateOwner = null
+        binding = null
         super.onDestroy()
     }
 
     /**
-     * Resolve layout views and install non-network navigation handlers.
+     * Install non-network navigation handlers on one Activity binding.
+     *
+     * @param activityBinding Current Activity view binding.
      */
-    private fun bindViews() {
-        hostContainer = findViewById(R.id.paired_quic_hosts_container)
-        emptyView = findViewById(R.id.paired_quic_hosts_empty)
-        loadErrorView = findViewById(R.id.paired_quic_hosts_load_error)
-        refreshButton = findViewById(R.id.paired_quic_hosts_refresh)
-        findViewById<Button>(R.id.paired_quic_hosts_close).setOnClickListener {
+    private fun bindNavigation(activityBinding: ActivityPairedQuicHostsBinding) {
+        activityBinding.pairedQuicHostsClose.setOnClickListener {
             finish()
         }
-        findViewById<Button>(R.id.paired_quic_hosts_settings).setOnClickListener {
+        activityBinding.pairedQuicHostsSettings.setOnClickListener {
             startActivity(Intent(this, StreamSettings::class.java))
-        }
-    }
-
-    /**
-     * Publish a controller model on the Android main thread.
-     *
-     * @param model Immutable screen state.
-     */
-    private fun publishModel(model: PairedQuicHostsModel) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            render(model)
-        } else {
-            runOnUiThread {
-                render(model)
-            }
         }
     }
 
@@ -129,87 +132,79 @@ class PairedQuicHostsActivity : AppCompatActivity() {
      * @param model Immutable screen state.
      */
     private fun render(model: PairedQuicHostsModel) {
-        if (isFinishing || isDestroyed) {
+        val activityBinding = binding
+        if (activityBinding == null || isFinishing || isDestroyed) {
             return
         }
-        loadErrorView.visibility =
+        activityBinding.pairedQuicHostsLoadError.visibility =
             if (model.loadFailed) {
                 View.VISIBLE
             } else {
                 View.GONE
             }
-        emptyView.visibility =
+        activityBinding.pairedQuicHostsEmpty.visibility =
             if (!model.loadFailed && model.hosts.isEmpty()) {
                 View.VISIBLE
             } else {
                 View.GONE
             }
 
-        hostContainer.removeAllViews()
-        val inflater = LayoutInflater.from(this)
+        activityBinding.pairedQuicHostsContainer.removeAllViews()
         for (host in model.hosts) {
-            val row =
-                inflater.inflate(
-                    R.layout.item_paired_quic_host,
-                    hostContainer,
+            val rowBinding =
+                ItemPairedQuicHostBinding.inflate(
+                    layoutInflater,
+                    activityBinding.pairedQuicHostsContainer,
                     false,
                 )
-            bindHostRow(row, host)
-            hostContainer.addView(row)
+            bindHostRow(rowBinding, host)
+            activityBinding.pairedQuicHostsContainer.addView(rowBinding.root)
         }
     }
 
     /**
      * Bind one Paired Host row and its screen-loading action.
      *
-     * @param row Inflated row root.
+     * @param rowBinding Inflated Host-row binding.
      * @param host Immutable Host presentation model.
      */
     private fun bindHostRow(
-        row: View,
+        rowBinding: ItemPairedQuicHostBinding,
         host: PairedQuicHostModel,
     ) {
-        row.findViewById<TextView>(R.id.paired_quic_host_id).text =
+        rowBinding.pairedQuicHostId.text =
             getString(R.string.paired_quic_hosts_host_id, host.hostId)
-        row.findViewById<TextView>(R.id.paired_quic_host_route).text =
+        rowBinding.pairedQuicHostRoute.text =
             getString(R.string.paired_quic_hosts_route, host.routeHost)
-        row.findViewById<TextView>(R.id.paired_quic_host_port).text =
+        rowBinding.pairedQuicHostPort.text =
             getString(R.string.paired_quic_hosts_port, host.quicPort)
-        row.findViewById<TextView>(R.id.paired_quic_host_state).text =
-            connectionStateText(host)
-        row.findViewById<TextView>(R.id.paired_quic_host_ping).text =
-            hostInfoProbeText(host)
-        row.findViewById<TextView>(R.id.paired_quic_host_displays).text =
-            displayCatalogText(host)
-        bindDisplayChoices(
-            row.findViewById(R.id.paired_quic_host_display_choices),
-            host,
-        )
+        rowBinding.pairedQuicHostState.text = connectionStateText(host)
+        rowBinding.pairedQuicHostPing.text = hostInfoProbeText(host)
+        rowBinding.pairedQuicHostDisplays.text = displayCatalogText(host)
+        bindDisplayChoices(rowBinding.pairedQuicHostDisplayChoices, host)
 
-        val chooseScreenButton =
-            row.findViewById<Button>(R.id.paired_quic_host_choose_screen)
         val canRefreshDisplays =
             host.connectionState != PairedQuicHostConnectionState.STARTING
-        chooseScreenButton.isEnabled = canRefreshDisplays
-        chooseScreenButton.setText(
+        rowBinding.pairedQuicHostChooseScreen.isEnabled = canRefreshDisplays
+        rowBinding.pairedQuicHostChooseScreen.setText(
             if (host.connectionState == PairedQuicHostConnectionState.IDLE) {
                 R.string.paired_quic_hosts_choose_display
             } else {
                 R.string.paired_quic_hosts_refresh_displays
             },
         )
-        chooseScreenButton.setOnClickListener {
+        rowBinding.pairedQuicHostChooseScreen.setOnClickListener {
             if (canRefreshDisplays) {
-                controller?.loadScreensForHost(host.hostId)
+                stateOwner?.loadScreensForHost(host.hostId)
             }
         }
-        row.setOnClickListener {
+        rowBinding.root.setOnClickListener {
             if (canRefreshDisplays) {
-                controller?.loadScreensForHost(host.hostId)
+                stateOwner?.loadScreensForHost(host.hostId)
             }
         }
         // Installing a listener makes a View clickable, so apply the state last.
-        row.isClickable = canRefreshDisplays
+        rowBinding.root.isClickable = canRefreshDisplays
     }
 
     /**
@@ -465,10 +460,11 @@ class PairedQuicHostsActivity : AppCompatActivity() {
      * Render a local runtime-unavailable state.
      */
     private fun showUnavailable() {
-        refreshButton.isEnabled = false
-        loadErrorView.setText(R.string.paired_quic_hosts_unavailable)
-        loadErrorView.visibility = View.VISIBLE
-        emptyView.visibility = View.GONE
+        val activityBinding = binding ?: return
+        activityBinding.pairedQuicHostsRefresh.isEnabled = false
+        activityBinding.pairedQuicHostsLoadError.setText(R.string.paired_quic_hosts_unavailable)
+        activityBinding.pairedQuicHostsLoadError.visibility = View.VISIBLE
+        activityBinding.pairedQuicHostsEmpty.visibility = View.GONE
     }
 
     companion object {
