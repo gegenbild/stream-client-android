@@ -5,8 +5,28 @@ Artemis lets a person select and stream one current screen from a paired Sunshin
 ## Language
 
 **Paired Host**:
-A Sunshine Host with a durable cryptographic trust binding and a reconnect route.
+A Sunshine Host with a durable cryptographic trust binding. A Paired Host may have multiple Routes, but none of those Routes identifies it.
 _Avoid_: PC, computer, server
+
+**Host Identity**:
+The stable cryptographic identity that a Paired Host's trust binding authenticates. A DNS name, IP address, port, or connection outcome is never a Host Identity.
+_Avoid_: Host address, endpoint identity
+
+**Route**:
+One mutable way to reach a Paired Host, consisting of a canonical DNS name or numeric IP address and that Route's UDP port.
+_Avoid_: Host identity, IP binding, endpoint
+
+**Route Set**:
+The bounded collection of at most eight Routes associated with one Paired Host.
+_Avoid_: Host list, endpoint identity
+
+**Route Attempt**:
+One ephemeral attempt to reach a Paired Host through one Route. Its success or failure does not create, replace, or remove the Host Identity.
+_Avoid_: Pairing attempt, Host
+
+**Selected Route**:
+The Route chosen for one current Picker Connection or Stream Session. Selection is a connection outcome, not a change to the Paired Host's identity.
+_Avoid_: Active Host, paired endpoint
 
 **Screen Picker**:
 The user-facing flow that connects to a Paired Host, loads its current Display Catalog, and produces one Screen Selection.
