@@ -3,12 +3,11 @@ package com.limelight.nvstream.quic
 import java.security.MessageDigest
 
 /**
- * Immutable reconnect endpoint durably associated with one paired Host.
+ * Immutable compatibility view of one enabled Route selected for a Paired Host.
  *
  * <p>The cryptographic Host ID remains the primary key. [routeHost] and [quicPort] are routing
- * values only. They are activated or refreshed atomically with an exact Host security binding
- * after either a successful Pair response or pinned Host-identity TLS authentication authorizes
- * the selected route.
+ * values only. Durable storage may retain several independent Routes for the same Host, while this
+ * value carries the single Route selected for one current connection attempt.
  *
  * @property routeHost Canonical DNS name or numeric IP address.
  * @property quicPort Host QUIC UDP port.

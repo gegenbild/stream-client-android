@@ -74,7 +74,7 @@ class PairingRouteResolverTest {
         assertEquals("10.0.0.1", PairingRouteResolver.validateHost("10.0.0.1"))
         assertEquals("2001:db8::1", PairingRouteResolver.validateHost("[2001:DB8::1]"))
         assertEquals(
-            "::ffff:192.0.2.128",
+            "::ffff:c000:280",
             PairingRouteResolver.validateHost("::ffff:192.0.2.128"),
         )
         assertEquals("::", PairingRouteResolver.validateHost("::"))
@@ -106,6 +106,9 @@ class PairingRouteResolverTest {
                 "2001::db8::1",
                 "1:2:3:4:5:6:7",
                 "1:2:3:4:5:6:7:8:9",
+                "192.0.2.1::",
+                "fe80::1",
+                "febf:ffff::1",
                 "fe80::1%wlan0",
             )
 
