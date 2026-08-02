@@ -91,6 +91,29 @@ internal interface EarlyAdmissionTicketStore : Closeable {
 }
 
 /**
+ * Prevent ticket consumption while retaining authenticated lower-level READY replacement.
+ *
+ * <p>This non-owning view is injected only into fallback Route Attempts. A fallback that reaches
+ * its own authenticated READY may replace the Host-tuple ticket even if another simultaneous
+ * attempt becomes the outer session winner; ticket replacement grants no session authority.
+ * Closing this view never closes the process-owned delegate.
+ *
+ * @param delegate Process-owned ticket store receiving post-READY replacements.
+ */
+internal class OneRttEarlyAdmissionTicketStore(
+    private val delegate: EarlyAdmissionTicketStore,
+) : EarlyAdmissionTicketStore {
+    override fun take(binding: HostSecurityBinding): VolatileEarlyAdmissionTicket? = null
+
+    override fun replace(
+        binding: HostSecurityBinding,
+        ticket: ByteArray,
+    ): Boolean = delegate.replace(binding, ticket)
+
+    override fun close() = Unit
+}
+
+/**
  * Process-owned, bounded, single-use Early Admission ticket store.
  *
  * <p>Nothing in this type is durable. It owns at most one opaque ticket for each exact Host ID,

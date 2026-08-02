@@ -3,8 +3,8 @@ package com.limelight.nvstream.quic
 import com.limelight.BuildConfig
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -360,7 +360,7 @@ class QuicSecurityRuntimeTest {
     /**
      * Verifies explicit routes win, invitation hints and stored routes are manually overridable,
      * and the public directory boundary remains bounded, deterministic, and defensively copied.
-    */
+     */
     @Test
     fun explicitRouteWinsWithOverridableHintAndPairedFallback() {
         val laterHostId = HOST_ID.clone().also { it[0] = 2 }
@@ -491,12 +491,24 @@ class QuicSecurityRuntimeTest {
     }
 
     /**
-     * Verifies the paired-Host convenience API resolves route and port inside the runtime while
+     * Verifies the paired-Host convenience API resolves a Route inside the Host reservation while
      * advertising the direct-display real-time input capability.
      */
     @Test
     fun pairedHostStreamingConvenienceApiUsesCurrentDurableEndpoint() {
         val endpoint = PairedHostEndpoint(HOST_ID, "CURRENT-ENDPOINT.EXAMPLE", 48017)
+        val route =
+            PairedHostRoute(
+                HOST_ID,
+                1,
+                endpoint.routeHost,
+                endpoint.quicPort,
+                true,
+                0,
+                null,
+                HostRouteSource.MANUAL,
+                null,
+            )
         var capturedRoute = ""
         var capturedPort = 0
         var capturedCapabilities = -1L
@@ -509,6 +521,7 @@ class QuicSecurityRuntimeTest {
                 _,
                 capabilityBits,
                 softwareVersionUtf8,
+                _,
                 _,
                 ->
                 capturedRoute = routeHost
@@ -523,13 +536,9 @@ class QuicSecurityRuntimeTest {
 
                     override fun sendGetDisplayListRequest(): Long? = null
 
-                    override fun sendStartSessionRequest(
-                        request: StartSessionRequest,
-                    ): Long? = null
+                    override fun sendStartSessionRequest(request: StartSessionRequest): Long? = null
 
-                    override fun sendSessionReadyRequest(
-                        request: SessionReadyRequest,
-                    ): Long? = null
+                    override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = null
 
                     override fun requestIdr(): Long? = null
 
@@ -537,9 +546,7 @@ class QuicSecurityRuntimeTest {
 
                     override fun confirmVideoRecovery(frameId: Long): Boolean = false
 
-                    override fun sendDirectDisplayTouch(
-                        update: DirectDisplayTouchUpdate,
-                    ): DirectDisplayInputSubmitResult =
+                    override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
                         DirectDisplayInputSubmitResult.NOT_READY
 
                     override fun sendPingResponse(
@@ -562,8 +569,22 @@ class QuicSecurityRuntimeTest {
             QuicSecurityRuntime.forTest(
                 FakeActorFactory(),
                 endpointDirectory = FakeEndpointDirectory(listOf(endpoint)),
-                hostSecurityBindingLookup = HostSecurityBindingLookup { testBinding() },
+                hostSecurityBindingLookup =
+                    HostSecurityBindingLookup { hostId ->
+                        if (hostId.contentEquals(HOST_ID)) testBinding() else null
+                    },
                 streamingActorFactory = streamingFactory,
+                pairedHostRouteDirectory =
+                    object : PairedHostRouteDirectory {
+                        override fun loadRoutes(hostId: ByteArray): List<PairedHostRoute> =
+                            if (hostId.contentEquals(HOST_ID)) listOf(route) else emptyList()
+
+                        override fun recordRouteReady(
+                            hostId: ByteArray,
+                            routeId: Long,
+                            readyAtEpochMillis: Long,
+                        ) = Unit
+                    },
             )
         try {
             val result = runtime.startStreamingSessionForPairedHost(HOST_ID)
@@ -600,11 +621,9 @@ class QuicSecurityRuntimeTest {
         val otherHostId = HOST_ID.clone().also { it[0] = 3 }
         val mismatched =
             object : PairedHostEndpointDirectory {
-                override fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint =
-                    PairedHostEndpoint(otherHostId, "wrong.example", 47989)
+                override fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint = PairedHostEndpoint(otherHostId, "wrong.example", 47989)
 
-                override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> =
-                    emptyList()
+                override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> = emptyList()
             }
         val mismatchRuntime =
             QuicSecurityRuntime.forTest(
@@ -624,8 +643,7 @@ class QuicSecurityRuntimeTest {
             object : PairedHostEndpointDirectory {
                 override fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint? = null
 
-                override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> =
-                    listOf(endpoint, endpoint)
+                override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> = listOf(endpoint, endpoint)
             }
         val listRuntime =
             QuicSecurityRuntime.forTest(
@@ -741,8 +759,7 @@ class QuicSecurityRuntimeTest {
                 java.security.MessageDigest.isEqual(hostId, it.hostId)
             }
 
-        override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> =
-            retained.take(maximumResults)
+        override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> = retained.take(maximumResults)
     }
 
     private companion object {

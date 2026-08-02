@@ -88,6 +88,130 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
+     * Verifies a paired Host owns one runtime reservation while its enabled Routes race and only
+     * the authenticated winner updates durable preference.
+     */
+    @Test
+    fun pairedHostRoutesRaceInsideOneReservationAndRecordWinner() {
+        val factory = FakeStreamingActorFactory()
+        val delayedFallback = AtomicReference<(() -> Unit)?>(null)
+        val loadHostReference = AtomicReference<ByteArray?>()
+        val readyHostReference = AtomicReference<ByteArray?>()
+        val recordedHost = AtomicReference<ByteArray?>()
+        val recordedRoute = AtomicLong()
+        val recordedTime = AtomicLong()
+        val routeDirectory =
+            object : PairedHostRouteDirectory {
+                override fun loadRoutes(hostId: ByteArray): List<PairedHostRoute> {
+                    loadHostReference.set(hostId)
+                    return listOf(
+                        pairedRoute(1, "lan.example", 47_989, priority = 0),
+                        pairedRoute(2, "tunnel.example", 48_989, priority = 1),
+                    )
+                }
+
+                override fun recordRouteReady(
+                    hostId: ByteArray,
+                    routeId: Long,
+                    readyAtEpochMillis: Long,
+                ) {
+                    readyHostReference.set(hostId)
+                    recordedHost.set(hostId.clone())
+                    recordedRoute.set(routeId)
+                    recordedTime.set(readyAtEpochMillis)
+                }
+            }
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                routeDirectory = routeDirectory,
+                routeRaceScheduler =
+                    RouteRaceScheduler { delayMillis, command ->
+                        assertEquals(150L, delayMillis)
+                        delayedFallback.set(command)
+                        java.io.Closeable { delayedFallback.compareAndSet(command, null) }
+                    },
+                wallClockEpochMillis = { 4567L },
+            )
+        try {
+            val first = runtime.startStreamingSessionForPairedHost(HOST_ID)
+            val handle = startedHandle(first)
+            assertEquals(
+                StreamingSessionStartResult.AlreadyActive,
+                runtime.startStreamingSessionForPairedHost(HOST_ID),
+            )
+            assertEquals(1, factory.actors.size)
+            assertTrue(checkNotNull(loadHostReference.get()).all { it == 0.toByte() })
+            assertEquals(StreamingEarlyAdmissionPolicy.ALLOW, factory.actors[0].earlyAdmissionPolicy)
+
+            delayedFallback.getAndSet(null)?.invoke()
+            assertEquals(2, factory.actors.size)
+            assertEquals("tunnel.example", factory.actors[1].routeHost)
+            assertEquals(
+                StreamingEarlyAdmissionPolicy.REQUIRE_ONE_RTT,
+                factory.actors[1].earlyAdmissionPolicy,
+            )
+            factory.actors[1].ready(admissionResponse())
+
+            assertEquals(StreamingSessionState.READY, handle.snapshot.state)
+            assertEquals(1, factory.actors[0].closeCalls.get())
+            assertEquals(2L, recordedRoute.get())
+            assertEquals(4567L, recordedTime.get())
+            assertArrayEquals(HOST_ID, recordedHost.get())
+            assertTrue(checkNotNull(readyHostReference.get()).all { it == 0.toByte() })
+            assertEquals(3L, handle.sendGetHostInfoRequest())
+            assertEquals(0, factory.actors[0].hostInfoRequestCalls.get())
+            assertEquals(1, factory.actors[1].hostInfoRequestCalls.get())
+            handle.close()
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
+     * Verifies a paired Host with no enabled Route starts no transport and releases its reservation.
+     */
+    @Test
+    fun pairedHostWithoutEnabledRouteFailsBeforeTransportAndReleasesReservation() {
+        val factory = FakeStreamingActorFactory()
+        val routes =
+            AtomicReference(
+                listOf(pairedRoute(1, "disabled.example", 47_989, priority = 0, enabled = false)),
+            )
+        val directory =
+            object : PairedHostRouteDirectory {
+                override fun loadRoutes(hostId: ByteArray): List<PairedHostRoute> = routes.get()
+
+                override fun recordRouteReady(
+                    hostId: ByteArray,
+                    routeId: Long,
+                    readyAtEpochMillis: Long,
+                ) = Unit
+            }
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                routeDirectory = directory,
+            )
+        try {
+            assertEquals(
+                StreamingSessionStartResult.FailedToStart,
+                runtime.startStreamingSessionForPairedHost(HOST_ID),
+            )
+            assertTrue(factory.actors.isEmpty())
+
+            routes.set(listOf(pairedRoute(2, "enabled.example", 48_989, priority = 0)))
+            val handle = startedHandle(runtime.startStreamingSessionForPairedHost(HOST_ID))
+            assertEquals(1, factory.actors.size)
+            handle.close()
+        } finally {
+            runtime.close()
+        }
+    }
+
+    /**
      * Verifies the runtime retains the exact actor-negotiated capability intersection instead of
      * exposing the wider Host advertisement.
      */
@@ -314,8 +438,14 @@ class StreamingSessionRuntimeTest {
                                 publications.add("audio:${event.firstPcmSampleIndex}")
                                 observedPcm.add(event.copyInterleavedPcm())
                             }
-                            is StreamingSessionEvent.ControlData -> publications.add("control")
-                            else -> Unit
+
+                            is StreamingSessionEvent.ControlData -> {
+                                publications.add("control")
+                            }
+
+                            else -> {
+                                Unit
+                            }
                         }
                     },
                 )
@@ -1732,6 +1862,7 @@ class StreamingSessionRuntimeTest {
             binding: HostSecurityBinding,
             capabilityBits: Long,
             softwareVersionUtf8: ByteArray,
+            earlyAdmissionPolicy: StreamingEarlyAdmissionPolicy,
             listener: StreamingConnectionListener,
         ): StreamingSessionActor {
             if (failConstruction.get()) {
@@ -1744,6 +1875,7 @@ class StreamingSessionRuntimeTest {
                     binding,
                     capabilityBits,
                     String(softwareVersionUtf8, StandardCharsets.UTF_8),
+                    earlyAdmissionPolicy,
                     listener,
                     startResult,
                     failDuringStart,
@@ -1759,6 +1891,7 @@ class StreamingSessionRuntimeTest {
         val binding: HostSecurityBinding,
         val capabilityBits: Long,
         val softwareVersion: String,
+        val earlyAdmissionPolicy: StreamingEarlyAdmissionPolicy,
         private val listener: StreamingConnectionListener,
         private val startResult: AtomicBoolean,
         private val failDuringStart: AtomicBoolean,
@@ -1785,6 +1918,7 @@ class StreamingSessionRuntimeTest {
             AtomicReference(DirectDisplayInputSubmitResult.ACCEPTED)
         val pingResult = AtomicBoolean(true)
         val finishResult = AtomicBoolean(true)
+
         @Volatile
         var resourceLimitCloseAction: (() -> Unit)? = null
 
@@ -1834,9 +1968,7 @@ class StreamingSessionRuntimeTest {
             return true
         }
 
-        override fun sendDirectDisplayTouch(
-            update: DirectDisplayTouchUpdate,
-        ): DirectDisplayInputSubmitResult {
+        override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult {
             touchSubmitCalls.incrementAndGet()
             lastTouchUpdate.set(update)
             return touchSubmitResult.get()
@@ -2112,6 +2244,13 @@ class StreamingSessionRuntimeTest {
             lookup: HostSecurityBindingLookup,
             factory: StreamingSessionActorFactory,
             callbackExecutor: Executor = Executor { it.run() },
+            routeDirectory: PairedHostRouteDirectory? = null,
+            routeRaceScheduler: RouteRaceScheduler =
+                RouteRaceScheduler { _, command ->
+                    command()
+                    java.io.Closeable {}
+                },
+            wallClockEpochMillis: () -> Long = System::currentTimeMillis,
             pendingCallbackEvents: Int =
                 StreamingSessionRuntime.DEFAULT_MAXIMUM_PENDING_CALLBACK_EVENTS,
             pendingControlBytes: Int =
@@ -2132,6 +2271,9 @@ class StreamingSessionRuntimeTest {
                 callbackExecutor = callbackExecutor,
                 hostSecurityBindingLookup = lookup,
                 streamingActorFactory = factory,
+                pairedHostRouteDirectory = routeDirectory,
+                routeRaceScheduler = routeRaceScheduler,
+                wallClockEpochMillis = wallClockEpochMillis,
                 maximumStreamingCallbackEvents = pendingCallbackEvents,
                 maximumStreamingControlBytes = pendingControlBytes,
             )
@@ -2157,6 +2299,25 @@ class StreamingSessionRuntimeTest {
                 1,
                 0x7f,
                 HostSecurityBinding.VISIBILITY_SHARED,
+                null,
+            )
+
+        fun pairedRoute(
+            routeId: Long,
+            routeHost: String,
+            port: Int,
+            priority: Int,
+            enabled: Boolean = true,
+        ): PairedHostRoute =
+            PairedHostRoute(
+                HOST_ID,
+                routeId,
+                routeHost,
+                port,
+                enabled,
+                priority,
+                null,
+                HostRouteSource.MANUAL,
                 null,
             )
 

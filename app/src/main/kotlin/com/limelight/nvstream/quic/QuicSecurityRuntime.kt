@@ -212,6 +212,10 @@ internal interface PairedHostEndpointDirectory {
  * @param actorFactory Unstarted Pairing actor factory.
  * @param endpointDirectory Read-only trusted reconnect endpoint directory.
  * @param streamingSessions Runtime-owned Streaming actor lifecycle manager.
+ * @param routeRaceSchedulerOwner Optional production Route timer owner closed after Streaming
+ * actors.
+ * @param routeReadyRecorderOwner Optional production durable history owner drained before its Host
+ * store.
  * @param callbackExecutor Main-thread callback executor in production.
  * @param maximumSessions Maximum retained review plus connecting sessions.
  */
@@ -227,6 +231,8 @@ class QuicSecurityRuntime private constructor(
     private val actorFactory: PairingSessionActorFactory,
     private val endpointDirectory: PairedHostEndpointDirectory?,
     private val streamingSessions: StreamingSessionRuntime,
+    private val routeRaceSchedulerOwner: Closeable?,
+    private val routeReadyRecorderOwner: AsynchronousRouteReadyRecorder?,
     private val callbackExecutor: Executor,
     private val maximumSessions: Int,
 ) : Closeable {
@@ -294,13 +300,13 @@ class QuicSecurityRuntime private constructor(
     }
 
     /**
-     * Start one authenticated Streaming admission from the current durable endpoint for a Host.
+     * Start one authenticated Streaming admission across a Paired Host's enabled Routes.
      *
-     * <p>The caller supplies only the cryptographic Host ID. This method resolves the current
-     * route and port inside the runtime immediately before [startStreamingSession], preventing a
-     * UI endpoint snapshot from becoming the connection request. The default capability set
-     * advertises the direct-display real-time input and fixed low-latency Audio profiles used by
-     * the in-module streaming client; each remains active only when the Host also advertises it.
+     * <p>The caller supplies only the cryptographic Host ID. The runtime installs one Host
+     * reservation before loading its current Route Set, then races a bounded authenticated subset
+     * behind one Handle. The default capability set advertises the direct-display real-time input
+     * and fixed low-latency Audio profiles used by the in-module streaming client; each remains
+     * active only when the Host also advertises it.
      *
      * @param hostId Exact 16-byte cryptographic Host ID.
      * @param listener Ordered state and promoted control-data listener on the callback executor.
@@ -317,24 +323,17 @@ class QuicSecurityRuntime private constructor(
             "QUIC security runtime is closed"
         }
         ClientProofTranscript.requireLength(hostId, HOST_ID_BYTES, "hostId")
-        val endpoint = loadEndpointForHost(hostId) ?: return StreamingSessionStartResult.UnknownHost
-        val endpointHostId = endpoint.hostId
         val softwareVersion =
             "$STREAMING_SOFTWARE_NAME/${BuildConfig.VERSION_NAME}"
                 .toByteArray(StandardCharsets.UTF_8)
         return try {
-            startStreamingSession(
-                StreamingSessionRequest(
-                    endpointHostId,
-                    endpoint.routeHost,
-                    endpoint.quicPort,
-                    DEFAULT_STREAMING_CAPABILITY_BITS,
-                    softwareVersion,
-                ),
+            streamingSessions.startPairedHost(
+                hostId,
+                DEFAULT_STREAMING_CAPABILITY_BITS,
+                softwareVersion,
                 listener,
             )
         } finally {
-            Arrays.fill(endpointHostId, 0.toByte())
             Arrays.fill(softwareVersion, 0.toByte())
         }
     }
@@ -740,6 +739,22 @@ class QuicSecurityRuntime private constructor(
             }
         }
         try {
+            routeRaceSchedulerOwner?.close()
+        } catch (failure: Throwable) {
+            if (isFatal(failure)) {
+                fatalFailure = appendRuntimeFailure(fatalFailure, failure)
+            }
+        }
+        var routeHistoryDrained = routeReadyRecorderOwner == null
+        try {
+            routeHistoryDrained = routeReadyRecorderOwner?.closeAndDrain() ?: true
+        } catch (failure: Throwable) {
+            routeHistoryDrained = false
+            if (isFatal(failure)) {
+                fatalFailure = appendRuntimeFailure(fatalFailure, failure)
+            }
+        }
+        try {
             earlyTicketStore.close()
         } catch (failure: Throwable) {
             if (isFatal(failure)) {
@@ -753,11 +768,13 @@ class QuicSecurityRuntime private constructor(
                 fatalFailure = appendRuntimeFailure(fatalFailure, failure)
             }
         }
-        try {
-            hostSecurityStore?.close()
-        } catch (failure: Throwable) {
-            if (isFatal(failure)) {
-                fatalFailure = appendRuntimeFailure(fatalFailure, failure)
+        if (routeHistoryDrained) {
+            try {
+                hostSecurityStore?.close()
+            } catch (failure: Throwable) {
+                if (isFatal(failure)) {
+                    fatalFailure = appendRuntimeFailure(fatalFailure, failure)
+                }
             }
         }
         fatalFailure?.let { throw it }
@@ -926,11 +943,35 @@ class QuicSecurityRuntime private constructor(
             val pairingProofScheduler = ClientProofQueuePairingScheduler(queue)
             val streamingProofScheduler = ClientProofQueueScheduler(queue)
             val earlyTicketStore = VolatileEarlyAdmissionTicketStore()
+            val routeRaceScheduler = ScheduledRouteRaceScheduler()
+            val routeReadyRecorder =
+                AsynchronousRouteReadyRecorder(
+                    writer =
+                        {
+                            hostId,
+                            routeId,
+                            readyAtEpochMillis,
+                            ->
+                            store.recordRouteReady(hostId, routeId, readyAtEpochMillis)
+                        },
+                )
             val endpointDirectory =
                 object : PairedHostEndpointDirectory {
                     override fun loadEndpoint(hostId: ByteArray): PairedHostEndpoint? = store.loadEndpointByHostId(hostId)
 
                     override fun listEndpoints(maximumResults: Int): List<PairedHostEndpoint> = store.listEndpoints(maximumResults)
+                }
+            val routeDirectory =
+                object : PairedHostRouteDirectory {
+                    override fun loadRoutes(hostId: ByteArray): List<PairedHostRoute> = store.loadRoutesByHostId(hostId)
+
+                    override fun recordRouteReady(
+                        hostId: ByteArray,
+                        routeId: Long,
+                        readyAtEpochMillis: Long,
+                    ) {
+                        routeReadyRecorder.record(hostId, routeId, readyAtEpochMillis)
+                    }
                 }
             val actorFactory =
                 PairingSessionActorFactory {
@@ -973,6 +1014,7 @@ class QuicSecurityRuntime private constructor(
                     binding,
                     capabilityBits,
                     softwareVersionUtf8,
+                    earlyAdmissionPolicy,
                     listener,
                     ->
                     val actor =
@@ -998,7 +1040,12 @@ class QuicSecurityRuntime private constructor(
                                         visibility,
                                     )
                                 },
-                            earlyTicketStore = earlyTicketStore,
+                            earlyTicketStore =
+                                if (earlyAdmissionPolicy == StreamingEarlyAdmissionPolicy.ALLOW) {
+                                    earlyTicketStore
+                                } else {
+                                    OneRttEarlyAdmissionTicketStore(earlyTicketStore)
+                                },
                         )
                     object : StreamingSessionActor {
                         override fun start(): Boolean = actor.start()
@@ -1044,6 +1091,8 @@ class QuicSecurityRuntime private constructor(
                     streamingActorFactory,
                     callbackExecutor,
                     DEFAULT_MAXIMUM_SESSIONS,
+                    routeDirectory,
+                    routeRaceScheduler,
                 )
             return QuicSecurityRuntime(
                 store,
@@ -1057,6 +1106,8 @@ class QuicSecurityRuntime private constructor(
                 actorFactory,
                 endpointDirectory,
                 streamingSessions,
+                routeRaceScheduler,
+                routeReadyRecorder,
                 callbackExecutor,
                 DEFAULT_MAXIMUM_SESSIONS,
             )
@@ -1071,6 +1122,9 @@ class QuicSecurityRuntime private constructor(
          * @param endpointDirectory Test trusted reconnect endpoint directory.
          * @param hostSecurityBindingLookup Test durable binding lookup.
          * @param streamingActorFactory Test Streaming actor boundary.
+         * @param pairedHostRouteDirectory Test durable Route boundary.
+         * @param routeRaceScheduler Deterministic stagger scheduler.
+         * @param wallClockEpochMillis Test wall clock for authenticated READY observations.
          * @param earlyTicketStore Test volatile ticket store.
          * @param maximumStreamingCallbackEvents Per-session Streaming callback-event budget.
          * @param maximumStreamingControlBytes Per-session Streaming Control payload budget.
@@ -1093,9 +1147,17 @@ class QuicSecurityRuntime private constructor(
                     _,
                     _,
                     _,
+                    _,
                     ->
                     throw IllegalStateException("Streaming actor factory is unavailable")
                 },
+            pairedHostRouteDirectory: PairedHostRouteDirectory? = null,
+            routeRaceScheduler: RouteRaceScheduler =
+                RouteRaceScheduler { _, command ->
+                    command()
+                    Closeable {}
+                },
+            wallClockEpochMillis: () -> Long = System::currentTimeMillis,
             earlyTicketStore: EarlyAdmissionTicketStore =
                 VolatileEarlyAdmissionTicketStore(),
             maximumStreamingCallbackEvents: Int =
@@ -1105,12 +1167,15 @@ class QuicSecurityRuntime private constructor(
         ): QuicSecurityRuntime {
             val streamingSessions =
                 StreamingSessionRuntime(
-                    hostSecurityBindingLookup,
-                    streamingActorFactory,
-                    callbackExecutor,
-                    maximumSessions,
-                    maximumStreamingCallbackEvents,
-                    maximumStreamingControlBytes,
+                    bindingLookup = hostSecurityBindingLookup,
+                    actorFactory = streamingActorFactory,
+                    callbackExecutor = callbackExecutor,
+                    maximumSessions = maximumSessions,
+                    routeDirectory = pairedHostRouteDirectory,
+                    routeRaceScheduler = routeRaceScheduler,
+                    wallClockEpochMillis = wallClockEpochMillis,
+                    maximumPendingCallbackEvents = maximumStreamingCallbackEvents,
+                    maximumPendingControlBytes = maximumStreamingControlBytes,
                 )
             return QuicSecurityRuntime(
                 null,
@@ -1124,6 +1189,8 @@ class QuicSecurityRuntime private constructor(
                 actorFactory,
                 endpointDirectory,
                 streamingSessions,
+                null,
+                null,
                 callbackExecutor,
                 maximumSessions,
             )

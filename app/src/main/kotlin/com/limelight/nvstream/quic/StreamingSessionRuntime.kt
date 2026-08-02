@@ -547,9 +547,7 @@ interface StreamingSessionHandle : Closeable {
      * @param update Immutable normalized touch update.
      * @return Exact input-sender disposition.
      */
-    fun sendDirectDisplayTouch(
-        update: DirectDisplayTouchUpdate,
-    ): DirectDisplayInputSubmitResult
+    fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult
 
     /**
      * Queue one successful response to a peer PING request.
@@ -674,9 +672,7 @@ internal interface StreamingSessionActor : Closeable {
      * @param update Immutable normalized touch update.
      * @return Exact actor disposition.
      */
-    fun sendDirectDisplayTouch(
-        update: DirectDisplayTouchUpdate,
-    ): DirectDisplayInputSubmitResult
+    fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult
 
     /**
      * Queue one canonical PING response and synchronously copy [token].
@@ -723,6 +719,8 @@ internal fun interface StreamingSessionActorFactory {
      * @param binding Exact durable binding loaded by cryptographic Host ID.
      * @param capabilityBits Defined Client capability bits.
      * @param softwareVersionUtf8 Canonical Client software-version bytes.
+     * @param earlyAdmissionPolicy Whether this Route Attempt may consume the Host's sole current
+     * Early Admission ticket.
      * @param listener Ready, ordered control-data, or terminal actor event.
      * @return Unstarted actor owner.
      */
@@ -732,6 +730,7 @@ internal fun interface StreamingSessionActorFactory {
         binding: HostSecurityBinding,
         capabilityBits: Long,
         softwareVersionUtf8: ByteArray,
+        earlyAdmissionPolicy: StreamingEarlyAdmissionPolicy,
         listener: StreamingConnectionListener,
     ): StreamingSessionActor
 }
@@ -771,6 +770,13 @@ internal class StreamingSessionRuntime(
     private val actorFactory: StreamingSessionActorFactory,
     private val callbackExecutor: Executor,
     private val maximumSessions: Int,
+    private val routeDirectory: PairedHostRouteDirectory? = null,
+    private val routeRaceScheduler: RouteRaceScheduler =
+        RouteRaceScheduler { _, command ->
+            command()
+            Closeable {}
+        },
+    private val wallClockEpochMillis: () -> Long = System::currentTimeMillis,
     private val maximumPendingCallbackEvents: Int = DEFAULT_MAXIMUM_PENDING_CALLBACK_EVENTS,
     private val maximumPendingControlBytes: Int = DEFAULT_MAXIMUM_PENDING_CONTROL_BYTES,
 ) : Closeable {
@@ -828,25 +834,19 @@ internal class StreamingSessionRuntime(
 
         override fun sendGetHostInfoRequest(): Long? = sendGetHostInfoRequestFromHandle(session)
 
-        override fun sendGetDisplayListRequest(): Long? =
-            sendGetDisplayListRequestFromHandle(session)
+        override fun sendGetDisplayListRequest(): Long? = sendGetDisplayListRequestFromHandle(session)
 
-        override fun sendStartSessionRequest(request: StartSessionRequest): Long? =
-            sendStartSessionRequestFromHandle(session, request)
+        override fun sendStartSessionRequest(request: StartSessionRequest): Long? = sendStartSessionRequestFromHandle(session, request)
 
-        override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? =
-            sendSessionReadyRequestFromHandle(session, request)
+        override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = sendSessionReadyRequestFromHandle(session, request)
 
         override fun requestIdr(): Long? = requestIdrFromHandle(session)
 
         override fun requestFreshIdr(): Long? = requestFreshIdrFromHandle(session)
 
-        override fun confirmVideoRecovery(frameId: Long): Boolean =
-            confirmVideoRecoveryFromHandle(session, frameId)
+        override fun confirmVideoRecovery(frameId: Long): Boolean = confirmVideoRecoveryFromHandle(session, frameId)
 
-        override fun sendDirectDisplayTouch(
-            update: DirectDisplayTouchUpdate,
-        ): DirectDisplayInputSubmitResult =
+        override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
             sendDirectDisplayTouchFromHandle(session, update)
 
         override fun sendPingResponse(
@@ -889,10 +889,97 @@ internal class StreamingSessionRuntime(
         request: StreamingSessionRequest,
         listener: StreamingSessionListener,
     ): StreamingSessionStartResult {
-        check(!closed.get()) {
-            "Streaming session runtime is closed"
+        val softwareVersion = request.softwareVersionUtf8
+        return try {
+            startOwned(request.hostId, listener) { binding, actorListener ->
+                actorFactory.create(
+                    request.routeHost,
+                    request.port,
+                    binding,
+                    request.capabilityBits,
+                    softwareVersion,
+                    StreamingEarlyAdmissionPolicy.ALLOW,
+                    actorListener,
+                )
+            }
+        } finally {
+            Arrays.fill(softwareVersion, 0.toByte())
         }
-        val hostId = request.hostId
+    }
+
+    /**
+     * Reserve one Host and race its current enabled Routes behind a single public Handle.
+     *
+     * <p>Route lookup happens only after the Host-ID reservation and binding lookup succeed. Every
+     * candidate authenticates the same binding, and a Route result never changes Host identity.
+     *
+     * @param hostId Exact 16-byte cryptographic Host ID.
+     * @param capabilityBits Defined protocol-v1 Client capability bits.
+     * @param softwareVersionUtf8 Canonical Artemis software-version bytes.
+     * @param listener Ordered state and promoted winner events.
+     * @return Typed start disposition.
+     */
+    fun startPairedHost(
+        hostId: ByteArray,
+        capabilityBits: Long,
+        softwareVersionUtf8: ByteArray,
+        listener: StreamingSessionListener,
+    ): StreamingSessionStartResult {
+        ClientProofTranscript.requireLength(hostId, HOST_ID_BYTES, "hostId")
+        require(capabilityBits and CAPABILITY_MASK.inv() == 0L) {
+            "capabilityBits contains undefined protocol-v1 bits"
+        }
+        requireCanonicalSoftwareVersion(softwareVersionUtf8)
+        val retainedSoftwareVersion = softwareVersionUtf8.clone()
+        return try {
+            startOwned(hostId.clone(), listener) { binding, actorListener ->
+                val directory =
+                    checkNotNull(routeDirectory) {
+                        "Paired Host Route directory is unavailable"
+                    }
+                val lookupHostId = binding.hostId
+                val routes =
+                    try {
+                        directory.loadRoutes(lookupHostId)
+                    } finally {
+                        Arrays.fill(lookupHostId, 0.toByte())
+                    }
+                RouteRacingStreamingSessionActor(
+                    routes,
+                    binding,
+                    capabilityBits,
+                    retainedSoftwareVersion,
+                    actorFactory,
+                    routeRaceScheduler,
+                    { readyHostId, routeId, readyAtEpochMillis ->
+                        directory.recordRouteReady(readyHostId, routeId, readyAtEpochMillis)
+                    },
+                    wallClockEpochMillis,
+                    actorListener,
+                )
+            }
+        } finally {
+            Arrays.fill(retainedSoftwareVersion, 0.toByte())
+        }
+    }
+
+    /**
+     * Install one Host reservation, load its exact binding, and retain one actor owner.
+     *
+     * @param hostId Runtime-owned Host ID copy, overwritten before return.
+     * @param listener Ordered public listener.
+     * @param createActor Actor constructor invoked after identity validation.
+     * @return Typed start disposition.
+     */
+    private fun startOwned(
+        hostId: ByteArray,
+        listener: StreamingSessionListener,
+        createActor: (HostSecurityBinding, StreamingConnectionListener) -> StreamingSessionActor,
+    ): StreamingSessionStartResult {
+        if (closed.get()) {
+            Arrays.fill(hostId, 0.toByte())
+            throw IllegalStateException("Streaming session runtime is closed")
+        }
         val key = formatHostId(hostId)
         val session =
             Session(
@@ -901,8 +988,9 @@ internal class StreamingSessionRuntime(
                 maximumPendingControlBytes,
             )
         synchronized(this) {
-            check(!closed.get()) {
-                "Streaming session runtime is closed"
+            if (closed.get()) {
+                Arrays.fill(hostId, 0.toByte())
+                throw IllegalStateException("Streaming session runtime is closed")
             }
             if (sessions.containsKey(key)) {
                 Arrays.fill(hostId, 0.toByte())
@@ -941,15 +1029,10 @@ internal class StreamingSessionRuntime(
             bindingHostId?.let { Arrays.fill(it, 0.toByte()) }
         }
 
-        val softwareVersion = request.softwareVersionUtf8
         val actor =
             try {
-                actorFactory.create(
-                    request.routeHost,
-                    request.port,
+                createActor(
                     binding,
-                    request.capabilityBits,
-                    softwareVersion,
                     StreamingConnectionListener { event ->
                         completeFromActor(session, event)
                     },
@@ -960,8 +1043,6 @@ internal class StreamingSessionRuntime(
                     throw failure
                 }
                 return StreamingSessionStartResult.FailedToStart
-            } finally {
-                Arrays.fill(softwareVersion, 0.toByte())
             }
 
         val retained =
@@ -1793,7 +1874,7 @@ internal class StreamingSessionRuntime(
                         session.pendingCallbackEvents >= maximumPendingCallbackEvents ||
                         payloadBytes >
                         session.maximumPendingPayloadBytes -
-                            session.pendingControlBytes
+                        session.pendingControlBytes
                     ) {
                         if (audioEvent == null) {
                             MailboxEnqueueResult.OVERFLOW
@@ -1825,12 +1906,17 @@ internal class StreamingSessionRuntime(
                     failCallbackMailbox(session)
                 }
             }
+
             MailboxEnqueueResult.OVERFLOW -> {
                 clearUndeliveredCallback(event)
                 failCallbackMailbox(session)
             }
+
             MailboxEnqueueResult.AUDIO_DROPPED,
-            MailboxEnqueueResult.TERMINAL -> clearUndeliveredCallback(event)
+            MailboxEnqueueResult.TERMINAL,
+            -> {
+                clearUndeliveredCallback(event)
+            }
         }
     }
 
@@ -2149,6 +2235,9 @@ internal class StreamingSessionRuntime(
         }
 
     companion object {
+        private const val HOST_ID_BYTES = 16
+        private const val CAPABILITY_MASK = 0x7fL
+
         /** Maximum simultaneous runtime-owned Streaming sessions. */
         const val MAXIMUM_SESSIONS = 32
 
@@ -2225,8 +2314,7 @@ private fun formatHostId(hostId: ByteArray): String {
  * @param failure Candidate failure.
  * @return Whether the VM requires propagation.
  */
-private fun isStreamingFatal(failure: Throwable): Boolean =
-    failure is VirtualMachineError || failure is ThreadDeath
+private fun isStreamingFatal(failure: Throwable): Boolean = failure is VirtualMachineError || failure is ThreadDeath
 
 /**
  * Retain one fatal cleanup failure and attach any later failure.
