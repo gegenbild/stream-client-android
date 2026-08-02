@@ -374,6 +374,54 @@ class QuicSecurityRuntime private constructor(
     }
 
     /**
+     * List Paired Host identities independently from enabled reconnect endpoints.
+     *
+     * <p>A Host remains in this directory when it owns zero enabled Routes, allowing Route
+     * management to repair connectivity without repeating pairing. Returned summaries contain no
+     * pins, credentials, Principal IDs, authorization state, or mutable store references.
+     *
+     * @param maximumResults Maximum number of deterministic Host summaries to return.
+     * @return Unmodifiable defensive Host summary list.
+     * @throws IllegalArgumentException If [maximumResults] is outside the supported bound.
+     * @throws IllegalStateException If the process runtime is closed.
+     */
+    @JvmOverloads
+    fun listPairedHosts(maximumResults: Int = DEFAULT_MAXIMUM_PAIRED_HOST_RESULTS): List<PairedHostSummary> {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        require(maximumResults in 1..HostSecurityStore.MAXIMUM_ENDPOINT_RESULTS) {
+            "maximumResults must be between 1 and " +
+                HostSecurityStore.MAXIMUM_ENDPOINT_RESULTS
+        }
+        val summaries =
+            hostSecurityStore?.listPairedHosts(maximumResults)
+                ?: endpointDirectory
+                    ?.listEndpoints(maximumResults)
+                    .orEmpty()
+                    .map { endpoint ->
+                        PairedHostSummary(
+                            endpoint.hostId,
+                            routeCount = 1,
+                            enabledRouteCount = 1,
+                            routeHost = endpoint.routeHost,
+                            quicPort = endpoint.quicPort,
+                        )
+                    }
+        check(summaries.size <= maximumResults) {
+            "Paired Host directory exceeded its result bound"
+        }
+        val copied = summaries.map(::copyHostSummary)
+        val hostIds = copied.map { summary -> formatHostId(summary.hostId) }
+        check(hostIds.toSet().size == hostIds.size) {
+            "Paired Host directory returned duplicate Host IDs"
+        }
+        return java.util.Collections.unmodifiableList(
+            copied.sortedBy { summary -> formatHostId(summary.hostId) },
+        )
+    }
+
+    /**
      * Get one paired Host reconnect endpoint by cryptographic Host ID.
      *
      * @param hostId Exact 16-byte Host ID.
@@ -386,6 +434,205 @@ class QuicSecurityRuntime private constructor(
         }
         ClientProofTranscript.requireLength(hostId, HOST_ID_BYTES, "hostId")
         return loadEndpointForHost(hostId)
+    }
+
+    /**
+     * List every mutable Route owned by one exact Paired Host.
+     *
+     * <p>The returned values contain connection coordinates and Route history only. Host pins,
+     * credentials, authorization state, and the mutable store remain runtime-owned.
+     *
+     * @param hostId Exact 16-byte cryptographic Host ID.
+     * @return Immutable priority-ordered defensive Route snapshot.
+     * @throws IllegalStateException If the runtime is closed or its Route store is unavailable.
+     */
+    fun listPairedHostRoutes(hostId: ByteArray): List<PairedHostRoute> {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        return withExactHostId(hostId) { exactHostId ->
+            immutableOwnedRouteCopies(
+                exactHostId,
+                requireNotNull(hostSecurityStore) {
+                    "Paired Host Route management is unavailable"
+                }.loadRoutesByHostId(exactHostId),
+            )
+        }
+    }
+
+    /**
+     * Append one manual Route without changing the owning Host security binding.
+     *
+     * @param hostId Exact 16-byte cryptographic Host ID.
+     * @param routeHost Candidate DNS name or numeric IP address.
+     * @param quicPort Route-specific UDP port.
+     * @param enabled Whether connection orchestration may attempt this Route.
+     * @param label Optional trimmed user-facing label.
+     * @return Defensive immutable created or idempotently matched Route.
+     */
+    fun addPairedHostRoute(
+        hostId: ByteArray,
+        routeHost: String,
+        quicPort: Int,
+        enabled: Boolean,
+        label: String?,
+    ): PairedHostRoute {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        return withExactHostId(hostId) { exactHostId ->
+            copyOwnedRoute(
+                exactHostId,
+                requireNotNull(hostSecurityStore) {
+                    "Paired Host Route management is unavailable"
+                }.addRoute(
+                    exactHostId,
+                    routeHost,
+                    quicPort,
+                    enabled,
+                    label,
+                    HostRouteSource.MANUAL,
+                ),
+            )
+        }
+    }
+
+    /**
+     * Update mutable coordinates and attempt state of one stable Route.
+     *
+     * <p>The exact Host ID and stable Route ID remain separate arguments and the durable store
+     * rejects cross-Host ownership. READY history cannot be forged: changing the canonical locator
+     * or port clears it and marks the coordinates manual, while label-only and enabled-only edits
+     * preserve history and provenance. Priority and Host security state remain unchanged.
+     *
+     * @param hostId Exact 16-byte cryptographic Host ID.
+     * @param routeId Stable installation-local Route ID.
+     * @param expectedEditRevision Positive revision from the caller's authoritative snapshot.
+     * @param routeHost Candidate DNS name or numeric IP address.
+     * @param quicPort Route-specific UDP port.
+     * @param enabled Whether connection orchestration may attempt this Route.
+     * @param label Optional trimmed user-facing label.
+     * @return Defensive immutable updated Route.
+     * @throws HostSecurityStore.StaleRouteRevisionException If another edit committed first.
+     */
+    fun updatePairedHostRoute(
+        hostId: ByteArray,
+        routeId: Long,
+        expectedEditRevision: Long,
+        routeHost: String,
+        quicPort: Int,
+        enabled: Boolean,
+        label: String?,
+    ): PairedHostRoute {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        return withExactHostId(hostId) { exactHostId ->
+            copyOwnedRoute(
+                exactHostId,
+                requireNotNull(hostSecurityStore) {
+                    "Paired Host Route management is unavailable"
+                }.updateRoute(
+                    exactHostId,
+                    routeId,
+                    expectedEditRevision,
+                    routeHost,
+                    quicPort,
+                    enabled,
+                    label,
+                ),
+            ).also { route ->
+                check(route.routeId == routeId) {
+                    "Paired Host Route update changed its stable Route ID"
+                }
+            }
+        }
+    }
+
+    /**
+     * Atomically change only one Route's attempt state.
+     *
+     * @param hostId Exact 16-byte cryptographic Host ID.
+     * @param routeId Stable installation-local Route ID.
+     * @param expectedEditRevision Positive revision from the caller's authoritative snapshot.
+     * @param enabled Whether connection orchestration may attempt this Route.
+     * @return Defensive immutable updated or unchanged Route.
+     * @throws HostSecurityStore.StaleRouteRevisionException If another edit committed first.
+     */
+    fun setPairedHostRouteEnabled(
+        hostId: ByteArray,
+        routeId: Long,
+        expectedEditRevision: Long,
+        enabled: Boolean,
+    ): PairedHostRoute {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        return withExactHostId(hostId) { exactHostId ->
+            copyOwnedRoute(
+                exactHostId,
+                requireNotNull(hostSecurityStore) {
+                    "Paired Host Route management is unavailable"
+                }.setRouteEnabled(
+                    exactHostId,
+                    routeId,
+                    expectedEditRevision,
+                    enabled,
+                ),
+            ).also { route ->
+                check(route.routeId == routeId) {
+                    "Paired Host Route status update changed its stable Route ID"
+                }
+            }
+        }
+    }
+
+    /**
+     * Replace the complete explicit Route priority order for one exact Paired Host.
+     *
+     * @param hostId Exact 16-byte cryptographic Host ID.
+     * @param orderedRouteIds Every current Route ID exactly once, highest priority first.
+     * @return Immutable priority-ordered defensive Route snapshot.
+     */
+    fun reorderPairedHostRoutes(
+        hostId: ByteArray,
+        orderedRouteIds: List<Long>,
+    ): List<PairedHostRoute> {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        return withExactHostId(hostId) { exactHostId ->
+            immutableOwnedRouteCopies(
+                exactHostId,
+                requireNotNull(hostSecurityStore) {
+                    "Paired Host Route management is unavailable"
+                }.reorderRoutes(exactHostId, orderedRouteIds.toList()),
+            )
+        }
+    }
+
+    /**
+     * Delete one Route only when it belongs to the supplied Paired Host.
+     *
+     * @param hostId Exact 16-byte cryptographic Host ID.
+     * @param routeId Stable installation-local Route ID.
+     * @param expectedEditRevision Positive revision from the caller's authoritative snapshot.
+     * @return Whether the authoritative store deleted the Route.
+     * @throws HostSecurityStore.StaleRouteRevisionException If another edit committed first.
+     */
+    fun deletePairedHostRoute(
+        hostId: ByteArray,
+        routeId: Long,
+        expectedEditRevision: Long,
+    ): Boolean {
+        check(!closed.get()) {
+            "QUIC security runtime is closed"
+        }
+        return withExactHostId(hostId) { exactHostId ->
+            requireNotNull(hostSecurityStore) {
+                "Paired Host Route management is unavailable"
+            }.deleteRoute(exactHostId, routeId, expectedEditRevision)
+        }
     }
 
     /**
@@ -950,9 +1197,19 @@ class QuicSecurityRuntime private constructor(
                         {
                             hostId,
                             routeId,
+                            coordinateGeneration,
+                            routeHost,
+                            quicPort,
                             readyAtEpochMillis,
                             ->
-                            store.recordRouteReady(hostId, routeId, readyAtEpochMillis)
+                            store.recordRouteReady(
+                                hostId,
+                                routeId,
+                                coordinateGeneration,
+                                routeHost,
+                                quicPort,
+                                readyAtEpochMillis,
+                            )
                         },
                 )
             val endpointDirectory =
@@ -968,9 +1225,19 @@ class QuicSecurityRuntime private constructor(
                     override fun recordRouteReady(
                         hostId: ByteArray,
                         routeId: Long,
+                        coordinateGeneration: Long,
+                        routeHost: String,
+                        quicPort: Int,
                         readyAtEpochMillis: Long,
                     ) {
-                        routeReadyRecorder.record(hostId, routeId, readyAtEpochMillis)
+                        routeReadyRecorder.record(
+                            hostId,
+                            routeId,
+                            coordinateGeneration,
+                            routeHost,
+                            quicPort,
+                            readyAtEpochMillis,
+                        )
                     }
                 }
             val actorFactory =
@@ -1221,6 +1488,97 @@ class QuicSecurityRuntime private constructor(
                 endpoint.routeHost,
                 endpoint.quicPort,
             )
+
+        /**
+         * Revalidate and defensively copy one non-secret Host directory summary.
+         *
+         * @param summary Directory-owned summary.
+         * @return Independently owned immutable summary.
+         */
+        private fun copyHostSummary(summary: PairedHostSummary): PairedHostSummary =
+            PairedHostSummary(
+                summary.hostId,
+                summary.routeCount,
+                summary.enabledRouteCount,
+                summary.routeHost,
+                summary.quicPort,
+            )
+
+        /**
+         * Revalidate ownership and defensively copy one Route across the public runtime boundary.
+         *
+         * @param hostId Exact expected Route owner.
+         * @param route Store-owned immutable Route.
+         * @return Independently owned immutable Route.
+         */
+        private fun copyOwnedRoute(
+            hostId: ByteArray,
+            route: PairedHostRoute,
+        ): PairedHostRoute {
+            val owner = route.hostId
+            try {
+                check(MessageDigest.isEqual(hostId, owner)) {
+                    "Paired Host Route store returned a Route owned by another Host"
+                }
+                return PairedHostRoute(
+                    owner,
+                    route.routeId,
+                    route.routeHost,
+                    route.quicPort,
+                    route.enabled,
+                    route.priority,
+                    route.label,
+                    route.source,
+                    route.lastReadyAtEpochMillis,
+                    route.readySequence,
+                    route.coordinateGeneration,
+                    route.editRevision,
+                )
+            } finally {
+                Arrays.fill(owner, 0.toByte())
+            }
+        }
+
+        /**
+         * Copy and bound one complete Route Set across the public runtime boundary.
+         *
+         * @param hostId Exact expected Route owner.
+         * @param routes Store-owned Route snapshot.
+         * @return Unmodifiable defensive Route list.
+         */
+        private fun immutableOwnedRouteCopies(
+            hostId: ByteArray,
+            routes: List<PairedHostRoute>,
+        ): List<PairedHostRoute> {
+            check(routes.size <= HostSecurityStore.MAXIMUM_ROUTES_PER_HOST) {
+                "Paired Host Route store exceeded the fixed Route Set bound"
+            }
+            val copied = routes.map { route -> copyOwnedRoute(hostId, route) }
+            check(copied.map(PairedHostRoute::routeId).toSet().size == copied.size) {
+                "Paired Host Route store returned duplicate stable Route IDs"
+            }
+            return java.util.Collections.unmodifiableList(copied)
+        }
+
+        /**
+         * Validate and defensively isolate caller-owned Host ID bytes for one store operation.
+         *
+         * @param hostId Caller-owned exact Host ID.
+         * @param block Store operation receiving an isolated copy.
+         * @return Store operation result.
+         */
+        private fun <T> withExactHostId(
+            hostId: ByteArray,
+            block: (ByteArray) -> T,
+        ): T {
+            ClientProofTranscript.requireLength(hostId, HOST_ID_BYTES, "hostId")
+            val exactHostId = hostId.clone()
+            return try {
+                block(exactHostId)
+            } finally {
+                Arrays.fill(exactHostId, 0.toByte())
+            }
+        }
 
         /**
          * Render the first 64 bits of a Host SPKI digest for confirmation UI.

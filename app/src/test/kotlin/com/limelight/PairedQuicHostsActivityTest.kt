@@ -20,6 +20,7 @@ import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.preferences.StreamSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -28,8 +29,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDialog
 
 /**
@@ -286,6 +287,7 @@ class PairedQuicHostsActivityTest {
                 activity.getString(R.string.paired_quic_hosts_connecting),
                 row.findViewById<TextView>(R.id.paired_quic_host_state).text.toString(),
             )
+            assertEquals("Routes · 1", rowBinding.pairedQuicHostRoutes.text.toString())
             row.performClick()
             assertEquals(0, selections)
         } finally {
@@ -294,6 +296,81 @@ class PairedQuicHostsActivityTest {
                 ApplicationProvider.getApplicationContext<ArtemisApplication>()
             application.quicSecurityRuntime.close()
         }
+    }
+
+    /** Verifies a Route-less Host remains manageable while screen selection stays disabled. */
+    @Test
+    fun routeLessHostKeepsIndependentRouteManagementAction() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            val host =
+                PairedQuicHostModel(
+                    "01020304-0506-0708-090a-0b0c0d0e0f10",
+                    null,
+                    null,
+                    PairedQuicHostConnectionState.IDLE,
+                    PairedQuicHostInfoProbeState.NOT_SENT,
+                    null,
+                    null,
+                    null,
+                    null,
+                    routeCount = 2,
+                    enabledRouteCount = 0,
+                )
+            var screenSelections = 0
+            var routeSelections = 0
+            val rowBinding = ItemPairedQuicHostBinding.inflate(activity.layoutInflater)
+            PairedQuicHostAdapter
+                .HostViewHolder(
+                    rowBinding,
+                    onRoutesSelected = { ++routeSelections },
+                    onHostSelected = { ++screenSelections },
+                ).bind(host)
+
+            assertFalse(rowBinding.root.isEnabled)
+            assertEquals(
+                activity.getString(R.string.paired_quic_hosts_no_enabled_route),
+                rowBinding.pairedQuicHostRoute.text.toString(),
+            )
+            assertEquals("Routes · 2", rowBinding.pairedQuicHostRoutes.text.toString())
+            rowBinding.root.performClick()
+            rowBinding.pairedQuicHostRoutes.performClick()
+            assertEquals(0, screenSelections)
+            assertEquals(1, routeSelections)
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Verifies unnamed Route-less rows use distinct display-only canonical Host-ID suffixes. */
+    @Test
+    fun routeLessUnnamedHostsUseDisplayOnlyIdentitySuffix() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val first = routeLessHost("01020304-0506-0708-090a-0b0c0d0e0f10")
+        val second = routeLessHost("01020304-0506-0708-090a-0b0c0d0e0f11")
+
+        val firstTitle = PairedQuicHostAdapter.hostTitle(context, first)
+        val secondTitle = PairedQuicHostAdapter.hostTitle(context, second)
+
+        assertEquals(
+            context.getString(R.string.paired_quic_hosts_unnamed_host_with_suffix, "0d0e0f10"),
+            firstTitle,
+        )
+        assertNotEquals(firstTitle, secondTitle)
+        assertNull(first.routeHost)
+        assertEquals("01020304-0506-0708-090a-0b0c0d0e0f10", first.hostId)
     }
 
     /** Camera permission is requested only after the explicit QR button action. */
@@ -847,4 +924,19 @@ class PairedQuicHostsActivityTest {
         adapter.bindViewHolder(holder, position)
         return holder.itemView
     }
+
+    private fun routeLessHost(hostId: String): PairedQuicHostModel =
+        PairedQuicHostModel(
+            hostId,
+            null,
+            null,
+            PairedQuicHostConnectionState.IDLE,
+            PairedQuicHostInfoProbeState.NOT_SENT,
+            null,
+            null,
+            null,
+            null,
+            routeCount = 0,
+            enabledRouteCount = 0,
+        )
 }

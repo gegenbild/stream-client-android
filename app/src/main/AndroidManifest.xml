@@ -95,6 +95,12 @@
         </activity>
 
         <activity
+            android:name=".PairedHostRoutesActivity"
+            android:exported="false"
+            android:label="@string/paired_host_routes_title"
+            android:resizeableActivity="true" />
+
+        <activity
             android:name=".DirectDisplayStreamActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize"
             android:exported="false"

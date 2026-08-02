@@ -4,6 +4,7 @@ import com.limelight.nvstream.quic.DisplayCatalogSnapshot
 import com.limelight.nvstream.quic.HostInfoResponse
 import com.limelight.nvstream.quic.HostSecurityBinding
 import com.limelight.nvstream.quic.PairedHostEndpoint
+import com.limelight.nvstream.quic.PairedHostSummary
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.nvstream.quic.SessionReadyRequest
 import com.limelight.nvstream.quic.StartSessionRequest
@@ -63,6 +64,39 @@ class PairedQuicHostsControllerTest {
                 "01020304-0506-0708-090a-0b0c0d0e0f11",
                 models.last().hosts[1].hostId,
             )
+        } finally {
+            controller.close()
+        }
+    }
+
+    /**
+     * Verifies a Paired Host with no enabled Route remains manageable but starts no transport.
+     */
+    @Test
+    fun disabledOnlyHostRemainsVisibleWithoutConnectionAction() {
+        val gateway = FakeGateway()
+        gateway.hostSummaries =
+            listOf(
+                PairedHostSummary(
+                    HOST_ID,
+                    routeCount = 2,
+                    enabledRouteCount = 0,
+                    routeHost = null,
+                    quicPort = null,
+                ),
+            )
+        val models = ArrayList<PairedQuicHostsModel>()
+        val controller = PairedQuicHostsController(gateway, models::add)
+        try {
+            controller.refresh()
+
+            val host = models.last().hosts.single()
+            assertNull(host.routeHost)
+            assertNull(host.quicPort)
+            assertEquals(2, host.routeCount)
+            assertEquals(0, host.enabledRouteCount)
+            assertFalse(controller.loadScreensForHost(HOST_ID_TEXT))
+            assertEquals(0, gateway.startCalls.get())
         } finally {
             controller.close()
         }
@@ -657,6 +691,7 @@ class PairedQuicHostsControllerTest {
         var retainedHostIdArgument = ByteArray(0)
         var listener: StreamingSessionListener? = null
         var listResult: ((Int) -> List<PairedHostEndpoint>)? = null
+        var hostSummaries: List<PairedHostSummary>? = null
         val listCalls = AtomicInteger()
         val startCalls = AtomicInteger()
 
@@ -666,6 +701,18 @@ class PairedQuicHostsControllerTest {
                 throw IllegalStateException("directory unavailable")
             }
             return listResult?.invoke(call) ?: endpoints
+        }
+
+        override fun listPairedHosts(): List<PairedHostSummary> {
+            val summaries = hostSummaries
+            if (summaries == null) {
+                return super.listPairedHosts()
+            }
+            listCalls.incrementAndGet()
+            if (failListing) {
+                throw IllegalStateException("directory unavailable")
+            }
+            return summaries
         }
 
         override fun startStreamingSessionForPairedHost(

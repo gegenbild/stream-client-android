@@ -582,6 +582,9 @@ class QuicSecurityRuntimeTest {
                         override fun recordRouteReady(
                             hostId: ByteArray,
                             routeId: Long,
+                            coordinateGeneration: Long,
+                            routeHost: String,
+                            quicPort: Int,
                             readyAtEpochMillis: Long,
                         ) = Unit
                     },

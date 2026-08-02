@@ -14,10 +14,10 @@ enum class HostRouteLocatorKind(
     /** Internationalized DNS name converted to lower-case ASCII. */
     DNS(1),
 
-    /** Canonical dotted-decimal IPv4 address. */
+    /** Canonical dotted-decimal permitted IPv4 destination. */
     IPV4(2),
 
-    /** Canonical RFC 5952-style, non-link-local IPv6 address. */
+    /** Canonical RFC 5952-style permitted IPv6 destination. */
     IPV6(3),
     ;
 
@@ -39,9 +39,11 @@ enum class HostRouteLocatorKind(
 /**
  * One side-effect-free canonical DNS, IPv4, or IPv6 Host Route locator.
  *
- * <p>Parsing never performs name resolution. IPv6 zone identifiers and link-local addresses are
- * deliberately rejected because they cannot be persisted as portable reconnect Routes without
- * an explicit interface-scope model.
+ * <p>Parsing never performs name resolution. Literal unspecified, multicast, and IPv4 limited
+ * broadcast destinations are rejected. IPv4-mapped IPv6 literals inherit the same IPv4
+ * destination restrictions. IPv6 zone identifiers and link-local addresses are deliberately
+ * rejected because they cannot be persisted as portable reconnect Routes without an explicit
+ * interface-scope model.
  *
  * @property value Canonical locator text suitable for native resolution.
  * @property kind Syntactic locator family.
@@ -56,11 +58,9 @@ class HostRouteLocator private constructor(
      * @param other Candidate locator.
      * @return Whether kind and canonical value are identical.
      */
-    fun contentEquals(other: HostRouteLocator?): Boolean =
-        other != null && kind == other.kind && value == other.value
+    fun contentEquals(other: HostRouteLocator?): Boolean = other != null && kind == other.kind && value == other.value
 
-    override fun equals(other: Any?): Boolean =
-        other is HostRouteLocator && contentEquals(other)
+    override fun equals(other: Any?): Boolean = other is HostRouteLocator && contentEquals(other)
 
     override fun hashCode(): Int = 31 * kind.hashCode() + value.hashCode()
 
@@ -72,8 +72,8 @@ class HostRouteLocator private constructor(
          *
          * @param candidate Candidate DNS name, IPv4 address, or IPv6 address.
          * @return Canonical typed locator.
-         * @throws IllegalArgumentException If the locator is ambiguous, malformed, scoped, or
-         * link-local.
+         * @throws IllegalArgumentException If the locator is ambiguous, malformed, scoped, or a
+         * disallowed literal destination.
          */
         @JvmStatic
         fun parse(candidate: String): HostRouteLocator {
@@ -98,15 +98,14 @@ class HostRouteLocator private constructor(
 
             if (':' in unwrapped) {
                 val units = parseIpv6(unwrapped)
-                require((units[0] and IPV6_LINK_LOCAL_MASK) != IPV6_LINK_LOCAL_PREFIX) {
-                    "IPv6 link-local Host Routes require an unsupported interface scope"
-                }
+                requirePermittedIpv6Destination(units)
                 return HostRouteLocator(formatIpv6(units), HostRouteLocatorKind.IPV6)
             }
 
             val ipv4 = parseIpv4(unwrapped)
             if (ipv4 != null) {
-                return HostRouteLocator(ipv4, HostRouteLocatorKind.IPV4)
+                requirePermittedIpv4Destination(ipv4)
+                return HostRouteLocator(formatIpv4(ipv4), HostRouteLocatorKind.IPV4)
             }
             require(!unwrapped.all { it.isDigit() || it == '.' }) {
                 "Host Route resembles an invalid IPv4 address"
@@ -149,7 +148,7 @@ class HostRouteLocator private constructor(
             return candidate.substring(1, candidate.length - 1)
         }
 
-        private fun parseIpv4(candidate: String): String? {
+        private fun parseIpv4(candidate: String): IntArray? {
             if (candidate.any { !it.isDigit() && it != '.' }) {
                 return null
             }
@@ -157,8 +156,8 @@ class HostRouteLocator private constructor(
             if (components.size != IPV4_COMPONENTS) {
                 return null
             }
-            val canonical = ArrayList<String>(IPV4_COMPONENTS)
-            for (component in components) {
+            val parsed = IntArray(IPV4_COMPONENTS)
+            for ((index, component) in components.withIndex()) {
                 if (component.isEmpty() ||
                     component.length > MAX_IPV4_COMPONENT_CHARACTERS ||
                     (component.length > 1 && component[0] == '0')
@@ -169,9 +168,9 @@ class HostRouteLocator private constructor(
                 if (value !in 0..MAX_IPV4_COMPONENT) {
                     return null
                 }
-                canonical.add(value.toString())
+                parsed[index] = value
             }
-            return canonical.joinToString(".")
+            return parsed
         }
 
         private fun parseIpv6(candidate: String): IntArray {
@@ -220,22 +219,85 @@ class HostRouteLocator private constructor(
                     require(allowIpv4 && index == groups.lastIndex) {
                         "Embedded IPv4 must terminate an IPv6 address"
                     }
-                    val ipv4 = parseIpv4(group)
-                        ?: throw IllegalArgumentException("Embedded IPv4 address is invalid")
-                    val components = ipv4.split('.').map(String::toInt)
-                    units.add((components[0] shl 8) or components[1])
-                    units.add((components[2] shl 8) or components[3])
+                    val ipv4 =
+                        parseIpv4(group)
+                            ?: throw IllegalArgumentException("Embedded IPv4 address is invalid")
+                    units.add((ipv4[0] shl 8) or ipv4[1])
+                    units.add((ipv4[2] shl 8) or ipv4[3])
                 } else {
                     require(group.length in 1..IPV6_HEXTET_CHARACTERS) {
                         "Host Route IPv6 unit has an invalid length"
                     }
-                    val unit = group.toIntOrNull(16)
-                        ?: throw IllegalArgumentException("Host Route IPv6 unit is not hexadecimal")
+                    val unit =
+                        group.toIntOrNull(16)
+                            ?: throw IllegalArgumentException("Host Route IPv6 unit is not hexadecimal")
                     units.add(unit)
                 }
             }
             return units.toIntArray()
         }
+
+        /**
+         * Reject literal IPv4 destinations that cannot identify one connectable Host endpoint.
+         *
+         * @param components Four validated unsigned IPv4 components.
+         */
+        private fun requirePermittedIpv4Destination(components: IntArray) {
+            require(components.any { it != 0 }) {
+                "IPv4 unspecified Host Route is not a connectable destination"
+            }
+            require(components[0] !in IPV4_MULTICAST_FIRST_COMPONENT..IPV4_MULTICAST_LAST_COMPONENT) {
+                "IPv4 multicast Host Route is not a unicast destination"
+            }
+            require(components.any { it != MAX_IPV4_COMPONENT }) {
+                "IPv4 limited broadcast Host Route is not a unicast destination"
+            }
+        }
+
+        /**
+         * Reject unsafe IPv6 literals and apply IPv4 policy to mapped IPv6 destinations.
+         *
+         * @param units Eight validated unsigned IPv6 units.
+         */
+        private fun requirePermittedIpv6Destination(units: IntArray) {
+            require(units.any { it != 0 }) {
+                "IPv6 unspecified Host Route is not a connectable destination"
+            }
+            require((units[0] and IPV6_MULTICAST_MASK) != IPV6_MULTICAST_PREFIX) {
+                "IPv6 multicast Host Route is not a unicast destination"
+            }
+            require((units[0] and IPV6_LINK_LOCAL_MASK) != IPV6_LINK_LOCAL_PREFIX) {
+                "IPv6 link-local Host Routes require an unsupported interface scope"
+            }
+            if (isIpv4MappedIpv6(units)) {
+                requirePermittedIpv4Destination(
+                    intArrayOf(
+                        units[IPV4_MAPPED_HIGH_UNIT_INDEX] ushr 8,
+                        units[IPV4_MAPPED_HIGH_UNIT_INDEX] and MAX_IPV4_COMPONENT,
+                        units[IPV4_MAPPED_LOW_UNIT_INDEX] ushr 8,
+                        units[IPV4_MAPPED_LOW_UNIT_INDEX] and MAX_IPV4_COMPONENT,
+                    ),
+                )
+            }
+        }
+
+        /**
+         * Identify the exact `::ffff:0:0/96` IPv4-mapped IPv6 prefix.
+         *
+         * @param units Eight validated unsigned IPv6 units.
+         * @return Whether the last 32 bits represent an IPv4 destination.
+         */
+        private fun isIpv4MappedIpv6(units: IntArray): Boolean =
+            (0 until IPV4_MAPPED_ZERO_UNITS).all { units[it] == 0 } &&
+                units[IPV4_MAPPED_MARKER_INDEX] == IPV4_MAPPED_MARKER
+
+        /**
+         * Format four validated IPv4 components as canonical dotted decimal.
+         *
+         * @param components Four validated unsigned IPv4 components.
+         * @return Canonical dotted-decimal text.
+         */
+        private fun formatIpv4(components: IntArray): String = components.joinToString(".")
 
         private fun formatIpv6(units: IntArray): String {
             var bestStart = -1
@@ -280,10 +342,19 @@ class HostRouteLocator private constructor(
         private const val IPV4_COMPONENTS = 4
         private const val MAX_IPV4_COMPONENT_CHARACTERS = 3
         private const val MAX_IPV4_COMPONENT = 255
+        private const val IPV4_MULTICAST_FIRST_COMPONENT = 224
+        private const val IPV4_MULTICAST_LAST_COMPONENT = 239
         private const val IPV6_UNITS = 8
         private const val IPV6_HEXTET_CHARACTERS = 4
         private const val MINIMUM_COMPRESSED_UNITS = 2
+        private const val IPV6_MULTICAST_MASK = 0xff00
+        private const val IPV6_MULTICAST_PREFIX = 0xff00
         private const val IPV6_LINK_LOCAL_MASK = 0xffc0
         private const val IPV6_LINK_LOCAL_PREFIX = 0xfe80
+        private const val IPV4_MAPPED_ZERO_UNITS = 5
+        private const val IPV4_MAPPED_MARKER_INDEX = 5
+        private const val IPV4_MAPPED_MARKER = 0xffff
+        private const val IPV4_MAPPED_HIGH_UNIT_INDEX = 6
+        private const val IPV4_MAPPED_LOW_UNIT_INDEX = 7
     }
 }

@@ -99,6 +99,9 @@ class StreamingSessionRuntimeTest {
         val readyHostReference = AtomicReference<ByteArray?>()
         val recordedHost = AtomicReference<ByteArray?>()
         val recordedRoute = AtomicLong()
+        val recordedCoordinateGeneration = AtomicLong()
+        val recordedRouteHost = AtomicReference<String?>()
+        val recordedQuicPort = AtomicInteger()
         val recordedTime = AtomicLong()
         val routeDirectory =
             object : PairedHostRouteDirectory {
@@ -106,18 +109,30 @@ class StreamingSessionRuntimeTest {
                     loadHostReference.set(hostId)
                     return listOf(
                         pairedRoute(1, "lan.example", 47_989, priority = 0),
-                        pairedRoute(2, "tunnel.example", 48_989, priority = 1),
+                        pairedRoute(
+                            2,
+                            "tunnel.example",
+                            48_989,
+                            priority = 1,
+                            coordinateGeneration = 7,
+                        ),
                     )
                 }
 
                 override fun recordRouteReady(
                     hostId: ByteArray,
                     routeId: Long,
+                    coordinateGeneration: Long,
+                    routeHost: String,
+                    quicPort: Int,
                     readyAtEpochMillis: Long,
                 ) {
                     readyHostReference.set(hostId)
                     recordedHost.set(hostId.clone())
                     recordedRoute.set(routeId)
+                    recordedCoordinateGeneration.set(coordinateGeneration)
+                    recordedRouteHost.set(routeHost)
+                    recordedQuicPort.set(quicPort)
                     recordedTime.set(readyAtEpochMillis)
                 }
             }
@@ -157,6 +172,9 @@ class StreamingSessionRuntimeTest {
             assertEquals(StreamingSessionState.READY, handle.snapshot.state)
             assertEquals(1, factory.actors[0].closeCalls.get())
             assertEquals(2L, recordedRoute.get())
+            assertEquals(7L, recordedCoordinateGeneration.get())
+            assertEquals("tunnel.example", recordedRouteHost.get())
+            assertEquals(48_989, recordedQuicPort.get())
             assertEquals(4567L, recordedTime.get())
             assertArrayEquals(HOST_ID, recordedHost.get())
             assertTrue(checkNotNull(readyHostReference.get()).all { it == 0.toByte() })
@@ -186,6 +204,9 @@ class StreamingSessionRuntimeTest {
                 override fun recordRouteReady(
                     hostId: ByteArray,
                     routeId: Long,
+                    coordinateGeneration: Long,
+                    routeHost: String,
+                    quicPort: Int,
                     readyAtEpochMillis: Long,
                 ) = Unit
             }
@@ -2308,6 +2329,7 @@ class StreamingSessionRuntimeTest {
             port: Int,
             priority: Int,
             enabled: Boolean = true,
+            coordinateGeneration: Long = 1,
         ): PairedHostRoute =
             PairedHostRoute(
                 HOST_ID,
@@ -2319,6 +2341,7 @@ class StreamingSessionRuntimeTest {
                 null,
                 HostRouteSource.MANUAL,
                 null,
+                coordinateGeneration = coordinateGeneration,
             )
 
         fun admissionResponse(): StreamingAdmissionResponse =

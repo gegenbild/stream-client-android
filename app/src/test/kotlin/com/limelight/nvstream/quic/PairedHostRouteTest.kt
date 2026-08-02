@@ -28,6 +28,9 @@ class PairedHostRouteTest {
                 "Public IPv6",
                 HostRouteSource.MANUAL,
                 123456789L,
+                7,
+                2,
+                3,
             )
         suppliedHostId[0] = 0
 
@@ -42,6 +45,9 @@ class PairedHostRouteTest {
         assertEquals("Public IPv6", route.label)
         assertEquals(HostRouteSource.MANUAL, route.source)
         assertEquals(123456789L, route.lastReadyAtEpochMillis)
+        assertEquals(7L, route.readySequence)
+        assertEquals(2L, route.coordinateGeneration)
+        assertEquals(3L, route.editRevision)
 
         val returnedHostId = route.hostId
         returnedHostId[0] = 99
@@ -58,6 +64,9 @@ class PairedHostRouteTest {
                     "Public IPv6",
                     HostRouteSource.MANUAL,
                     123456789L,
+                    7,
+                    2,
+                    3,
                 ),
             ),
         )
@@ -74,50 +83,180 @@ class PairedHostRouteTest {
             listOf<() -> PairedHostRoute>(
                 {
                     PairedHostRoute(
-                        ByteArray(15), 1, "host.example", 47989, true, 0, null,
-                        HostRouteSource.PAIRING, null,
+                        ByteArray(15),
+                        1,
+                        "host.example",
+                        47989,
+                        true,
+                        0,
+                        null,
+                        HostRouteSource.PAIRING,
+                        null,
                     )
                 },
                 {
                     PairedHostRoute(
-                        valid, 0, "host.example", 47989, true, 0, null,
-                        HostRouteSource.PAIRING, null,
+                        valid,
+                        0,
+                        "host.example",
+                        47989,
+                        true,
+                        0,
+                        null,
+                        HostRouteSource.PAIRING,
+                        null,
                     )
                 },
                 {
                     PairedHostRoute(
-                        valid, 1, "fe80::1", 47989, true, 0, null,
-                        HostRouteSource.PAIRING, null,
+                        valid,
+                        1,
+                        "fe80::1",
+                        47989,
+                        true,
+                        0,
+                        null,
+                        HostRouteSource.PAIRING,
+                        null,
                     )
                 },
                 {
                     PairedHostRoute(
-                        valid, 1, "host.example", 0, true, 0, null,
-                        HostRouteSource.PAIRING, null,
+                        valid,
+                        1,
+                        "host.example",
+                        0,
+                        true,
+                        0,
+                        null,
+                        HostRouteSource.PAIRING,
+                        null,
                     )
                 },
                 {
                     PairedHostRoute(
-                        valid, 1, "host.example", 47989, true, 8, null,
-                        HostRouteSource.PAIRING, null,
+                        valid,
+                        1,
+                        "host.example",
+                        47989,
+                        true,
+                        8,
+                        null,
+                        HostRouteSource.PAIRING,
+                        null,
                     )
                 },
                 {
                     PairedHostRoute(
-                        valid, 1, "host.example", 47989, true, 0, " label ",
-                        HostRouteSource.PAIRING, null,
+                        valid,
+                        1,
+                        "host.example",
+                        47989,
+                        true,
+                        0,
+                        " label ",
+                        HostRouteSource.PAIRING,
+                        null,
                     )
                 },
                 {
                     PairedHostRoute(
-                        valid, 1, "host.example", 47989, true, 0, "bad\nlabel",
-                        HostRouteSource.PAIRING, null,
+                        valid,
+                        1,
+                        "host.example",
+                        47989,
+                        true,
+                        0,
+                        "bad\nlabel",
+                        HostRouteSource.PAIRING,
+                        null,
                     )
                 },
                 {
                     PairedHostRoute(
-                        valid, 1, "host.example", 47989, true, 0, null,
-                        HostRouteSource.PAIRING, -1,
+                        valid,
+                        1,
+                        "host.example",
+                        47989,
+                        true,
+                        0,
+                        null,
+                        HostRouteSource.PAIRING,
+                        -1,
+                    )
+                },
+                {
+                    PairedHostRoute(
+                        valid,
+                        1,
+                        "host.example",
+                        47989,
+                        true,
+                        0,
+                        null,
+                        HostRouteSource.PAIRING,
+                        1,
+                        null,
+                    )
+                },
+                {
+                    PairedHostRoute(
+                        valid,
+                        1,
+                        "host.example",
+                        47989,
+                        true,
+                        0,
+                        null,
+                        HostRouteSource.PAIRING,
+                        null,
+                        1,
+                    )
+                },
+                {
+                    PairedHostRoute(
+                        valid,
+                        1,
+                        "host.example",
+                        47989,
+                        true,
+                        0,
+                        null,
+                        HostRouteSource.PAIRING,
+                        1,
+                        0,
+                    )
+                },
+                {
+                    PairedHostRoute(
+                        valid,
+                        1,
+                        "host.example",
+                        47989,
+                        true,
+                        0,
+                        null,
+                        HostRouteSource.PAIRING,
+                        null,
+                        null,
+                        0,
+                        1,
+                    )
+                },
+                {
+                    PairedHostRoute(
+                        valid,
+                        1,
+                        "host.example",
+                        47989,
+                        true,
+                        0,
+                        null,
+                        HostRouteSource.PAIRING,
+                        null,
+                        null,
+                        1,
+                        0,
                     )
                 },
             )

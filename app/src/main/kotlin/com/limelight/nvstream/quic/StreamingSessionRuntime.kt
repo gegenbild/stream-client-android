@@ -951,8 +951,22 @@ internal class StreamingSessionRuntime(
                     retainedSoftwareVersion,
                     actorFactory,
                     routeRaceScheduler,
-                    { readyHostId, routeId, readyAtEpochMillis ->
-                        directory.recordRouteReady(readyHostId, routeId, readyAtEpochMillis)
+                    {
+                        readyHostId,
+                        routeId,
+                        coordinateGeneration,
+                        routeHost,
+                        quicPort,
+                        readyAtEpochMillis,
+                        ->
+                        directory.recordRouteReady(
+                            readyHostId,
+                            routeId,
+                            coordinateGeneration,
+                            routeHost,
+                            quicPort,
+                            readyAtEpochMillis,
+                        )
                     },
                     wallClockEpochMillis,
                     actorListener,

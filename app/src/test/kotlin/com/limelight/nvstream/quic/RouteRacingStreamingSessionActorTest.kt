@@ -33,9 +33,17 @@ class RouteRacingStreamingSessionActorTest {
         val scheduler = FakeScheduler()
         val factory = FakeActorFactory()
         val duplicate = listOf(route(1, priority = 0), route(1, priority = 1))
+        val duplicateReadySequence =
+            listOf(
+                route(1, priority = 0, lastReadyAt = 100, readySequence = 7),
+                route(2, priority = 1, lastReadyAt = 200, readySequence = 7),
+            )
 
         assertThrows(IllegalArgumentException::class.java) {
             actor(duplicate, factory, scheduler)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            actor(duplicateReadySequence, factory, scheduler)
         }
 
         assertTrue(factory.actors.isEmpty())
@@ -182,8 +190,40 @@ class RouteRacingStreamingSessionActorTest {
     }
 
     /**
-     * Verifies the newest authenticated history selects only the preferred position and preserves
-     * durable priority for the remaining enabled Routes.
+     * Verifies a fatal fallback-start failure closes every registered attempt, publishes terminal
+     * ownership, and cannot be hidden inside the scheduler's future.
+     */
+    @Test
+    fun fatalFallbackStartTerminatesRaceAndPropagates() {
+        val scheduler = FakeScheduler()
+        val factory = FakeActorFactory()
+        val fatal = TestVirtualMachineError()
+        val events = ArrayList<StreamingConnectionEvent>()
+        val actor = actor(routes(3), factory, scheduler, listener = events::add)
+        assertTrue(actor.start())
+        factory.startFailure = fatal
+
+        val propagated =
+            assertThrows(TestVirtualMachineError::class.java) {
+                scheduler.runNext()
+            }
+
+        assertSame(fatal, propagated)
+        assertEquals(2, factory.actors.size)
+        assertTrue(factory.actors.all { it.closeCalls.get() == 1 })
+        assertEquals(0, factory.activeActors)
+        val terminal = events.single() as StreamingConnectionEvent.Failed
+        assertEquals(StreamingConnectionFailure.START_FAILED, terminal.reason)
+        assertSame(fatal, terminal.cause)
+        factory.actors.first().fail(StreamingConnectionFailure.TRANSPORT_CLOSED)
+        assertEquals(2, factory.actors.size)
+        assertFalse(actor.start())
+        assertNull(actor.sendGetHostInfoRequest())
+    }
+
+    /**
+     * Verifies Host-local READY sequence, not a rolled-back wall clock, selects only the preferred
+     * position and preserves durable priority for the remaining enabled Routes.
      */
     @Test
     fun recentReadyRouteMovesFirstWhileRemainingOrderIsStable() {
@@ -192,8 +232,8 @@ class RouteRacingStreamingSessionActorTest {
         val candidates =
             listOf(
                 route(1, priority = 0, lastReadyAt = null),
-                route(2, priority = 1, lastReadyAt = 100),
-                route(3, priority = 2, lastReadyAt = 200),
+                route(2, priority = 1, lastReadyAt = 900, readySequence = 2),
+                route(3, priority = 2, lastReadyAt = 100, readySequence = 3),
                 route(4, priority = 3, lastReadyAt = null, enabled = false),
             )
         val actor = actor(candidates, factory, scheduler)
@@ -321,15 +361,27 @@ class RouteRacingStreamingSessionActorTest {
         val scheduler = FakeScheduler()
         val factory = FakeActorFactory()
         val readyPublished = AtomicBoolean(false)
-        val records = ArrayList<Triple<ByteArray, Long, Long>>()
+        val records = ArrayList<RecordedReady>()
         val actor =
             actor(
-                routes(2),
+                listOf(
+                    route(1, priority = 0),
+                    route(2, priority = 1, coordinateGeneration = 7),
+                ),
                 factory,
                 scheduler,
-                readyRecorder = { hostId, routeId, readyAt ->
+                readyRecorder = { hostId, routeId, generation, routeHost, quicPort, readyAt ->
                     assertTrue(readyPublished.get())
-                    records.add(Triple(hostId.clone(), routeId, readyAt))
+                    records.add(
+                        RecordedReady(
+                            hostId.clone(),
+                            routeId,
+                            generation,
+                            routeHost,
+                            quicPort,
+                            readyAt,
+                        ),
+                    )
                     throw IllegalStateException("history unavailable")
                 },
                 wallClock = { 1234L },
@@ -347,9 +399,12 @@ class RouteRacingStreamingSessionActorTest {
         factory.actors[1].ready(readyEvent(2))
 
         assertEquals(1, records.size)
-        assertArrayEquals(HOST_ID, records.single().first)
-        assertEquals(2L, records.single().second)
-        assertEquals(1234L, records.single().third)
+        assertArrayEquals(HOST_ID, records.single().hostId)
+        assertEquals(2L, records.single().routeId)
+        assertEquals(7L, records.single().coordinateGeneration)
+        assertEquals("route-2.example", records.single().routeHost)
+        assertEquals(47_991, records.single().quicPort)
+        assertEquals(1234L, records.single().readyAtEpochMillis)
         assertEquals(7L, actor.sendGetHostInfoRequest())
     }
 
@@ -367,7 +422,7 @@ class RouteRacingStreamingSessionActorTest {
                 routes(1),
                 factory,
                 scheduler,
-                readyRecorder = { hostId, _, _ -> recordedHostId = hostId.clone() },
+                readyRecorder = { hostId, _, _, _, _, _ -> recordedHostId = hostId.clone() },
                 listener = { event ->
                     if (event is StreamingConnectionEvent.Ready) {
                         actor.close()
@@ -474,10 +529,13 @@ class RouteRacingStreamingSessionActorTest {
         var copiedHostId: ByteArray? = null
         val recorder =
             AsynchronousRouteReadyRecorder(
-                writer = { hostId, routeId, readyAt ->
+                writer = { hostId, routeId, generation, routeHost, quicPort, readyAt ->
                     writerHostReference = hostId
                     copiedHostId = hostId.clone()
                     assertEquals(4L, routeId)
+                    assertEquals(3L, generation)
+                    assertEquals("route.example", routeHost)
+                    assertEquals(47_989, quicPort)
                     assertEquals(5678L, readyAt)
                     writerStarted.countDown()
                     releaseWriter.await(2, TimeUnit.SECONDS)
@@ -487,7 +545,7 @@ class RouteRacingStreamingSessionActorTest {
         val callerHostId = HOST_ID.clone()
         val recordThread =
             Thread {
-                recorder.record(callerHostId, 4, 5678)
+                recorder.record(callerHostId, 4, 3, "route.example", 47_989, 5678)
                 recordReturned.countDown()
             }
 
@@ -515,7 +573,14 @@ class RouteRacingStreamingSessionActorTest {
         val retainedHostId = HOST_ID.clone()
         val writerCalls = AtomicInteger(0)
         val task =
-            RouteReadyWriteTask(retainedHostId, 4, 5678) { _, _, _ ->
+            RouteReadyWriteTask(
+                retainedHostId,
+                4,
+                3,
+                "route.example",
+                47_989,
+                5678,
+            ) { _, _, _, _, _, _ ->
                 writerCalls.incrementAndGet()
             }
 
@@ -535,7 +600,7 @@ class RouteRacingStreamingSessionActorTest {
         val writerHostReferences = CopyOnWriteArrayList<ByteArray>()
         val recorder =
             AsynchronousRouteReadyRecorder(
-                writer = { hostId, routeId, _ ->
+                writer = { hostId, routeId, _, _, _, _ ->
                     writerHostReferences.add(hostId)
                     routeIds.add(routeId)
                     if (routeId == 1L) {
@@ -545,9 +610,9 @@ class RouteRacingStreamingSessionActorTest {
                 },
             )
 
-        recorder.record(HOST_ID, 1, 1)
+        recorder.record(HOST_ID, 1, 1, "one.example", 47_989, 1)
         assertTrue(firstWriterStarted.await(1, TimeUnit.SECONDS))
-        recorder.record(HOST_ID, 2, 2)
+        recorder.record(HOST_ID, 2, 1, "two.example", 47_990, 2)
 
         assertTrue(recorder.closeAndDrain())
 
@@ -566,7 +631,7 @@ class RouteRacingStreamingSessionActorTest {
         val routeIds = CopyOnWriteArrayList<Long>()
         val recorder =
             AsynchronousRouteReadyRecorder(
-                writer = { _, routeId, _ ->
+                writer = { _, routeId, _, _, _, _ ->
                     routeIds.add(routeId)
                     if (routeId == 1L) {
                         firstWriterStarted.countDown()
@@ -586,9 +651,9 @@ class RouteRacingStreamingSessionActorTest {
             )
 
         try {
-            recorder.record(HOST_ID, 1, 1)
+            recorder.record(HOST_ID, 1, 1, "one.example", 47_989, 1)
             assertTrue(firstWriterStarted.await(1, TimeUnit.SECONDS))
-            recorder.record(HOST_ID, 2, 2)
+            recorder.record(HOST_ID, 2, 1, "two.example", 47_990, 2)
 
             assertFalse(recorder.closeAndDrain())
             assertEquals(listOf(1L), routeIds)
@@ -636,6 +701,7 @@ class RouteRacingStreamingSessionActorTest {
         val policies = ArrayList<StreamingEarlyAdmissionPolicy>()
         var activeActors = 0
         var maximumActiveActors = 0
+        var startFailure: Throwable? = null
 
         override fun create(
             routeHost: String,
@@ -648,7 +714,7 @@ class RouteRacingStreamingSessionActorTest {
         ): StreamingSessionActor {
             assertEquals("Artemis/test", String(softwareVersionUtf8, StandardCharsets.UTF_8))
             policies.add(earlyAdmissionPolicy)
-            return FakeActor(routeHost, listener, this).also(actors::add)
+            return FakeActor(routeHost, listener, this, startFailure).also(actors::add)
         }
 
         fun actorStarted() {
@@ -665,12 +731,14 @@ class RouteRacingStreamingSessionActorTest {
         val routeHost: String,
         private val listener: StreamingConnectionListener,
         private val owner: FakeActorFactory,
+        private val startFailure: Throwable?,
     ) : StreamingSessionActor {
         val closeCalls = AtomicInteger()
         val hostInfoCalls = AtomicInteger()
         private val active = AtomicBoolean(false)
 
         override fun start(): Boolean {
+            startFailure?.let { throw it }
             if (active.compareAndSet(false, true)) {
                 owner.actorStarted()
             }
@@ -774,13 +842,23 @@ class RouteRacingStreamingSessionActorTest {
     }
 
     private companion object {
+        data class RecordedReady(
+            val hostId: ByteArray,
+            val routeId: Long,
+            val coordinateGeneration: Long,
+            val routeHost: String,
+            val quicPort: Int,
+            val readyAtEpochMillis: Long,
+        )
+
         val HOST_ID = ByteArray(16) { (it + 1).toByte() }
 
         fun actor(
             routes: List<PairedHostRoute>,
             factory: StreamingSessionActorFactory,
             scheduler: FakeScheduler,
-            readyRecorder: (ByteArray, Long, Long) -> Unit = { _, _, _ -> },
+            readyRecorder: (ByteArray, Long, Long, String, Int, Long) -> Unit =
+                { _, _, _, _, _, _ -> },
             wallClock: () -> Long = { 1L },
             listener: (StreamingConnectionEvent) -> Unit = {},
         ): RouteRacingStreamingSessionActor =
@@ -802,7 +880,9 @@ class RouteRacingStreamingSessionActorTest {
             id: Long,
             priority: Int,
             lastReadyAt: Long? = null,
+            readySequence: Long? = lastReadyAt,
             enabled: Boolean = true,
+            coordinateGeneration: Long = 1,
         ): PairedHostRoute =
             PairedHostRoute(
                 HOST_ID,
@@ -814,6 +894,8 @@ class RouteRacingStreamingSessionActorTest {
                 null,
                 HostRouteSource.MANUAL,
                 lastReadyAt,
+                readySequence,
+                coordinateGeneration,
             )
 
         fun binding(): HostSecurityBinding =

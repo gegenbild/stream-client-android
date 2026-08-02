@@ -48,7 +48,6 @@ class HostRouteLocatorTest {
             assertEquals(HostRouteLocatorKind.IPV6, locator.kind)
             assertEquals("2001:db8::1", locator.value)
         }
-        assertEquals("::", HostRouteLocator.parse("0:0:0:0:0:0:0:0").value)
         assertEquals("1:0:0:2::3", HostRouteLocator.parse("1:0:0:2:0:0:0:3").value)
         assertEquals("1:2:3:4:5:6:7:0", HostRouteLocator.parse("1:2:3:4:5:6:7::").value)
         assertEquals("::ffff:c000:280", HostRouteLocator.parse("::ffff:192.0.2.128").value)
@@ -77,6 +76,75 @@ class HostRouteLocatorTest {
             }
         }
         assertEquals("fec0::1", HostRouteLocator.parse("fec0::1").value)
+    }
+
+    /**
+     * Verifies literal unspecified, multicast, and limited-broadcast destinations fail closed.
+     */
+    @Test
+    fun rejectsNonUnicastLiteralDestinationsAtExactBoundaries() {
+        val rejected =
+            listOf(
+                "0.0.0.0",
+                "224.0.0.0",
+                "239.255.255.255",
+                "255.255.255.255",
+                "::",
+                "0:0:0:0:0:0:0:0",
+                "ff00::",
+                "ff00::1",
+                "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            )
+
+        for (candidate in rejected) {
+            assertThrows(candidate, IllegalArgumentException::class.java) {
+                HostRouteLocator.parse(candidate)
+            }
+        }
+
+        assertEquals("0.0.0.1", HostRouteLocator.parse("0.0.0.1").value)
+        assertEquals("223.255.255.255", HostRouteLocator.parse("223.255.255.255").value)
+        assertEquals("240.0.0.0", HostRouteLocator.parse("240.0.0.0").value)
+        assertEquals("255.255.255.254", HostRouteLocator.parse("255.255.255.254").value)
+        assertEquals("::1", HostRouteLocator.parse("::1").value)
+        assertEquals("feff::1", HostRouteLocator.parse("feff::1").value)
+    }
+
+    /**
+     * Verifies IPv4-mapped IPv6 applies IPv4 destination policy without changing its Route kind.
+     */
+    @Test
+    fun appliesIpv4DestinationPolicyToMappedIpv6() {
+        val rejected =
+            listOf(
+                "::ffff:0.0.0.0",
+                "::ffff:0:0",
+                "::ffff:224.0.0.0",
+                "::ffff:efff:ffff",
+                "::ffff:255.255.255.255",
+                "::ffff:ffff:ffff",
+            )
+
+        for (candidate in rejected) {
+            assertThrows(candidate, IllegalArgumentException::class.java) {
+                HostRouteLocator.parse(candidate)
+            }
+        }
+
+        val accepted =
+            mapOf(
+                "::ffff:127.0.0.1" to "::ffff:7f00:1",
+                "::ffff:169.254.1.2" to "::ffff:a9fe:102",
+                "::ffff:192.168.1.2" to "::ffff:c0a8:102",
+                "::ffff:223.255.255.255" to "::ffff:dfff:ffff",
+                "::ffff:240.0.0.0" to "::ffff:f000:0",
+                "::ffff:255.255.255.254" to "::ffff:ffff:fffe",
+            )
+        for ((candidate, canonical) in accepted) {
+            val locator = HostRouteLocator.parse(candidate)
+            assertEquals(HostRouteLocatorKind.IPV6, locator.kind)
+            assertEquals(canonical, locator.value)
+        }
     }
 
     /**

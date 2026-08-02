@@ -3,6 +3,7 @@ package com.limelight
 import com.limelight.nvstream.quic.HostInfoResponse
 import com.limelight.nvstream.quic.HostSecurityBinding
 import com.limelight.nvstream.quic.PairedHostEndpoint
+import com.limelight.nvstream.quic.PairedHostSummary
 import com.limelight.nvstream.quic.ProtocolV1FailureStatus
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.nvstream.quic.QuicSecurityRuntime
@@ -110,8 +111,8 @@ internal enum class PairedQuicHostFailure {
  * Immutable UI model for one paired QUIC Host.
  *
  * @property hostId Canonical cryptographic Host UUID.
- * @property routeHost Current durable canonical routing host.
- * @property quicPort Current durable QUIC UDP port.
+ * @property routeHost Current durable canonical enabled routing host, or `null`.
+ * @property quicPort Current enabled Route UDP port, or `null`.
  * @property connectionState Current authenticated Picker Connection state.
  * @property hostInfoProbeState Authenticated Host-information request state.
  * @property hostInfoCorrelationId Correlation ID allocated locally when [hostInfoProbeState] is
@@ -130,11 +131,13 @@ internal enum class PairedQuicHostFailure {
  * @property lastAuthenticatedDisplayName Most recent process-local name received through an
  * authenticated Host response. This value is presentation-only and never identifies or routes a
  * Host.
+ * @property routeCount Number of durable Routes owned by this Host.
+ * @property enabledRouteCount Number of Routes eligible for a new connection attempt.
  */
 internal data class PairedQuicHostModel(
     val hostId: String,
-    val routeHost: String,
-    val quicPort: Int,
+    val routeHost: String?,
+    val quicPort: Int?,
     val connectionState: PairedQuicHostConnectionState,
     val hostInfoProbeState: PairedQuicHostInfoProbeState,
     val hostInfoCorrelationId: Long?,
@@ -148,13 +151,15 @@ internal data class PairedQuicHostModel(
     val displayCatalogRevision: Long? = null,
     val displays: List<QuicDisplayTarget> = emptyList(),
     val lastAuthenticatedDisplayName: String? = null,
+    val routeCount: Int = 1,
+    val enabledRouteCount: Int = 1,
 )
 
 /**
  * Immutable screen model for the paired QUIC Host directory.
  *
  * @property hosts Deterministically ordered Host rows.
- * @property loadFailed Whether the durable endpoint directory could not be read.
+ * @property loadFailed Whether the durable Paired Host directory could not be read.
  */
 internal data class PairedQuicHostsModel(
     val hosts: List<PairedQuicHostModel>,
@@ -171,6 +176,25 @@ internal interface PairedQuicHostsGateway {
      * @return Deterministically bounded endpoint snapshot.
      */
     fun listPairedHostEndpoints(): List<PairedHostEndpoint>
+
+    /**
+     * List Paired Host identities independently from enabled reconnect endpoints.
+     *
+     * <p>The default adapter preserves source compatibility for deterministic controller tests;
+     * production overrides it with the runtime's identity directory.
+     *
+     * @return Deterministically bounded Host summaries, including disabled-only Hosts.
+     */
+    fun listPairedHosts(): List<PairedHostSummary> =
+        listPairedHostEndpoints().map { endpoint ->
+            PairedHostSummary(
+                endpoint.hostId,
+                routeCount = 1,
+                enabledRouteCount = 1,
+                routeHost = endpoint.routeHost,
+                quicPort = endpoint.quicPort,
+            )
+        }
 
     /**
      * Resolve the current durable endpoint and start authenticated Streaming admission.
@@ -196,6 +220,8 @@ internal class RuntimePairedQuicHostsGateway(
     override fun listPairedHostEndpoints(): List<PairedHostEndpoint> =
         runtime.listPairedHostEndpoints()
 
+    override fun listPairedHosts(): List<PairedHostSummary> = runtime.listPairedHosts()
+
     override fun startStreamingSessionForPairedHost(
         hostId: ByteArray,
         listener: StreamingSessionListener,
@@ -219,7 +245,7 @@ internal class PairedQuicHostsController(
     private val onModelChanged: (PairedQuicHostsModel) -> Unit,
 ) : Closeable {
     /**
-     * Mutable controller-owned state for one endpoint.
+     * Mutable controller-owned state for one Paired Host identity.
      *
      * @param hostId Exact cryptographic Host ID owned by this entry.
      * @param model Current immutable presentation state.
@@ -261,9 +287,10 @@ internal class PairedQuicHostsController(
             }
 
     /**
-     * Reload durable endpoints and reset every Picker Connection.
+     * Reload durable Paired Host summaries and reset every Picker Connection.
      *
-     * <p>Refreshing closes all existing handles before replacing their endpoint snapshots.
+     * <p>Refreshing closes all existing handles before replacing their identity and Route
+     * availability snapshots.
      */
     fun refresh() {
         val refresh: Refresh
@@ -280,9 +307,9 @@ internal class PairedQuicHostsController(
         }
         closeHandles(oldHandles)
 
-        val endpoints =
+        val hosts =
             try {
-                gateway.listPairedHostEndpoints()
+                gateway.listPairedHosts()
             } catch (_: RuntimeException) {
                 completeFailedRefresh(refresh)
                 return
@@ -290,8 +317,8 @@ internal class PairedQuicHostsController(
 
         val replacements = LinkedHashMap<String, Entry>()
         try {
-            for (endpoint in endpoints) {
-                val hostId = endpoint.hostId
+            for (host in hosts) {
+                val hostId = host.hostId
                 var retained = false
                 try {
                     val canonicalHostId = formatHostId(hostId)
@@ -303,8 +330,8 @@ internal class PairedQuicHostsController(
                             hostId,
                             PairedQuicHostModel(
                                 canonicalHostId,
-                                endpoint.routeHost,
-                                endpoint.quicPort,
+                                host.routeHost,
+                                host.quicPort,
                                 PairedQuicHostConnectionState.IDLE,
                                 PairedQuicHostInfoProbeState.NOT_SENT,
                                 null,
@@ -315,6 +342,8 @@ internal class PairedQuicHostsController(
                                     synchronized(lock) {
                                         authenticatedDisplayNames[canonicalHostId]
                                     },
+                                routeCount = host.routeCount,
+                                enabledRouteCount = host.enabledRouteCount,
                             ),
                         )
                     retained = true
@@ -474,6 +503,9 @@ internal class PairedQuicHostsController(
                 return false
             }
             val entry = entries[hostId] ?: return false
+            if (entry.model.routeHost == null || entry.model.quicPort == null) {
+                return false
+            }
             oldHandle = entry.handle
             entry.handle = null
             entry.attempt = nextAttempt++
@@ -1466,7 +1498,7 @@ internal class PairedQuicHostsController(
     /**
      * Rebuild and retain the immutable screen snapshot.
      *
-     * @param loadFailed Whether endpoint loading failed.
+     * @param loadFailed Whether Paired Host summary loading failed.
      * @return Newly retained screen model.
      */
     private fun rebuildModelLocked(loadFailed: Boolean): PairedQuicHostsModel {

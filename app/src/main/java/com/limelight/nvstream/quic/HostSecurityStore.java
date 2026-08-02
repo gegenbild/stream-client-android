@@ -14,6 +14,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -24,6 +25,33 @@ import java.util.Set;
  * information response cannot overwrite an external or tunnel Route's port.
  */
 public final class HostSecurityStore extends SQLiteOpenHelper {
+    /**
+     * Optimistic Route mutation rejected because the caller's snapshot is no longer current.
+     */
+    public static final class StaleRouteRevisionException extends IllegalStateException {
+        /** Construct one stable stale-revision result. */
+        public StaleRouteRevisionException() {
+            super("Host Route edit revision is stale");
+        }
+    }
+
+    /** One deferred version-three READY ordering update. */
+    private static final class ReadySequenceMigration {
+        private final byte[] hostId;
+        private final long routeId;
+        private final long readySequence;
+
+        private ReadySequenceMigration(byte[] hostId, long routeId, long readySequence) {
+            this.hostId = hostId.clone();
+            this.routeId = routeId;
+            this.readySequence = readySequence;
+        }
+
+        private void clear() {
+            java.util.Arrays.fill(hostId, (byte) 0);
+        }
+    }
+
     /**
      * Database filename excluded from Android backup because its opaque Keystore key cannot be
      * restored with ordinary app data.
@@ -40,7 +68,7 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
      */
     public static final int MAXIMUM_ROUTES_PER_HOST = 8;
 
-    private static final int DATABASE_VERSION = 3;
+    private static final int DATABASE_VERSION = 4;
     private static final int UNSIGNED_LONG_SIZE = 8;
     private static final String BINDINGS_TABLE = "HostBindings";
     private static final String ROUTES_TABLE = "HostRoutes";
@@ -48,6 +76,7 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
     private static final String ROUTE_LIMIT_TRIGGER = "HostRoutesLimit";
     private static final String ROUTE_IDENTITY_TRIGGER = "HostRouteIdentityImmutable";
     private static final String ROUTE_HOST_INDEX = "HostRoutesByHost";
+    private static final String ROUTE_READY_SEQUENCE_INDEX = "HostRoutesReadySequence";
     private static final String HOST_ID = "HostId";
     private static final String HOST_IDENTITY = "HostIdentity";
     private static final String PRINCIPAL_ID = "PrincipalId";
@@ -68,6 +97,9 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
     private static final String LABEL = "Label";
     private static final String SOURCE = "Source";
     private static final String LAST_READY_AT = "LastReadyAtEpochMillis";
+    private static final String READY_SEQUENCE = "ReadySequence";
+    private static final String COORDINATE_GENERATION = "CoordinateGeneration";
+    private static final String EDIT_REVISION = "EditRevision";
     private static final String[] BINDING_COLUMNS = {
             HOST_ID,
             HOST_IDENTITY,
@@ -91,7 +123,10 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
             PRIORITY,
             LABEL,
             SOURCE,
-            LAST_READY_AT
+            LAST_READY_AT,
+            READY_SEQUENCE,
+            COORDINATE_GENERATION,
+            EDIT_REVISION
     };
 
     /**
@@ -126,10 +161,10 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
     }
 
     /**
-     * Migrate the former single reconnect endpoint into the Host's first independent Route.
+     * Migrate an exact version-two or version-three store into revisioned independent Routes.
      *
-     * <p>Only the exact version-two schema is accepted. Unknown migrations fail closed without
-     * deleting or partially importing security state.
+     * <p>Only exact version-two and version-three schemas are accepted. Unknown migrations fail
+     * closed without deleting or partially importing security state.
      *
      * @param database Writable database.
      * @param oldVersion Existing schema version.
@@ -137,12 +172,20 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
      */
     @Override
     public void onUpgrade(SQLiteDatabase database, int oldVersion, int newVersion) {
-        if (oldVersion != 2 || newVersion != DATABASE_VERSION) {
+        if (newVersion != DATABASE_VERSION) {
             throw new IllegalStateException(
                     "No Host security database migration from " + oldVersion + " to " +
                             newVersion);
         }
-        migrateVersionTwo(database);
+        if (oldVersion == 2) {
+            migrateVersionTwo(database);
+        } else if (oldVersion == 3) {
+            migrateVersionThree(database);
+        } else {
+            throw new IllegalStateException(
+                    "No Host security database migration from " + oldVersion + " to " +
+                            newVersion);
+        }
     }
 
     /**
@@ -271,6 +314,70 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
     }
 
     /**
+     * List Paired Host identities independently from enabled reconnect endpoints.
+     *
+     * <p>Every binding contributes exactly one summary, including Hosts with zero Routes or only
+     * disabled Routes. Optional preferred coordinates always come from the same
+     * highest-priority enabled Route and remain mutable routing state rather than Host identity.
+     *
+     * @param maximumResults Maximum number of Host summaries to return.
+     * @return Unmodifiable deterministic summary list.
+     * @throws IllegalArgumentException If the requested bound is outside the supported range.
+     */
+    public synchronized List<PairedHostSummary> listPairedHosts(int maximumResults) {
+        if (maximumResults < 1 || maximumResults > MAXIMUM_ENDPOINT_RESULTS) {
+            throw new IllegalArgumentException(
+                    "maximumResults must be between 1 and " + MAXIMUM_ENDPOINT_RESULTS);
+        }
+        String routeCount =
+                "(SELECT count(*) FROM " + ROUTES_TABLE + " routeCount WHERE routeCount." +
+                        HOST_ID + "=binding." + HOST_ID + ")";
+        String enabledRouteCount =
+                "(SELECT count(*) FROM " + ROUTES_TABLE + " enabledCount WHERE enabledCount." +
+                        HOST_ID + "=binding." + HOST_ID + " AND enabledCount." + ENABLED + "=1)";
+        String selectedRouteId =
+                "SELECT selected." + ROUTE_ID + " FROM " + ROUTES_TABLE +
+                        " selected WHERE selected." + HOST_ID + "=binding." + HOST_ID +
+                        " AND selected." + ENABLED + "=1 ORDER BY selected." + PRIORITY +
+                        " ASC,selected." + ROUTE_ID + " ASC LIMIT 1";
+        String preferredRouteHost =
+                "(SELECT preferredHost." + ROUTE_HOST + " FROM " + ROUTES_TABLE +
+                        " preferredHost WHERE preferredHost." + ROUTE_ID + "=(" +
+                        selectedRouteId + "))";
+        String preferredRoutePort =
+                "(SELECT preferredPort." + QUIC_PORT + " FROM " + ROUTES_TABLE +
+                        " preferredPort WHERE preferredPort." + ROUTE_ID + "=(" +
+                        selectedRouteId + "))";
+        String sql =
+                "SELECT " + joinedColumns("binding", BINDING_COLUMNS) + "," + routeCount + "," +
+                        enabledRouteCount + "," + preferredRouteHost + "," + preferredRoutePort +
+                        " FROM " + BINDINGS_TABLE + " binding ORDER BY hex(binding." + HOST_ID +
+                        ") ASC LIMIT ?";
+        ArrayList<PairedHostSummary> hosts = new ArrayList<>(maximumResults);
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                sql,
+                new String[]{Integer.toString(maximumResults)})) {
+            while (cursor.moveToNext()) {
+                HostSecurityBinding binding = bindingFromCursor(cursor);
+                int routeCountOffset = BINDING_COLUMNS.length;
+                boolean hasRouteHost = !cursor.isNull(routeCountOffset + 2);
+                boolean hasRoutePort = !cursor.isNull(routeCountOffset + 3);
+                if (hasRouteHost != hasRoutePort) {
+                    throw new IllegalStateException(
+                            "Paired Host preferred Route coordinates are incomplete");
+                }
+                hosts.add(new PairedHostSummary(
+                        binding.getHostId(),
+                        cursor.getInt(routeCountOffset),
+                        cursor.getInt(routeCountOffset + 1),
+                        hasRouteHost ? cursor.getString(routeCountOffset + 2) : null,
+                        hasRoutePort ? cursor.getInt(routeCountOffset + 3) : null));
+            }
+        }
+        return Collections.unmodifiableList(hosts);
+    }
+
+    /**
      * Load every Route owned by one Paired Host.
      *
      * @param hostId Exact 16-byte cryptographic Host ID.
@@ -328,32 +435,52 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
     }
 
     /**
-     * Update mutable connection fields of one stable Route without changing its provenance,
-     * priority, or latest READY observation.
+     * Update mutable connection fields without changing the Route's stable ID or priority.
+     *
+     * <p>Changing the canonical locator or UDP port atomically clears the latest READY observation
+     * because that history belongs to the old connection coordinates, and marks the replacement
+     * coordinates as manually entered. Label-only and enabled-only updates retain both history and
+     * provenance.
      *
      * @param hostId Exact 16-byte cryptographic Host ID.
      * @param routeId Stable positive local Route ID.
+     * @param expectedEditRevision Positive revision from the caller's authoritative snapshot.
      * @param routeHost Candidate DNS name or numeric IP address.
      * @param quicPort UDP port owned by this Route.
      * @param enabled Whether orchestration may attempt the Route.
      * @param label Optional trimmed user-facing label.
      * @return Updated immutable Route.
+     * @throws StaleRouteRevisionException If another edit committed first.
      * @throws IllegalStateException If the Route does not belong to the Host.
      */
     public synchronized PairedHostRoute updateRoute(
             byte[] hostId,
             long routeId,
+            long expectedEditRevision,
             String routeHost,
             int quicPort,
             boolean enabled,
             String label) {
         validateRouteInput(hostId, routeHost, quicPort, label);
         requireRouteId(routeId);
+        requirePositiveRevision(expectedEditRevision, "expectedEditRevision");
         HostRouteLocator locator = HostRouteLocator.parse(routeHost);
         SQLiteDatabase database = getWritableDatabase();
         database.beginTransaction();
         try {
-            requireOwnedRoute(database, hostId, routeId);
+            PairedHostRoute current = requireOwnedRoute(database, hostId, routeId);
+            requireExpectedEditRevision(current, expectedEditRevision);
+            boolean coordinatesChanged =
+                    current.getLocatorKind() != locator.getKind() ||
+                            !current.getRouteHost().equals(locator.getValue()) ||
+                            current.getQuicPort() != quicPort;
+            boolean changed = coordinatesChanged ||
+                    current.getEnabled() != enabled ||
+                    !Objects.equals(current.getLabel(), label);
+            if (!changed) {
+                database.setTransactionSuccessful();
+                return current;
+            }
             ContentValues values = new ContentValues();
             values.put(LOCATOR_KIND, locator.getKind().getStorageValue());
             values.put(ROUTE_HOST, locator.getValue());
@@ -364,13 +491,32 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
             } else {
                 values.put(LABEL, label);
             }
+            values.put(
+                    EDIT_REVISION,
+                    incrementPositive(current.getEditRevision(), EDIT_REVISION));
+            if (coordinatesChanged) {
+                values.putNull(LAST_READY_AT);
+                values.putNull(READY_SEQUENCE);
+                values.put(SOURCE, HostRouteSource.MANUAL.getStorageValue());
+                values.put(
+                        COORDINATE_GENERATION,
+                        incrementPositive(
+                                current.getCoordinateGeneration(),
+                                COORDINATE_GENERATION));
+            }
             int updatedRows = database.update(
                     ROUTES_TABLE,
                     values,
-                    routeSelection(),
-                    routeSelectionArguments(hostId, routeId));
+                    routeEditRevisionSelection(),
+                    routeEditRevisionSelectionArguments(
+                            hostId,
+                            routeId,
+                            expectedEditRevision));
+            if (updatedRows == 0) {
+                throw new StaleRouteRevisionException();
+            }
             if (updatedRows != 1) {
-                throw new IllegalStateException("Host Route update lost its stable Route ID");
+                throw new IllegalStateException("Duplicate stable Host Route IDs");
             }
             PairedHostRoute updated = requireOwnedRoute(database, hostId, routeId);
             database.setTransactionSuccessful();
@@ -381,36 +527,127 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
     }
 
     /**
-     * Persist the latest authenticated READY time for one Route.
+     * Atomically update only one Route's enabled column and edit revision.
+     *
+     * <p>No stale locator, port, label, source, or READY value supplied by a UI snapshot can be
+     * written through this boundary.
      *
      * @param hostId Exact 16-byte cryptographic Host ID.
      * @param routeId Stable positive local Route ID.
+     * @param expectedEditRevision Positive revision from the caller's authoritative snapshot.
+     * @param enabled Whether orchestration may attempt the Route.
+     * @return Updated immutable Route, or the unchanged Route when already in the requested state.
+     * @throws StaleRouteRevisionException If another edit committed first.
+     */
+    public synchronized PairedHostRoute setRouteEnabled(
+            byte[] hostId,
+            long routeId,
+            long expectedEditRevision,
+            boolean enabled) {
+        ClientProofTranscript.requireLength(hostId, 16, "hostId");
+        requireRouteId(routeId);
+        requirePositiveRevision(expectedEditRevision, "expectedEditRevision");
+        SQLiteDatabase database = getWritableDatabase();
+        database.beginTransaction();
+        try {
+            PairedHostRoute current = requireOwnedRoute(database, hostId, routeId);
+            requireExpectedEditRevision(current, expectedEditRevision);
+            if (current.getEnabled() == enabled) {
+                database.setTransactionSuccessful();
+                return current;
+            }
+            ContentValues values = new ContentValues();
+            values.put(ENABLED, enabled ? 1 : 0);
+            values.put(
+                    EDIT_REVISION,
+                    incrementPositive(current.getEditRevision(), EDIT_REVISION));
+            int updatedRows = database.update(
+                    ROUTES_TABLE,
+                    values,
+                    routeEditRevisionSelection(),
+                    routeEditRevisionSelectionArguments(
+                            hostId,
+                            routeId,
+                            expectedEditRevision));
+            if (updatedRows == 0) {
+                throw new StaleRouteRevisionException();
+            }
+            if (updatedRows != 1) {
+                throw new IllegalStateException("Duplicate stable Host Route IDs");
+            }
+            PairedHostRoute updated = requireOwnedRoute(database, hostId, routeId);
+            database.setTransactionSuccessful();
+            return updated;
+        } finally {
+            database.endTransaction();
+        }
+    }
+
+    /**
+     * Persist the latest authenticated READY time only for the exact attempted Route coordinates.
+     *
+     * <p>The stable Route ID, coordinate generation, canonical locator, and UDP port are compared
+     * in the same synchronized database transaction as the write. If an in-flight attempt reports
+     * READY after its Route was edited, including an A-to-B-to-A edit, the current Route is returned
+     * unchanged and the stale observation is not persisted.
+     *
+     * @param hostId Exact 16-byte cryptographic Host ID.
+     * @param routeId Stable positive local Route ID.
+     * @param attemptedCoordinateGeneration Positive generation captured by the Route Attempt.
+     * @param attemptedRouteHost Canonical DNS name or numeric IP used by the authenticated attempt.
+     * @param attemptedQuicPort UDP port used by the authenticated attempt.
      * @param readyAtEpochMillis Nonnegative wall-clock epoch time.
-     * @return Updated immutable Route.
+     * @return Updated immutable Route, or the unchanged current Route when coordinates no longer
+     * match.
      * @throws IllegalStateException If the Route does not belong to the Host.
      */
     public synchronized PairedHostRoute recordRouteReady(
             byte[] hostId,
             long routeId,
+            long attemptedCoordinateGeneration,
+            String attemptedRouteHost,
+            int attemptedQuicPort,
             long readyAtEpochMillis) {
-        ClientProofTranscript.requireLength(hostId, 16, "hostId");
+        validateRouteInput(hostId, attemptedRouteHost, attemptedQuicPort, null);
         requireRouteId(routeId);
+        requirePositiveRevision(
+                attemptedCoordinateGeneration,
+                "attemptedCoordinateGeneration");
         if (readyAtEpochMillis < 0) {
             throw new IllegalArgumentException("readyAtEpochMillis must be nonnegative");
         }
+        HostRouteLocator attemptedLocator = HostRouteLocator.parse(attemptedRouteHost);
         SQLiteDatabase database = getWritableDatabase();
         database.beginTransaction();
         try {
-            requireOwnedRoute(database, hostId, routeId);
+            PairedHostRoute current = requireOwnedRoute(database, hostId, routeId);
+            if (current.getCoordinateGeneration() != attemptedCoordinateGeneration ||
+                    current.getLocatorKind() != attemptedLocator.getKind() ||
+                    !current.getRouteHost().equals(attemptedLocator.getValue()) ||
+                    current.getQuicPort() != attemptedQuicPort) {
+                database.setTransactionSuccessful();
+                return current;
+            }
             ContentValues values = new ContentValues();
             values.put(LAST_READY_AT, readyAtEpochMillis);
+            values.put(READY_SEQUENCE, nextReadySequence(database, hostId));
             int updatedRows = database.update(
                     ROUTES_TABLE,
                     values,
-                    routeSelection(),
-                    routeSelectionArguments(hostId, routeId));
+                    routeReadySelection(),
+                    routeReadySelectionArguments(
+                            hostId,
+                            routeId,
+                            attemptedCoordinateGeneration,
+                            attemptedLocator.getValue(),
+                            attemptedQuicPort));
+            if (updatedRows == 0) {
+                PairedHostRoute unchanged = requireOwnedRoute(database, hostId, routeId);
+                database.setTransactionSuccessful();
+                return unchanged;
+            }
             if (updatedRows != 1) {
-                throw new IllegalStateException("Host Route READY update lost its stable Route ID");
+                throw new IllegalStateException("Duplicate stable Host Route IDs");
             }
             PairedHostRoute updated = requireOwnedRoute(database, hostId, routeId);
             database.setTransactionSuccessful();
@@ -486,18 +723,36 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
      *
      * @param hostId Exact 16-byte cryptographic Host ID.
      * @param routeId Stable positive local Route ID.
+     * @param expectedEditRevision Positive revision from the caller's authoritative snapshot.
      * @return Whether the Route existed and was deleted.
+     * @throws StaleRouteRevisionException If another edit committed first.
      */
-    public synchronized boolean deleteRoute(byte[] hostId, long routeId) {
+    public synchronized boolean deleteRoute(
+            byte[] hostId,
+            long routeId,
+            long expectedEditRevision) {
         ClientProofTranscript.requireLength(hostId, 16, "hostId");
         requireRouteId(routeId);
+        requirePositiveRevision(expectedEditRevision, "expectedEditRevision");
         SQLiteDatabase database = getWritableDatabase();
         database.beginTransaction();
         try {
+            PairedHostRoute current = loadOwnedRouteOrNull(database, hostId, routeId);
+            if (current == null) {
+                database.setTransactionSuccessful();
+                return false;
+            }
+            requireExpectedEditRevision(current, expectedEditRevision);
             int deletedRows = database.delete(
                     ROUTES_TABLE,
-                    routeSelection(),
-                    routeSelectionArguments(hostId, routeId));
+                    routeEditRevisionSelection(),
+                    routeEditRevisionSelectionArguments(
+                            hostId,
+                            routeId,
+                            expectedEditRevision));
+            if (deletedRows == 0) {
+                throw new StaleRouteRevisionException();
+            }
             if (deletedRows > 1) {
                 throw new IllegalStateException("Duplicate stable Host Route IDs");
             }
@@ -647,11 +902,18 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
                         SOURCE + " INTEGER NOT NULL CHECK(" + SOURCE + " IN (1,2,3))," +
                         LAST_READY_AT + " INTEGER CHECK(" + LAST_READY_AT + " IS NULL OR " +
                         LAST_READY_AT + ">=0)," +
+                        READY_SEQUENCE + " INTEGER CHECK(" + READY_SEQUENCE + " IS NULL OR " +
+                        READY_SEQUENCE + ">0)," +
+                        COORDINATE_GENERATION + " INTEGER NOT NULL DEFAULT 1 CHECK(" +
+                        COORDINATE_GENERATION + ">0)," +
+                        EDIT_REVISION + " INTEGER NOT NULL DEFAULT 1 CHECK(" +
+                        EDIT_REVISION + ">0)," +
                         "UNIQUE(" + HOST_ID + "," + ROUTE_HOST + "," + QUIC_PORT + ")" +
                         ")");
         database.execSQL(
                 "CREATE INDEX " + ROUTE_HOST_INDEX + " ON " + ROUTES_TABLE + "(" + HOST_ID +
                         "," + PRIORITY + "," + ROUTE_ID + ")");
+        createReadySequenceIndex(database);
         database.execSQL(
                 "CREATE TRIGGER " + ROUTE_LIMIT_TRIGGER + " BEFORE INSERT ON " + ROUTES_TABLE +
                         " WHEN (SELECT count(*) FROM " + ROUTES_TABLE + " WHERE " + HOST_ID +
@@ -700,8 +962,7 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
                         true,
                         0,
                         null,
-                        HostRouteSource.MIGRATED,
-                        null);
+                        HostRouteSource.MIGRATED);
                 long routeId = database.insertOrThrow(ROUTES_TABLE, null, values);
                 if (routeId <= 0) {
                     throw new IllegalStateException("Failed to migrate a legacy Host Route");
@@ -711,6 +972,85 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
             throw new IllegalStateException("Malformed legacy Host Route", failure);
         }
         database.execSQL("DROP TABLE " + VERSION_TWO_BINDINGS_TABLE);
+    }
+
+    private static void migrateVersionThree(SQLiteDatabase database) {
+        database.execSQL(
+                "ALTER TABLE " + ROUTES_TABLE + " ADD COLUMN " + COORDINATE_GENERATION +
+                        " INTEGER NOT NULL DEFAULT 1 CHECK(" + COORDINATE_GENERATION + ">0)");
+        database.execSQL(
+                "ALTER TABLE " + ROUTES_TABLE + " ADD COLUMN " + EDIT_REVISION +
+                        " INTEGER NOT NULL DEFAULT 1 CHECK(" + EDIT_REVISION + ">0)");
+        database.execSQL(
+                "ALTER TABLE " + ROUTES_TABLE + " ADD COLUMN " + READY_SEQUENCE +
+                        " INTEGER CHECK(" + READY_SEQUENCE + " IS NULL OR " +
+                        READY_SEQUENCE + ">0)");
+
+        ArrayList<ReadySequenceMigration> migrations = new ArrayList<>();
+        try {
+            byte[] previousHostId = null;
+            long nextSequence = 0;
+            try (Cursor cursor = database.query(
+                    ROUTES_TABLE,
+                    new String[]{HOST_ID, ROUTE_ID},
+                    LAST_READY_AT + " IS NOT NULL",
+                    null,
+                    null,
+                    null,
+                    "hex(" + HOST_ID + ") ASC," + LAST_READY_AT + " ASC," +
+                            ROUTE_ID + " ASC")) {
+                while (cursor.moveToNext()) {
+                    byte[] hostId = cursor.getBlob(0);
+                    try {
+                        if (previousHostId == null ||
+                                !MessageDigest.isEqual(previousHostId, hostId)) {
+                            if (previousHostId != null) {
+                                java.util.Arrays.fill(previousHostId, (byte) 0);
+                            }
+                            previousHostId = hostId.clone();
+                            nextSequence = 1;
+                        } else {
+                            nextSequence = incrementPositive(nextSequence, READY_SEQUENCE);
+                        }
+                        migrations.add(new ReadySequenceMigration(
+                                hostId,
+                                cursor.getLong(1),
+                                nextSequence));
+                    } finally {
+                        java.util.Arrays.fill(hostId, (byte) 0);
+                    }
+                }
+            } finally {
+                if (previousHostId != null) {
+                    java.util.Arrays.fill(previousHostId, (byte) 0);
+                }
+            }
+
+            for (ReadySequenceMigration migration : migrations) {
+                ContentValues values = new ContentValues();
+                values.put(READY_SEQUENCE, migration.readySequence);
+                int updatedRows = database.update(
+                        ROUTES_TABLE,
+                        values,
+                        routeSelection(),
+                        routeSelectionArguments(migration.hostId, migration.routeId));
+                if (updatedRows != 1) {
+                    throw new IllegalStateException("Host Route READY migration lost a Route");
+                }
+            }
+            createReadySequenceIndex(database);
+        } finally {
+            for (ReadySequenceMigration migration : migrations) {
+                migration.clear();
+            }
+        }
+    }
+
+    private static void createReadySequenceIndex(SQLiteDatabase database) {
+        database.execSQL(
+                "CREATE UNIQUE INDEX " + ROUTE_READY_SEQUENCE_INDEX + " ON " + ROUTES_TABLE +
+                        "(" + HOST_ID + "," + READY_SEQUENCE + ") WHERE " +
+                        READY_SEQUENCE + " IS NOT NULL");
     }
 
     private static void requireMatchingHost(
@@ -808,8 +1148,7 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
                 enabled,
                 routeCount,
                 label,
-                source,
-                null);
+                source);
         long routeId = database.insertOrThrow(ROUTES_TABLE, null, values);
         if (routeId <= 0) {
             throw new IllegalStateException("Failed to persist Host Route");
@@ -904,6 +1243,17 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
             SQLiteDatabase database,
             byte[] hostId,
             long routeId) {
+        PairedHostRoute route = loadOwnedRouteOrNull(database, hostId, routeId);
+        if (route == null) {
+            throw new IllegalStateException("Route does not belong to the selected Host");
+        }
+        return route;
+    }
+
+    private static PairedHostRoute loadOwnedRouteOrNull(
+            SQLiteDatabase database,
+            byte[] hostId,
+            long routeId) {
         try (Cursor cursor = database.query(
                 ROUTES_TABLE,
                 ROUTE_COLUMNS,
@@ -913,7 +1263,7 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
                 null,
                 null)) {
             if (!cursor.moveToFirst()) {
-                throw new IllegalStateException("Route does not belong to the selected Host");
+                return null;
             }
             if (!cursor.isLast()) {
                 throw new IllegalStateException("Duplicate stable Host Route IDs");
@@ -930,6 +1280,21 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
                 throw new IllegalStateException("Failed to count the Host Route Set");
             }
             return cursor.getInt(0);
+        }
+    }
+
+    private static long nextReadySequence(SQLiteDatabase database, byte[] hostId) {
+        try (Cursor cursor = database.rawQuery(
+                "SELECT max(" + READY_SEQUENCE + ") FROM " + ROUTES_TABLE +
+                        " WHERE hex(" + HOST_ID + ")=?",
+                new String[]{toHex(hostId)})) {
+            if (!cursor.moveToFirst() || !cursor.isLast()) {
+                throw new IllegalStateException("Failed to allocate Host Route READY sequence");
+            }
+            if (cursor.isNull(0)) {
+                return 1;
+            }
+            return incrementPositive(cursor.getLong(0), READY_SEQUENCE);
         }
     }
 
@@ -992,10 +1357,17 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
                     cursor.getInt(offset + 6),
                     cursor.isNull(offset + 7) ? null : cursor.getString(offset + 7),
                     HostRouteSource.fromStorageValue(cursor.getInt(offset + 8)),
-                    cursor.isNull(offset + 9) ? null : cursor.getLong(offset + 9));
+                    cursor.isNull(offset + 9) ? null : cursor.getLong(offset + 9),
+                    cursor.isNull(offset + 10) ? null : cursor.getLong(offset + 10),
+                    cursor.getLong(offset + 11),
+                    cursor.getLong(offset + 12));
             if (route.getLocatorKind() != storedKind ||
                     !route.getRouteHost().equals(storedRoute)) {
                 throw new IllegalStateException("Stored Host Route is not canonical and typed");
+            }
+            if ((route.getLastReadyAtEpochMillis() == null) !=
+                    (route.getReadySequence() == null)) {
+                throw new IllegalStateException("Stored Host Route READY history is incomplete");
             }
             return route;
         } catch (IllegalArgumentException failure) {
@@ -1028,8 +1400,7 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
             boolean enabled,
             int priority,
             String label,
-            HostRouteSource source,
-            Long lastReadyAtEpochMillis) {
+            HostRouteSource source) {
         ContentValues values = new ContentValues();
         values.put(HOST_ID, hostId);
         values.put(LOCATOR_KIND, locator.getKind().getStorageValue());
@@ -1043,17 +1414,37 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
             values.put(LABEL, label);
         }
         values.put(SOURCE, source.getStorageValue());
-        if (lastReadyAtEpochMillis == null) {
-            values.putNull(LAST_READY_AT);
-        } else {
-            values.put(LAST_READY_AT, lastReadyAtEpochMillis);
-        }
+        values.putNull(LAST_READY_AT);
+        values.putNull(READY_SEQUENCE);
+        values.put(COORDINATE_GENERATION, 1);
+        values.put(EDIT_REVISION, 1);
         return values;
+    }
+
+    private static long incrementPositive(long current, String fieldName) {
+        if (current <= 0 || current == Long.MAX_VALUE) {
+            throw new IllegalStateException(fieldName + " exhausted");
+        }
+        return current + 1;
     }
 
     private static void requireRouteId(long routeId) {
         if (routeId <= 0) {
             throw new IllegalArgumentException("routeId must be positive");
+        }
+    }
+
+    private static void requirePositiveRevision(long revision, String fieldName) {
+        if (revision <= 0) {
+            throw new IllegalArgumentException(fieldName + " must be positive");
+        }
+    }
+
+    private static void requireExpectedEditRevision(
+            PairedHostRoute route,
+            long expectedEditRevision) {
+        if (route.getEditRevision() != expectedEditRevision) {
+            throw new StaleRouteRevisionException();
         }
     }
 
@@ -1063,6 +1454,41 @@ public final class HostSecurityStore extends SQLiteOpenHelper {
 
     private static String[] routeSelectionArguments(byte[] hostId, long routeId) {
         return new String[]{toHex(hostId), Long.toString(routeId)};
+    }
+
+    private static String routeEditRevisionSelection() {
+        return routeSelection() + " AND " + EDIT_REVISION + "=?";
+    }
+
+    private static String[] routeEditRevisionSelectionArguments(
+            byte[] hostId,
+            long routeId,
+            long expectedEditRevision) {
+        return new String[]{
+                toHex(hostId),
+                Long.toString(routeId),
+                Long.toString(expectedEditRevision)
+        };
+    }
+
+    private static String routeReadySelection() {
+        return routeSelection() + " AND " + COORDINATE_GENERATION + "=? AND " +
+                ROUTE_HOST + "=? AND " + QUIC_PORT + "=?";
+    }
+
+    private static String[] routeReadySelectionArguments(
+            byte[] hostId,
+            long routeId,
+            long coordinateGeneration,
+            String routeHost,
+            int quicPort) {
+        return new String[]{
+                toHex(hostId),
+                Long.toString(routeId),
+                Long.toString(coordinateGeneration),
+                routeHost,
+                Integer.toString(quicPort)
+        };
     }
 
     private static String joinedColumns(String qualifier, String[] columns) {

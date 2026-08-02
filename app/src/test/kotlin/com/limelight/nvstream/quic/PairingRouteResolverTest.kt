@@ -77,11 +77,11 @@ class PairingRouteResolverTest {
             "::ffff:c000:280",
             PairingRouteResolver.validateHost("::ffff:192.0.2.128"),
         )
-        assertEquals("::", PairingRouteResolver.validateHost("::"))
     }
 
     /**
-     * Verifies whitespace, controls, ambiguous IPv4, zones, bad DNS, and bad IPv6 fail closed.
+     * Verifies whitespace, controls, ambiguous or non-unicast literals, zones, bad DNS, and bad
+     * IPv6 fail closed.
      */
     @Test
     fun rejectsUnsafeOrAmbiguousRoutes() {
@@ -107,6 +107,7 @@ class PairingRouteResolverTest {
                 "1:2:3:4:5:6:7",
                 "1:2:3:4:5:6:7:8:9",
                 "192.0.2.1::",
+                "::",
                 "fe80::1",
                 "febf:ffff::1",
                 "fe80::1%wlan0",

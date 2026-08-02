@@ -97,14 +97,20 @@ internal class ScheduledRouteRaceScheduler :
  *
  * @param retainedHostId Independently owned exact Host ID transferred to and cleared by this task.
  * @param routeId Stable local Route ID.
+ * @param coordinateGeneration Positive coordinate generation captured by the Route Attempt.
+ * @param routeHost Exact canonical locator used by the authenticated attempt.
+ * @param quicPort UDP port used by the authenticated attempt.
  * @param readyAtEpochMillis Nonnegative wall-clock observation time.
  * @param writer Synchronous durable writer invoked only on the history thread.
  */
 internal class RouteReadyWriteTask(
     private val retainedHostId: ByteArray,
     private val routeId: Long,
+    private val coordinateGeneration: Long,
+    private val routeHost: String,
+    private val quicPort: Int,
     private val readyAtEpochMillis: Long,
-    private val writer: (ByteArray, Long, Long) -> Unit,
+    private val writer: (ByteArray, Long, Long, String, Int, Long) -> Unit,
 ) : Runnable {
     private val claimed = AtomicBoolean(false)
 
@@ -114,7 +120,14 @@ internal class RouteReadyWriteTask(
             return
         }
         try {
-            writer(retainedHostId, routeId, readyAtEpochMillis)
+            writer(
+                retainedHostId,
+                routeId,
+                coordinateGeneration,
+                routeHost,
+                quicPort,
+                readyAtEpochMillis,
+            )
         } catch (failure: Throwable) {
             if (isRouteRaceFatal(failure)) {
                 throw failure
@@ -157,7 +170,7 @@ internal class RouteReadyWriteTask(
  * @param maximumQueuedWrites Maximum accepted writes waiting behind the active writer.
  */
 internal class AsynchronousRouteReadyRecorder(
-    private val writer: (ByteArray, Long, Long) -> Unit,
+    private val writer: (ByteArray, Long, Long, String, Int, Long) -> Unit,
     private val gracefulDrainTimeoutMillis: Long = DEFAULT_GRACEFUL_DRAIN_TIMEOUT_MILLIS,
     private val forcedTerminationTimeoutMillis: Long = DEFAULT_FORCED_TERMINATION_TIMEOUT_MILLIS,
     maximumQueuedWrites: Int = DEFAULT_MAXIMUM_QUEUED_WRITES,
@@ -196,17 +209,36 @@ internal class AsynchronousRouteReadyRecorder(
      *
      * @param hostId Exact 16-byte Host ID.
      * @param routeId Stable local Route ID.
+     * @param coordinateGeneration Positive generation captured by the Route Attempt.
+     * @param routeHost Exact canonical locator used by the authenticated attempt.
+     * @param quicPort UDP port used by the authenticated attempt.
      * @param readyAtEpochMillis Nonnegative wall-clock time.
      */
     fun record(
         hostId: ByteArray,
         routeId: Long,
+        coordinateGeneration: Long,
+        routeHost: String,
+        quicPort: Int,
         readyAtEpochMillis: Long,
     ) {
         ClientProofTranscript.requireLength(hostId, 16, "hostId")
         require(routeId > 0) { "routeId must be positive" }
+        require(coordinateGeneration > 0) { "coordinateGeneration must be positive" }
+        val canonicalRouteHost = HostRouteLocator.parse(routeHost).value
+        require(canonicalRouteHost == routeHost) { "routeHost must be canonical" }
+        require(quicPort in 1..65_535) { "quicPort must be between 1 and 65535" }
         require(readyAtEpochMillis >= 0) { "readyAtEpochMillis must be nonnegative" }
-        val task = RouteReadyWriteTask(hostId.clone(), routeId, readyAtEpochMillis, writer)
+        val task =
+            RouteReadyWriteTask(
+                hostId.clone(),
+                routeId,
+                coordinateGeneration,
+                canonicalRouteHost,
+                quicPort,
+                readyAtEpochMillis,
+                writer,
+            )
         try {
             executor.execute(task)
         } catch (failure: Throwable) {
@@ -284,15 +316,22 @@ internal interface PairedHostRouteDirectory {
     fun loadRoutes(hostId: ByteArray): List<PairedHostRoute>
 
     /**
-     * Record one fully authenticated READY observation.
+     * Record one fully authenticated READY observation only if the durable Route still has the
+     * exact coordinates attempted by the winner.
      *
      * @param hostId Exact 16-byte Host ID. The implementation must not retain this array.
      * @param routeId Stable local Route ID.
+     * @param coordinateGeneration Positive generation captured by the Route Attempt.
+     * @param routeHost Exact canonical locator used by the authenticated attempt.
+     * @param quicPort UDP port used by the authenticated attempt.
      * @param readyAtEpochMillis Nonnegative wall-clock observation time.
      */
     fun recordRouteReady(
         hostId: ByteArray,
         routeId: Long,
+        coordinateGeneration: Long,
+        routeHost: String,
+        quicPort: Int,
         readyAtEpochMillis: Long,
     )
 }
@@ -325,7 +364,7 @@ internal class RouteRacingStreamingSessionActor(
     softwareVersionUtf8: ByteArray,
     private val actorFactory: StreamingSessionActorFactory,
     private val scheduler: RouteRaceScheduler,
-    private val readyRecorder: (ByteArray, Long, Long) -> Unit,
+    private val readyRecorder: (ByteArray, Long, Long, String, Int, Long) -> Unit,
     private val wallClockEpochMillis: () -> Long,
     private val listener: StreamingConnectionListener,
 ) : StreamingSessionActor {
@@ -560,9 +599,7 @@ internal class RouteRacingStreamingSessionActor(
                 actor.start()
             } catch (failure: Throwable) {
                 if (isRouteRaceFatal(failure)) {
-                    removeAttempt(attempt)
-                    closeActorQuietly(actor)
-                    throw failure
+                    abortFatalStart(failure)
                 }
                 false
             }
@@ -587,12 +624,40 @@ internal class RouteRacingStreamingSessionActor(
      * @throws VirtualMachineError Always rethrows a supplied VM failure.
      * @throws ThreadDeath Always rethrows a supplied thread-termination request.
      */
-    private fun abortFatalConstruction(failure: Throwable): Nothing {
+    private fun abortFatalConstruction(failure: Throwable): Nothing = abortFatalRace(failure, releaseLaunchReservation = true)
+
+    /**
+     * Fail the complete Host race when a registered Route actor cannot start safely.
+     *
+     * <p>The actor is already present in [active], so fatal cleanup closes it together with every
+     * other attempt. This prevents a fatal failure thrown on the scheduler thread from being
+     * retained only by its `Future` while the outer runtime remains permanently reserved.
+     *
+     * @param failure Fatal VM failure to preserve and rethrow.
+     * @throws VirtualMachineError Always rethrows a supplied VM failure.
+     * @throws ThreadDeath Always rethrows a supplied thread-termination request.
+     */
+    private fun abortFatalStart(failure: Throwable): Nothing = abortFatalRace(failure, releaseLaunchReservation = false)
+
+    /**
+     * Atomically terminate a Route race after a fatal lower-level lifecycle failure.
+     *
+     * @param failure Fatal VM failure to preserve and rethrow.
+     * @param releaseLaunchReservation Whether construction failed before actor registration.
+     * @throws VirtualMachineError Always rethrows a supplied VM failure.
+     * @throws ThreadDeath Always rethrows a supplied thread-termination request.
+     */
+    private fun abortFatalRace(
+        failure: Throwable,
+        releaseLaunchReservation: Boolean,
+    ): Nothing {
         val cleanup =
             synchronized(this) {
-                launchingAttempts -= 1
-                check(launchingAttempts >= 0) {
-                    "Route construction completed without a reserved launch slot"
+                if (releaseLaunchReservation) {
+                    launchingAttempts -= 1
+                    check(launchingAttempts >= 0) {
+                        "Route construction completed without a reserved launch slot"
+                    }
                 }
                 if (state == State.TERMINAL) {
                     null
@@ -739,7 +804,7 @@ internal class RouteRacingStreamingSessionActor(
         selection.second.forEach(::closeActorQuietly)
         try {
             listener.onEvent(event)
-            recordReadyBestEffort(selection.third, attempt.route.routeId)
+            recordReadyBestEffort(selection.third, attempt.route)
         } finally {
             Arrays.fill(selection.third, 0.toByte())
         }
@@ -833,12 +898,19 @@ internal class RouteRacingStreamingSessionActor(
     /** Record only an already-published authenticated READY result. */
     private fun recordReadyBestEffort(
         hostId: ByteArray,
-        routeId: Long,
+        route: PairedHostRoute,
     ) {
         try {
             val now = wallClockEpochMillis()
             if (now >= 0) {
-                readyRecorder(hostId, routeId, now)
+                readyRecorder(
+                    hostId,
+                    route.routeId,
+                    route.coordinateGeneration,
+                    route.routeHost,
+                    route.quicPort,
+                    now,
+                )
             }
         } catch (failure: Throwable) {
             if (isRouteRaceFatal(failure)) {
@@ -853,19 +925,13 @@ internal class RouteRacingStreamingSessionActor(
             if (state == State.READY) winner?.actor else null
         }
 
-    /** Remove an attempt after a fatal synchronous actor failure. */
-    private fun removeAttempt(attempt: Attempt) {
-        synchronized(this) {
-            active.remove(attempt.route.routeId)
-        }
-    }
-
     private companion object {
         const val ROUTE_STAGGER_MILLIS = 150L
         const val MAXIMUM_CONCURRENT_ATTEMPTS = 2
 
         /**
-         * Move the most recently READY Route to the front, preserving durable priority elsewhere.
+         * Move the highest Host-local READY sequence to the front, preserving priority elsewhere.
+         * Wall-clock epoch is presentation-only and never affects Route selection.
          */
         fun validateAndOrderRoutes(
             routes: List<PairedHostRoute>,
@@ -878,6 +944,10 @@ internal class RouteRacingStreamingSessionActor(
             }
             require(routes.map { it.routeId }.toSet().size == routes.size) {
                 "Route Set contains duplicate stable Route IDs"
+            }
+            val readySequences = routes.mapNotNull { it.readySequence }
+            require(readySequences.toSet().size == readySequences.size) {
+                "Route Set contains duplicate Host-local READY sequences"
             }
             require(capabilityBits and StreamingAdmissionResponse.CAPABILITY_MASK.inv() == 0L) {
                 "capabilityBits contains undefined protocol-v1 bits"
@@ -901,8 +971,8 @@ internal class RouteRacingStreamingSessionActor(
             val enabled = routes.filter { it.enabled }
             require(enabled.isNotEmpty()) { "At least one enabled Route is required" }
             val stable = enabled.sortedWith(compareBy<PairedHostRoute> { it.priority }.thenBy { it.routeId })
-            val latestReadyAt = stable.mapNotNull { it.lastReadyAtEpochMillis }.maxOrNull()
-            val recent = latestReadyAt?.let { latest -> stable.first { it.lastReadyAtEpochMillis == latest } }
+            val latestReadySequence = stable.mapNotNull { it.readySequence }.maxOrNull()
+            val recent = latestReadySequence?.let { latest -> stable.first { it.readySequence == latest } }
             return if (recent == null) stable else listOf(recent) + stable.filter { it !== recent }
         }
     }

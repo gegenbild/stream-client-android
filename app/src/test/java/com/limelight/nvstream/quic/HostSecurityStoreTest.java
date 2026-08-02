@@ -95,6 +95,9 @@ public class HostSecurityStoreTest {
         assertNull(route.getLabel());
         assertEquals(HostRouteSource.PAIRING, route.getSource());
         assertNull(route.getLastReadyAtEpochMillis());
+        assertNull(route.getReadySequence());
+        assertEquals(1L, route.getCoordinateGeneration());
+        assertEquals(1L, route.getEditRevision());
         assertThrows(UnsupportedOperationException.class, () -> routes.add(route));
 
         assertNull(store.loadByHostId(new byte[16]));
@@ -210,6 +213,7 @@ public class HostSecurityStoreTest {
         PairedHostRoute updatedIpv6 = store.updateRoute(
                 binding.getHostId(),
                 ipv6.getRouteId(),
+                ipv6.getEditRevision(),
                 "2001:db8::10",
                 63000,
                 false,
@@ -222,7 +226,12 @@ public class HostSecurityStoreTest {
         assertEquals("Backup IPv6", updatedIpv6.getLabel());
 
         PairedHostRoute ready = store.recordRouteReady(
-                binding.getHostId(), configuredPort.getRouteId(), 123456789L);
+                binding.getHostId(),
+                configuredPort.getRouteId(),
+                configuredPort.getCoordinateGeneration(),
+                configuredPort.getRouteHost(),
+                configuredPort.getQuicPort(),
+                123456789L);
         assertEquals(123456789L, ready.getLastReadyAtEpochMillis().longValue());
         List<PairedHostRoute> reordered = store.reorderRoutes(
                 binding.getHostId(),
@@ -243,13 +252,373 @@ public class HostSecurityStoreTest {
         assertEquals(123456789L, restarted.get(0).getLastReadyAtEpochMillis().longValue());
         assertEquals(62000, restarted.get(2).getQuicPort());
 
-        assertTrue(store.deleteRoute(binding.getHostId(), restarted.get(1).getRouteId()));
-        assertFalse(store.deleteRoute(binding.getHostId(), restarted.get(1).getRouteId()));
+        PairedHostRoute deleted = restarted.get(1);
+        assertTrue(store.deleteRoute(
+                binding.getHostId(), deleted.getRouteId(), deleted.getEditRevision()));
+        assertFalse(store.deleteRoute(
+                binding.getHostId(), deleted.getRouteId(), deleted.getEditRevision()));
         List<PairedHostRoute> compacted = store.loadRoutesByHostId(binding.getHostId());
         assertEquals(2, compacted.size());
         assertEquals(0, compacted.get(0).getPriority());
         assertEquals(1, compacted.get(1).getPriority());
         assertTrue(binding.contentEquals(store.loadByHostId(binding.getHostId())));
+    }
+
+    /**
+     * Verifies revisions reject ABA READY races while presentation edits preserve READY history.
+     */
+    @Test
+    public void coordinateUpdatesInvalidateOnlyMatchingReadyHistory() {
+        HostSecurityBinding binding = binding(
+                25,
+                "alias-twenty-five",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        store.activatePairing(binding, endpoint(binding, "ready.example", 47989));
+        PairedHostRoute route = store.loadRoutesByHostId(binding.getHostId()).get(0);
+        long originalGeneration = route.getCoordinateGeneration();
+        route = store.recordRouteReady(
+                binding.getHostId(),
+                route.getRouteId(),
+                originalGeneration,
+                route.getRouteHost(),
+                route.getQuicPort(),
+                111L);
+        assertEquals(1L, route.getReadySequence().longValue());
+        assertEquals(1L, route.getEditRevision());
+
+        route = store.updateRoute(
+                binding.getHostId(),
+                route.getRouteId(),
+                route.getEditRevision(),
+                "READY.EXAMPLE",
+                route.getQuicPort(),
+                false,
+                "Renamed");
+        assertEquals(111L, route.getLastReadyAtEpochMillis().longValue());
+        assertEquals(1L, route.getReadySequence().longValue());
+        assertEquals(originalGeneration, route.getCoordinateGeneration());
+        assertEquals(2L, route.getEditRevision());
+        assertEquals(HostRouteSource.PAIRING, route.getSource());
+
+        PairedHostRoute moved = store.updateRoute(
+                binding.getHostId(),
+                route.getRouteId(),
+                route.getEditRevision(),
+                "new.example",
+                route.getQuicPort(),
+                route.getEnabled(),
+                route.getLabel());
+        assertNull(moved.getLastReadyAtEpochMillis());
+        assertNull(moved.getReadySequence());
+        assertEquals(originalGeneration + 1, moved.getCoordinateGeneration());
+        assertEquals(3L, moved.getEditRevision());
+        assertEquals(HostRouteSource.MANUAL, moved.getSource());
+
+        PairedHostRoute returned = store.updateRoute(
+                binding.getHostId(),
+                moved.getRouteId(),
+                moved.getEditRevision(),
+                route.getRouteHost(),
+                route.getQuicPort(),
+                moved.getEnabled(),
+                moved.getLabel());
+        assertEquals(originalGeneration + 2, returned.getCoordinateGeneration());
+        assertEquals(4L, returned.getEditRevision());
+        assertNull(returned.getReadySequence());
+
+        PairedHostRoute staleAddressReady = store.recordRouteReady(
+                binding.getHostId(),
+                returned.getRouteId(),
+                originalGeneration,
+                route.getRouteHost(),
+                route.getQuicPort(),
+                222L);
+        assertNull(staleAddressReady.getLastReadyAtEpochMillis());
+
+        PairedHostRoute readyOnReturnedAddress = store.recordRouteReady(
+                binding.getHostId(),
+                returned.getRouteId(),
+                returned.getCoordinateGeneration(),
+                returned.getRouteHost(),
+                returned.getQuicPort(),
+                333L);
+        assertEquals(333L, readyOnReturnedAddress.getLastReadyAtEpochMillis().longValue());
+        assertEquals(1L, readyOnReturnedAddress.getReadySequence().longValue());
+        PairedHostRoute movedPort = store.updateRoute(
+                binding.getHostId(),
+                readyOnReturnedAddress.getRouteId(),
+                readyOnReturnedAddress.getEditRevision(),
+                readyOnReturnedAddress.getRouteHost(),
+                48000,
+                true,
+                null);
+        assertNull(movedPort.getLastReadyAtEpochMillis());
+        assertNull(movedPort.getReadySequence());
+        assertEquals(originalGeneration + 3, movedPort.getCoordinateGeneration());
+        assertEquals(HostRouteSource.MANUAL, movedPort.getSource());
+        PairedHostRoute stalePortReady = store.recordRouteReady(
+                binding.getHostId(),
+                movedPort.getRouteId(),
+                readyOnReturnedAddress.getCoordinateGeneration(),
+                movedPort.getRouteHost(),
+                readyOnReturnedAddress.getQuicPort(),
+                444L);
+        assertNull(stalePortReady.getLastReadyAtEpochMillis());
+        assertNull(
+                store.loadRoutesByHostId(binding.getHostId()).get(0)
+                        .getLastReadyAtEpochMillis());
+    }
+
+    /**
+     * Verifies edit compare-and-set rejects stale windows without overwriting newer fields.
+     */
+    @Test
+    public void routeEditRevisionRejectsStaleMutationsAndSkipsNoOps() {
+        HostSecurityBinding binding = binding(
+                26,
+                "alias-twenty-six",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        store.activatePairing(binding, endpoint(binding, "revision.example", 47989));
+        PairedHostRoute original = store.loadRoutesByHostId(binding.getHostId()).get(0);
+
+        PairedHostRoute edited = store.updateRoute(
+                binding.getHostId(),
+                original.getRouteId(),
+                original.getEditRevision(),
+                original.getRouteHost(),
+                original.getQuicPort(),
+                original.getEnabled(),
+                "Concurrent label");
+        assertEquals(2L, edited.getEditRevision());
+        assertEquals(original.getCoordinateGeneration(), edited.getCoordinateGeneration());
+
+        assertThrows(HostSecurityStore.StaleRouteRevisionException.class, () ->
+                store.updateRoute(
+                        binding.getHostId(),
+                        original.getRouteId(),
+                        original.getEditRevision(),
+                        "stale.example",
+                        48000,
+                        false,
+                        "Stale overwrite"));
+        assertThrows(HostSecurityStore.StaleRouteRevisionException.class, () ->
+                store.setRouteEnabled(
+                        binding.getHostId(),
+                        original.getRouteId(),
+                        original.getEditRevision(),
+                        false));
+        assertThrows(HostSecurityStore.StaleRouteRevisionException.class, () ->
+                store.deleteRoute(
+                        binding.getHostId(),
+                        original.getRouteId(),
+                        original.getEditRevision()));
+
+        PairedHostRoute unchanged = store.loadRoutesByHostId(binding.getHostId()).get(0);
+        assertEquals("revision.example", unchanged.getRouteHost());
+        assertEquals("Concurrent label", unchanged.getLabel());
+        assertTrue(unchanged.getEnabled());
+        assertEquals(2L, unchanged.getEditRevision());
+
+        PairedHostRoute fullNoOp = store.updateRoute(
+                binding.getHostId(),
+                unchanged.getRouteId(),
+                unchanged.getEditRevision(),
+                unchanged.getRouteHost(),
+                unchanged.getQuicPort(),
+                unchanged.getEnabled(),
+                unchanged.getLabel());
+        assertEquals(unchanged.getEditRevision(), fullNoOp.getEditRevision());
+        PairedHostRoute enabledNoOp = store.setRouteEnabled(
+                binding.getHostId(),
+                fullNoOp.getRouteId(),
+                fullNoOp.getEditRevision(),
+                fullNoOp.getEnabled());
+        assertEquals(fullNoOp.getEditRevision(), enabledNoOp.getEditRevision());
+
+        PairedHostRoute disabled = store.setRouteEnabled(
+                binding.getHostId(),
+                enabledNoOp.getRouteId(),
+                enabledNoOp.getEditRevision(),
+                false);
+        assertFalse(disabled.getEnabled());
+        assertEquals(3L, disabled.getEditRevision());
+        assertEquals(enabledNoOp.getCoordinateGeneration(), disabled.getCoordinateGeneration());
+        assertEquals("Concurrent label", disabled.getLabel());
+    }
+
+    /**
+     * Verifies per-Host READY ordering is independent from wall-clock rollback.
+     */
+    @Test
+    public void readySequenceAdvancesWhenWallClockMovesBackward() {
+        HostSecurityBinding binding = binding(
+                27,
+                "alias-twenty-seven",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        store.activatePairing(binding, endpoint(binding, "first-ready.example", 47989));
+        PairedHostRoute second = store.addRoute(
+                binding.getHostId(),
+                "second-ready.example",
+                47990,
+                true,
+                null,
+                HostRouteSource.MANUAL);
+        PairedHostRoute first = store.loadRoutesByHostId(binding.getHostId()).get(0);
+
+        first = store.recordRouteReady(
+                binding.getHostId(),
+                first.getRouteId(),
+                first.getCoordinateGeneration(),
+                first.getRouteHost(),
+                first.getQuicPort(),
+                1_000L);
+        second = store.recordRouteReady(
+                binding.getHostId(),
+                second.getRouteId(),
+                second.getCoordinateGeneration(),
+                second.getRouteHost(),
+                second.getQuicPort(),
+                500L);
+        first = store.recordRouteReady(
+                binding.getHostId(),
+                first.getRouteId(),
+                first.getCoordinateGeneration(),
+                first.getRouteHost(),
+                first.getQuicPort(),
+                100L);
+
+        assertEquals(3L, first.getReadySequence().longValue());
+        assertEquals(100L, first.getLastReadyAtEpochMillis().longValue());
+        assertEquals(2L, second.getReadySequence().longValue());
+        assertEquals(500L, second.getLastReadyAtEpochMillis().longValue());
+        assertEquals(1L, first.getEditRevision());
+        assertEquals(1L, second.getEditRevision());
+    }
+
+    /**
+     * Verifies positive revision and Host-local READY sequence invariants at the schema boundary.
+     */
+    @Test
+    public void schemaRejectsInvalidRevisionsAndReadySequences() {
+        HostSecurityBinding firstBinding = binding(
+                28,
+                "alias-twenty-eight",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        HostSecurityBinding secondBinding = binding(
+                29,
+                "alias-twenty-nine",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        store.activatePairing(firstBinding, endpoint(firstBinding, "schema-one.example", 47989));
+        PairedHostRoute first = store.loadRoutesByHostId(firstBinding.getHostId()).get(0);
+        PairedHostRoute second = store.addRoute(
+                firstBinding.getHostId(),
+                "schema-two.example",
+                47990,
+                true,
+                null,
+                HostRouteSource.MANUAL);
+        store.activatePairing(secondBinding, endpoint(secondBinding, "schema-three.example", 47991));
+        PairedHostRoute third = store.loadRoutesByHostId(secondBinding.getHostId()).get(0);
+        first = recordReady(firstBinding, first, 10L);
+        second = recordReady(firstBinding, second, 20L);
+        third = recordReady(secondBinding, third, 30L);
+
+        SQLiteDatabase database = store.getWritableDatabase();
+        long firstRouteId = first.getRouteId();
+        long secondRouteId = second.getRouteId();
+        assertThrows(RuntimeException.class, () -> database.execSQL(
+                "UPDATE HostRoutes SET CoordinateGeneration=0 WHERE RouteId=" + firstRouteId));
+        assertThrows(RuntimeException.class, () -> database.execSQL(
+                "UPDATE HostRoutes SET EditRevision=0 WHERE RouteId=" + firstRouteId));
+        assertThrows(RuntimeException.class, () -> database.execSQL(
+                "UPDATE HostRoutes SET ReadySequence=0 WHERE RouteId=" + firstRouteId));
+        assertThrows(RuntimeException.class, () -> database.execSQL(
+                "UPDATE HostRoutes SET ReadySequence=1 WHERE RouteId=" + secondRouteId));
+        assertEquals(1L, third.getReadySequence().longValue());
+
+        database.execSQL(
+                "UPDATE HostRoutes SET LastReadyAtEpochMillis=NULL WHERE RouteId=" + firstRouteId);
+        assertThrows(
+                IllegalStateException.class,
+                () -> store.loadRoutesByHostId(firstBinding.getHostId()));
+        database.execSQL(
+                "UPDATE HostRoutes SET LastReadyAtEpochMillis=10 WHERE RouteId=" + firstRouteId);
+        database.execSQL(
+                "UPDATE HostRoutes SET ReadySequence=NULL WHERE RouteId=" + firstRouteId);
+        assertThrows(
+                IllegalStateException.class,
+                () -> store.loadRoutesByHostId(firstBinding.getHostId()));
+    }
+
+    /**
+     * Verifies revision, coordinate generation, and READY sequence exhaustion fail closed.
+     */
+    @Test
+    public void failsClosedWhenRouteCountersAreExhausted() {
+        HostSecurityBinding binding = binding(
+                30,
+                "alias-thirty",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        store.activatePairing(binding, endpoint(binding, "overflow.example", 47989));
+        PairedHostRoute route = store.loadRoutesByHostId(binding.getHostId()).get(0);
+        SQLiteDatabase database = store.getWritableDatabase();
+
+        database.execSQL(
+                "UPDATE HostRoutes SET EditRevision=" + Long.MAX_VALUE +
+                        " WHERE RouteId=" + route.getRouteId());
+        assertThrows(IllegalStateException.class, () -> store.setRouteEnabled(
+                binding.getHostId(), route.getRouteId(), Long.MAX_VALUE, false));
+        assertTrue(store.loadRoutesByHostId(binding.getHostId()).get(0).getEnabled());
+
+        database.execSQL(
+                "UPDATE HostRoutes SET EditRevision=1,CoordinateGeneration=" + Long.MAX_VALUE +
+                        " WHERE RouteId=" + route.getRouteId());
+        assertThrows(IllegalStateException.class, () -> store.updateRoute(
+                binding.getHostId(),
+                route.getRouteId(),
+                1,
+                "moved-overflow.example",
+                47989,
+                true,
+                null));
+        PairedHostRoute generationExhausted =
+                store.loadRoutesByHostId(binding.getHostId()).get(0);
+        assertEquals(Long.MAX_VALUE, generationExhausted.getCoordinateGeneration());
+        assertEquals(1L, generationExhausted.getEditRevision());
+        assertEquals("overflow.example", generationExhausted.getRouteHost());
+
+        PairedHostRoute ready = recordReady(binding, generationExhausted, 41L);
+        database.execSQL(
+                "UPDATE HostRoutes SET ReadySequence=" + Long.MAX_VALUE +
+                        " WHERE RouteId=" + ready.getRouteId());
+        assertThrows(IllegalStateException.class, () -> store.recordRouteReady(
+                binding.getHostId(),
+                ready.getRouteId(),
+                ready.getCoordinateGeneration(),
+                ready.getRouteHost(),
+                ready.getQuicPort(),
+                42L));
+        PairedHostRoute unchanged = store.loadRoutesByHostId(binding.getHostId()).get(0);
+        assertEquals(41L, unchanged.getLastReadyAtEpochMillis().longValue());
+        assertEquals(Long.MAX_VALUE, unchanged.getReadySequence().longValue());
     }
 
     /**
@@ -275,12 +644,24 @@ public class HostSecurityStoreTest {
                 HostRouteSource.MANUAL);
 
         store.updateRoute(
-                binding.getHostId(), primary.getRouteId(), "primary.local", 47989, false, null);
+                binding.getHostId(),
+                primary.getRouteId(),
+                primary.getEditRevision(),
+                "primary.local",
+                47989,
+                false,
+                null);
         assertEquals("backup.local", store.loadEndpointByHostId(binding.getHostId()).getRouteHost());
         assertEquals(1, store.listEndpoints(10).size());
 
         store.updateRoute(
-                binding.getHostId(), backup.getRouteId(), "backup.local", 48000, false, null);
+                binding.getHostId(),
+                backup.getRouteId(),
+                backup.getEditRevision(),
+                "backup.local",
+                48000,
+                false,
+                null);
         assertNull(store.loadEndpointByHostId(binding.getHostId()));
         assertTrue(store.listEndpoints(10).isEmpty());
         assertNotNull(store.loadByHostId(binding.getHostId()));
@@ -343,6 +724,8 @@ public class HostSecurityStoreTest {
         ninth.put("Enabled", 1);
         ninth.put("Priority", 7);
         ninth.put("Source", HostRouteSource.MANUAL.getStorageValue());
+        ninth.put("CoordinateGeneration", 1);
+        ninth.put("EditRevision", 1);
         assertThrows(RuntimeException.class, () ->
                 store.getWritableDatabase().insertOrThrow("HostRoutes", null, ninth));
         assertEquals(
@@ -465,13 +848,17 @@ public class HostSecurityStoreTest {
                         true,
                         null,
                         null));
-        assertThrows(IllegalArgumentException.class, () -> store.deleteRoute(binding.getHostId(), 0));
-        assertThrows(IllegalStateException.class, () ->
-                store.updateRoute(unknownHost, routeId, "valid.local", 47989, true, null));
         assertThrows(IllegalArgumentException.class, () ->
-                store.recordRouteReady(binding.getHostId(), routeId, -1));
+                store.deleteRoute(binding.getHostId(), 0, 1));
         assertThrows(IllegalStateException.class, () ->
-                store.recordRouteReady(unknownHost, routeId, 1));
+                store.updateRoute(
+                        unknownHost, routeId, 1, "valid.local", 47989, true, null));
+        assertThrows(IllegalArgumentException.class, () ->
+                store.recordRouteReady(
+                        binding.getHostId(), routeId, 1, "valid.local", 47989, -1));
+        assertThrows(IllegalStateException.class, () ->
+                store.recordRouteReady(
+                        unknownHost, routeId, 1, "valid.local", 47989, 1));
     }
 
     /**
@@ -582,6 +969,7 @@ public class HostSecurityStoreTest {
         store.updateRoute(
                 second.getHostId(),
                 secondRoute.getRouteId(),
+                secondRoute.getEditRevision(),
                 "second.local",
                 48000,
                 false,
@@ -595,6 +983,85 @@ public class HostSecurityStoreTest {
         assertThrows(IllegalArgumentException.class, () -> store.listEndpoints(0));
         assertThrows(IllegalArgumentException.class, () ->
                 store.listEndpoints(HostSecurityStore.MAXIMUM_ENDPOINT_RESULTS + 1));
+    }
+
+    /**
+     * Verifies identity summaries retain Hosts with disabled-only or empty Route Sets.
+     */
+    @Test
+    public void listsPairedHostIdentitiesIndependentlyFromEnabledRoutes() {
+        HostSecurityBinding enabled = binding(
+                22,
+                "alias-twenty-two",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        HostSecurityBinding disabled = binding(
+                23,
+                "alias-twenty-three",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        HostSecurityBinding empty = binding(
+                24,
+                "alias-twenty-four",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        store.activatePairing(enabled, endpoint(enabled, "enabled.local", 47989));
+        store.addRoute(
+                enabled.getHostId(),
+                "backup.local",
+                48000,
+                false,
+                null,
+                HostRouteSource.MANUAL);
+        store.activatePairing(disabled, endpoint(disabled, "disabled.local", 48001));
+        PairedHostRoute disabledRoute =
+                store.loadRoutesByHostId(disabled.getHostId()).get(0);
+        store.updateRoute(
+                disabled.getHostId(),
+                disabledRoute.getRouteId(),
+                disabledRoute.getEditRevision(),
+                disabledRoute.getRouteHost(),
+                disabledRoute.getQuicPort(),
+                false,
+                null);
+        store.activatePairing(empty, endpoint(empty, "removed.local", 48002));
+        PairedHostRoute removedRoute = store.loadRoutesByHostId(empty.getHostId()).get(0);
+        assertTrue(store.deleteRoute(
+                empty.getHostId(),
+                removedRoute.getRouteId(),
+                removedRoute.getEditRevision()));
+
+        List<PairedHostSummary> hosts = store.listPairedHosts(10);
+
+        assertEquals(3, hosts.size());
+        PairedHostSummary enabledSummary = hosts.get(0);
+        assertArrayEquals(enabled.getHostId(), enabledSummary.getHostId());
+        assertEquals(2, enabledSummary.getRouteCount());
+        assertEquals(1, enabledSummary.getEnabledRouteCount());
+        assertEquals("enabled.local", enabledSummary.getRouteHost());
+        assertEquals(Integer.valueOf(47989), enabledSummary.getQuicPort());
+        PairedHostSummary disabledSummary = hosts.get(1);
+        assertArrayEquals(disabled.getHostId(), disabledSummary.getHostId());
+        assertEquals(1, disabledSummary.getRouteCount());
+        assertEquals(0, disabledSummary.getEnabledRouteCount());
+        assertNull(disabledSummary.getRouteHost());
+        assertNull(disabledSummary.getQuicPort());
+        PairedHostSummary emptySummary = hosts.get(2);
+        assertArrayEquals(empty.getHostId(), emptySummary.getHostId());
+        assertEquals(0, emptySummary.getRouteCount());
+        assertEquals(0, emptySummary.getEnabledRouteCount());
+        assertNull(emptySummary.getRouteHost());
+        assertNull(emptySummary.getQuicPort());
+        assertThrows(UnsupportedOperationException.class, () -> hosts.add(enabledSummary));
+        assertThrows(IllegalArgumentException.class, () -> store.listPairedHosts(0));
+        assertThrows(IllegalArgumentException.class, () ->
+                store.listPairedHosts(HostSecurityStore.MAXIMUM_ENDPOINT_RESULTS + 1));
     }
 
     /**
@@ -652,12 +1119,24 @@ public class HostSecurityStoreTest {
         assertTrue(migrated.getEnabled());
         assertEquals(0, migrated.getPriority());
         assertEquals(HostRouteSource.MIGRATED, migrated.getSource());
+        assertNull(migrated.getReadySequence());
+        assertEquals(1L, migrated.getCoordinateGeneration());
+        assertEquals(1L, migrated.getEditRevision());
         assertEquals(62000, store.loadEndpointByHostId(binding.getHostId()).getQuicPort());
 
         Set<String> bindingColumns = tableColumns(store.getReadableDatabase(), "HostBindings");
         assertFalse(bindingColumns.contains("RouteHost"));
         assertFalse(bindingColumns.contains("QuicPort"));
         assertTrue(tableColumns(store.getReadableDatabase(), "HostRoutes").contains("RouteId"));
+        assertEquals(
+                "1",
+                tableColumnDefault(
+                        store.getReadableDatabase(),
+                        "HostRoutes",
+                        "CoordinateGeneration"));
+        assertEquals(
+                "1",
+                tableColumnDefault(store.getReadableDatabase(), "HostRoutes", "EditRevision"));
 
         long stableRouteId = migrated.getRouteId();
         store.close();
@@ -665,6 +1144,108 @@ public class HostSecurityStoreTest {
         assertEquals(
                 stableRouteId,
                 store.loadRoutesByHostId(binding.getHostId()).get(0).getRouteId());
+    }
+
+    /**
+     * Verifies version-three READY history receives deterministic Host-local ordering.
+     */
+    @Test
+    public void migratesVersionThreeReadyHistoryByHostEpochAndRouteId() {
+        HostSecurityBinding first = binding(
+                31,
+                "alias-thirty-one",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        HostSecurityBinding second = binding(
+                32,
+                "alias-thirty-two",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        createVersionThreeDatabase(first, second, false);
+
+        List<PairedHostRoute> firstRoutes = store.loadRoutesByHostId(first.getHostId());
+        assertEquals(4, firstRoutes.size());
+        assertEquals("late-first.example", firstRoutes.get(0).getRouteHost());
+        assertEquals(3L, firstRoutes.get(0).getReadySequence().longValue());
+        assertEquals(200L, firstRoutes.get(0).getLastReadyAtEpochMillis().longValue());
+        assertEquals("tie-first.example", firstRoutes.get(1).getRouteHost());
+        assertEquals(1L, firstRoutes.get(1).getReadySequence().longValue());
+        assertEquals("tie-second.example", firstRoutes.get(2).getRouteHost());
+        assertEquals(2L, firstRoutes.get(2).getReadySequence().longValue());
+        assertNull(firstRoutes.get(3).getLastReadyAtEpochMillis());
+        assertNull(firstRoutes.get(3).getReadySequence());
+        for (PairedHostRoute route : firstRoutes) {
+            assertEquals(1L, route.getCoordinateGeneration());
+            assertEquals(1L, route.getEditRevision());
+        }
+
+        List<PairedHostRoute> secondRoutes = store.loadRoutesByHostId(second.getHostId());
+        assertEquals(2, secondRoutes.size());
+        assertEquals(1L, secondRoutes.get(0).getReadySequence().longValue());
+        assertEquals(50L, secondRoutes.get(0).getLastReadyAtEpochMillis().longValue());
+        assertNull(secondRoutes.get(1).getLastReadyAtEpochMillis());
+        assertNull(secondRoutes.get(1).getReadySequence());
+        assertEquals(4, store.getReadableDatabase().getVersion());
+        assertEquals(
+                "1",
+                tableColumnDefault(
+                        store.getReadableDatabase(),
+                        "HostRoutes",
+                        "CoordinateGeneration"));
+        assertEquals(
+                "1",
+                tableColumnDefault(store.getReadableDatabase(), "HostRoutes", "EditRevision"));
+    }
+
+    /**
+     * Verifies failure in the final version-three migration step rolls back schema and data.
+     */
+    @Test
+    public void rollsBackCompleteVersionThreeMigrationWhenReadyIndexCreationFails() {
+        HostSecurityBinding first = binding(
+                33,
+                "alias-thirty-three",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        HostSecurityBinding second = binding(
+                34,
+                "alias-thirty-four",
+                1,
+                1,
+                0,
+                HostSecurityBinding.VISIBILITY_OWNER_ONLY);
+        createVersionThreeDatabase(first, second, true);
+
+        assertThrows(RuntimeException.class, store::getWritableDatabase);
+        store.close();
+        SQLiteDatabase rolledBack = SQLiteDatabase.openDatabase(
+                context.getDatabasePath(HostSecurityStore.DATABASE_NAME).getAbsolutePath(),
+                null,
+                SQLiteDatabase.OPEN_READONLY);
+        try {
+            assertEquals(3, rolledBack.getVersion());
+            Set<String> routeColumns = tableColumns(rolledBack, "HostRoutes");
+            assertFalse(routeColumns.contains("CoordinateGeneration"));
+            assertFalse(routeColumns.contains("EditRevision"));
+            assertFalse(routeColumns.contains("ReadySequence"));
+            assertEquals(6, querySingleLong(rolledBack, "SELECT count(*) FROM HostRoutes"));
+            assertEquals(
+                    4,
+                    querySingleLong(
+                            rolledBack,
+                            "SELECT count(*) FROM HostRoutes " +
+                                    "WHERE LastReadyAtEpochMillis IS NOT NULL"));
+            assertTrue(indexExists(rolledBack, "HostRoutesReadySequence"));
+        } finally {
+            rolledBack.close();
+        }
+        store = new HostSecurityStore(context);
     }
 
     /**
@@ -733,6 +1314,132 @@ public class HostSecurityStoreTest {
         store = new HostSecurityStore(context);
     }
 
+    private PairedHostRoute recordReady(
+            HostSecurityBinding binding,
+            PairedHostRoute route,
+            long readyAtEpochMillis) {
+        return store.recordRouteReady(
+                binding.getHostId(),
+                route.getRouteId(),
+                route.getCoordinateGeneration(),
+                route.getRouteHost(),
+                route.getQuicPort(),
+                readyAtEpochMillis);
+    }
+
+    private void createVersionThreeDatabase(
+            HostSecurityBinding first,
+            HostSecurityBinding second,
+            boolean conflictingReadySequenceIndex) {
+        store.close();
+        context.deleteDatabase(HostSecurityStore.DATABASE_NAME);
+        SQLiteDatabase database = SQLiteDatabase.openOrCreateDatabase(
+                context.getDatabasePath(HostSecurityStore.DATABASE_NAME),
+                null);
+        database.execSQL(
+                "CREATE TABLE HostBindings(" +
+                        "HostId BLOB PRIMARY KEY NOT NULL CHECK(length(HostId)=16)," +
+                        "HostIdentity BLOB NOT NULL CHECK(length(HostIdentity)=32)," +
+                        "PrincipalId BLOB NOT NULL CHECK(length(PrincipalId)=16)," +
+                        "KeyAlias TEXT NOT NULL UNIQUE CHECK(length(KeyAlias)>0)," +
+                        "CredentialScheme INTEGER NOT NULL CHECK(CredentialScheme IN (1,2))," +
+                        "CredentialDigest BLOB NOT NULL UNIQUE " +
+                        "CHECK(length(CredentialDigest)=32)," +
+                        "CredentialEpoch BLOB NOT NULL CHECK(length(CredentialEpoch)=8)," +
+                        "ObservedAuthGeneration BLOB NOT NULL " +
+                        "CHECK(length(ObservedAuthGeneration)=8)," +
+                        "ObservedAcl BLOB NOT NULL CHECK(length(ObservedAcl)=8)," +
+                        "InstanceVisibility INTEGER NOT NULL " +
+                        "CHECK(InstanceVisibility IN (1,2))," +
+                        "LegacyRouteUuid TEXT UNIQUE)");
+        database.execSQL(
+                "CREATE TABLE HostRoutes(" +
+                        "RouteId INTEGER PRIMARY KEY AUTOINCREMENT," +
+                        "HostId BLOB NOT NULL CHECK(length(HostId)=16) REFERENCES " +
+                        "HostBindings(HostId) ON DELETE CASCADE," +
+                        "LocatorKind INTEGER NOT NULL CHECK(LocatorKind IN (1,2,3))," +
+                        "RouteHost TEXT NOT NULL CHECK(length(RouteHost) BETWEEN 1 AND 253)," +
+                        "QuicPort INTEGER NOT NULL CHECK(QuicPort BETWEEN 1 AND 65535)," +
+                        "Enabled INTEGER NOT NULL CHECK(Enabled IN (0,1))," +
+                        "Priority INTEGER NOT NULL CHECK(Priority BETWEEN 0 AND 7)," +
+                        "Label TEXT CHECK(Label IS NULL OR (length(Label) BETWEEN 1 AND 64 " +
+                        "AND trim(Label)=Label))," +
+                        "Source INTEGER NOT NULL CHECK(Source IN (1,2,3))," +
+                        "LastReadyAtEpochMillis INTEGER CHECK(LastReadyAtEpochMillis IS NULL OR " +
+                        "LastReadyAtEpochMillis>=0)," +
+                        "UNIQUE(HostId,RouteHost,QuicPort))");
+        database.execSQL(
+                "CREATE INDEX HostRoutesByHost ON HostRoutes(HostId,Priority,RouteId)");
+        database.execSQL(
+                "CREATE TRIGGER HostRoutesLimit BEFORE INSERT ON HostRoutes " +
+                        "WHEN (SELECT count(*) FROM HostRoutes WHERE HostId=NEW.HostId)>=8 " +
+                        "BEGIN SELECT RAISE(ABORT,'Host Route Set limit exceeded'); END");
+        database.execSQL(
+                "CREATE TRIGGER HostRouteIdentityImmutable BEFORE UPDATE OF HostId,RouteId " +
+                        "ON HostRoutes WHEN NEW.HostId!=OLD.HostId OR NEW.RouteId!=OLD.RouteId " +
+                        "BEGIN SELECT RAISE(ABORT,'Host Route identity is immutable'); END");
+        assertTrue(database.insertOrThrow(
+                "HostBindings", null, bindingValues(first)) > 0);
+        assertTrue(database.insertOrThrow(
+                "HostBindings", null, bindingValues(second)) > 0);
+        insertVersionThreeRoute(database, first, "late-first.example", 47989, 0, 200L);
+        insertVersionThreeRoute(database, first, "tie-first.example", 47990, 1, 100L);
+        insertVersionThreeRoute(database, first, "tie-second.example", 47991, 2, 100L);
+        insertVersionThreeRoute(database, first, "never-first.example", 47992, 3, null);
+        insertVersionThreeRoute(database, second, "ready-second.example", 48000, 0, 50L);
+        insertVersionThreeRoute(database, second, "never-second.example", 48001, 1, null);
+        if (conflictingReadySequenceIndex) {
+            database.execSQL(
+                    "CREATE INDEX HostRoutesReadySequence ON HostRoutes(RouteId)");
+        }
+        database.setVersion(3);
+        database.close();
+        store = new HostSecurityStore(context);
+    }
+
+    private static long insertVersionThreeRoute(
+            SQLiteDatabase database,
+            HostSecurityBinding binding,
+            String routeHost,
+            int quicPort,
+            int priority,
+            Long lastReadyAtEpochMillis) {
+        ContentValues values = new ContentValues();
+        values.put("HostId", binding.getHostId());
+        values.put("LocatorKind", HostRouteLocatorKind.DNS.getStorageValue());
+        values.put("RouteHost", routeHost);
+        values.put("QuicPort", quicPort);
+        values.put("Enabled", 1);
+        values.put("Priority", priority);
+        values.put("Source", HostRouteSource.MANUAL.getStorageValue());
+        if (lastReadyAtEpochMillis == null) {
+            values.putNull("LastReadyAtEpochMillis");
+        } else {
+            values.put("LastReadyAtEpochMillis", lastReadyAtEpochMillis);
+        }
+        long routeId = database.insertOrThrow("HostRoutes", null, values);
+        assertTrue(routeId > 0);
+        return routeId;
+    }
+
+    private static ContentValues bindingValues(HostSecurityBinding binding) {
+        ContentValues values = new ContentValues();
+        values.put("HostId", binding.getHostId());
+        values.put("HostIdentity", binding.getHostIdentity());
+        values.put("PrincipalId", binding.getPrincipalId());
+        values.put("KeyAlias", binding.getKeyAlias());
+        values.put("CredentialScheme", binding.getCredentialScheme().getWireValue());
+        values.put("CredentialDigest", binding.getCredentialDigest());
+        values.put("CredentialEpoch", unsignedLongBytes(binding.getCredentialEpoch()));
+        values.put(
+                "ObservedAuthGeneration",
+                unsignedLongBytes(binding.getObservedAuthorizationGeneration()));
+        values.put("ObservedAcl", unsignedLongBytes(binding.getObservedAcl()));
+        values.put("InstanceVisibility", binding.getInstanceVisibility());
+        values.put("LegacyRouteUuid", binding.getLegacyRouteUuid());
+        return values;
+    }
+
     private void createVersionTwoDatabase(
             HostSecurityBinding binding,
             String routeHost,
@@ -787,6 +1494,37 @@ public class HostSecurityStoreTest {
             }
         }
         return columns;
+    }
+
+    private static String tableColumnDefault(
+            SQLiteDatabase database,
+            String table,
+            String column) {
+        try (Cursor cursor = database.rawQuery("PRAGMA table_info(" + table + ")", null)) {
+            while (cursor.moveToNext()) {
+                if (column.equals(cursor.getString(cursor.getColumnIndexOrThrow("name")))) {
+                    return cursor.getString(cursor.getColumnIndexOrThrow("dflt_value"));
+                }
+            }
+        }
+        throw new AssertionError("Missing column " + table + "." + column);
+    }
+
+    private static boolean indexExists(SQLiteDatabase database, String index) {
+        try (Cursor cursor = database.rawQuery(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?",
+                new String[]{index})) {
+            assertTrue(cursor.moveToFirst());
+            return cursor.getLong(0) == 1;
+        }
+    }
+
+    private static long querySingleLong(SQLiteDatabase database, String sql) {
+        try (Cursor cursor = database.rawQuery(sql, null)) {
+            assertTrue(cursor.moveToFirst());
+            assertTrue(cursor.isLast());
+            return cursor.getLong(0);
+        }
     }
 
     private static byte[] unsignedLongBytes(long value) {

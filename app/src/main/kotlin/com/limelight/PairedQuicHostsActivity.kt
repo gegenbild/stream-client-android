@@ -95,7 +95,11 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         binding = activityBinding
         setContentView(activityBinding.root)
 
-        hostAdapter = PairedQuicHostAdapter(::openHostDisplayPicker)
+        hostAdapter =
+            PairedQuicHostAdapter(
+                ::openHostDisplayPicker,
+                ::openHostRouteManager,
+            )
         displayAdapter = QuicDisplayAdapter(::startSelectedDisplay)
         activityBinding.pairedQuicHostsContainer.layoutManager = LinearLayoutManager(this)
         activityBinding.pairedQuicHostsContainer.adapter = hostAdapter
@@ -451,6 +455,17 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         stateOwner?.selectHost(host.hostId)
     }
 
+    /** Open independent Route management without treating mutable coordinates as Host identity. */
+    private fun openHostRouteManager(host: PairedQuicHostModel) {
+        startActivity(
+            PairedHostRoutesActivity.createIntent(
+                this,
+                host.hostId,
+                PairedQuicHostAdapter.hostTitle(this, host),
+            ),
+        )
+    }
+
     /**
      * Create the Activity-owned Material bottom sheet or update its selected-host state.
      *
@@ -488,8 +503,8 @@ class PairedQuicHostsActivity : AppCompatActivity() {
             dialog.behavior.skipCollapsed = true
         }
 
-        pickerBinding.hostDisplayPickerTitle.text = PairedQuicHostAdapter.hostTitle(host)
-        pickerBinding.hostDisplayPickerRoute.text = host.routeHost
+        pickerBinding.hostDisplayPickerTitle.text = PairedQuicHostAdapter.hostTitle(this, host)
+        pickerBinding.hostDisplayPickerRoute.text = host.routeHost.orEmpty()
         val pickerState = displayPickerState(host)
         pickerBinding.hostDisplayPickerStatus.setText(pickerState.statusString)
         pickerBinding.hostDisplayPickerProgress.visibility =

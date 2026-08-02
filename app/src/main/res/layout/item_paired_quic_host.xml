@@ -112,6 +112,16 @@
                 android:textColor="@color/artemis_text_secondary"
                 android:textSize="14sp" />
 
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/paired_quic_host_routes"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:minHeight="48dp"
+                android:text="@string/paired_quic_hosts_manage_routes"
+                android:textAllCaps="false" />
+
             <ImageView
                 android:id="@+id/paired_quic_host_disclosure"
                 android:layout_width="24dp"

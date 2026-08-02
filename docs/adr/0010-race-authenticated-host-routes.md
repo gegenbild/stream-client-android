@@ -20,8 +20,9 @@ admission response, and publish READY before application control or media may us
 
 Artemis races enabled Routes inside the existing single Host-ID reservation and exposes one
 `StreamingSessionHandle`. Disabled Routes are never attempted. Candidate order is deterministic:
-the Route with the most recent authenticated READY observation, when present, is preferred; every
-remaining Route retains its durable priority and stable Route-ID order.
+the Route with the greatest positive Host-local `ReadySequence`, when present, is preferred; every
+remaining Route retains its durable priority and stable Route-ID order. The READY wall-clock epoch
+is presentation metadata only and never controls preference because device time can move backward.
 
 The preferred Route Attempt starts immediately. A second slot opens after a fixed 150 ms monotonic
 stagger. No more than two Route Attempts may be active concurrently. Once a slot is open, a
@@ -48,12 +49,34 @@ Route stagger. Runtime shutdown gracefully drains accepted history writes before
 store. If a writer ignores bounded interruption, Artemis discards and clears queued Host IDs and
 leaves the Host store open until process death instead of closing it beneath an active writer.
 
+Every history write carries the stable Route ID, positive coordinate generation, exact canonical
+locator, and UDP port captured by its authenticated Route Attempt. The Host store compares all four
+in the same synchronized transaction as the READY write. Every actual locator or port change
+increments the coordinate generation, including an A-to-B-to-A edit, atomically clears its previous
+READY epoch and sequence, and marks the replacement coordinates as manual provenance. A late
+observation is therefore ignored and cannot attach old-coordinate success to the replacement Route.
+
+Every actual address, port, label, or enabled-state edit increments a separate positive
+`EditRevision`. Full edits and deletes use compare-and-set against the revision displayed to the
+caller. Status toggles use a column-level compare-and-set that can update only `Enabled` and
+`EditRevision`; a stale UI snapshot cannot overwrite newer coordinates, labels, provenance, or
+READY history. A stale mutation reloads the authoritative Route snapshot for the user. Label-only
+and enabled-only changes preserve READY history, source, and coordinate generation.
+
+Schema version four imports version-three READY rows by assigning each Host an independent sequence
+ordered by `(LastReadyAtEpochMillis ASC, RouteId ASC)`. Rows without READY history remain unsequenced,
+and version-two Routes start with both revisions at one and no READY history.
+
 ## Consequences
 
 - A stale preferred Route adds at most 150 ms before a second path begins, while fan-out remains
   bounded to two transports and one public Host session.
 - Route history improves future path choice without turning an address or connection outcome into
-  Host identity.
+  Host identity, and clock rollback cannot invert authenticated Route preference.
+- In-flight success from an edited locator cannot bias the replacement coordinates, and a Route
+  edit cannot visually inherit authentication or provenance that belongs to its old address.
+- Concurrent Route editors fail with an explicit stale result instead of silently overwriting one
+  another.
 - 0-RTT remains single-consumer and deterministic even when several Routes are available.
 - Connection orchestration, winner pinning, and loser cleanup live below UI and controller code.
 - A Route that becomes preferable only after network changes may wait for the current preferred

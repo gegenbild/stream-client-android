@@ -51,6 +51,12 @@ enum class HostRouteSource(
  * @property source Durable Route provenance.
  * @property lastReadyAtEpochMillis Optional wall-clock time of the latest authenticated READY
  * result.
+ * @property readySequence Optional positive Host-local ordering token of the latest authenticated
+ * READY result. Connection preference uses this monotonic sequence, never the wall clock.
+ * @property coordinateGeneration Positive generation incremented only when [routeHost] or
+ * [quicPort] changes. An in-flight attempt must match it before recording READY history.
+ * @property editRevision Positive optimistic-concurrency revision incremented by every actual
+ * address, port, label, or enabled-state edit.
  * @constructor Validate and defensively retain one persisted Route.
  * @param hostId Exact 16-byte cryptographic Host ID.
  * @param routeHost Candidate locator text.
@@ -65,6 +71,9 @@ class PairedHostRoute(
     val label: String?,
     val source: HostRouteSource,
     val lastReadyAtEpochMillis: Long?,
+    val readySequence: Long? = null,
+    val coordinateGeneration: Long = 1,
+    val editRevision: Long = 1,
 ) {
     private val retainedHostId = hostId.clone()
     private val locator = HostRouteLocator.parse(routeHost)
@@ -92,14 +101,28 @@ class PairedHostRoute(
         }
         require(
             label == null ||
-                (label.length in MINIMUM_LABEL_CHARACTERS..MAXIMUM_LABEL_CHARACTERS &&
-                    label == label.trim() &&
-                    label.none { it == '\u0000' || it.isISOControl() }),
+                (
+                    label.length in MINIMUM_LABEL_CHARACTERS..MAXIMUM_LABEL_CHARACTERS &&
+                        label == label.trim() &&
+                        label.none { it == '\u0000' || it.isISOControl() }
+                ),
         ) {
             "label must be null or a trimmed printable value"
         }
         require(lastReadyAtEpochMillis == null || lastReadyAtEpochMillis >= 0) {
             "lastReadyAtEpochMillis must be nonnegative"
+        }
+        require((lastReadyAtEpochMillis == null) == (readySequence == null)) {
+            "READY epoch and sequence must either both be absent or both be present"
+        }
+        require(readySequence == null || readySequence > 0) {
+            "readySequence must be positive"
+        }
+        require(coordinateGeneration > 0) {
+            "coordinateGeneration must be positive"
+        }
+        require(editRevision > 0) {
+            "editRevision must be positive"
         }
     }
 
@@ -120,7 +143,10 @@ class PairedHostRoute(
             priority == other.priority &&
             label == other.label &&
             source == other.source &&
-            lastReadyAtEpochMillis == other.lastReadyAtEpochMillis
+            lastReadyAtEpochMillis == other.lastReadyAtEpochMillis &&
+            readySequence == other.readySequence &&
+            coordinateGeneration == other.coordinateGeneration &&
+            editRevision == other.editRevision
 
     private companion object {
         const val HOST_ID_BYTES = 16

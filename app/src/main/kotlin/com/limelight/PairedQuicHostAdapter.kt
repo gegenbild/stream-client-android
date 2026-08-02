@@ -14,14 +14,17 @@ import com.limelight.databinding.ItemPairedQuicHostBinding
 /**
  * Diff-backed directory of paired hosts.
  *
- * <p>The row deliberately presents only decision-making information. Cryptographic identifiers,
- * protocol correlations, authorization generations, and transport enum names stay outside the
- * primary streaming journey.
+ * <p>The row deliberately presents only decision-making information. Full cryptographic
+ * identifiers, protocol correlations, authorization generations, and transport enum names stay
+ * outside the primary streaming journey. An unnamed Route-less Host uses only a short Host-ID
+ * suffix as non-authoritative visual disambiguation.
  *
- * @param onHostSelected Invoked only when the user explicitly opens one host.
+ * @param onHostSelected Invoked only when the user explicitly opens one host's screens.
+ * @param onRoutesSelected Invoked only from the independent Route management action.
  */
 internal class PairedQuicHostAdapter(
     private val onHostSelected: (PairedQuicHostModel) -> Unit,
+    private val onRoutesSelected: (PairedQuicHostModel) -> Unit = {},
 ) : ListAdapter<PairedQuicHostModel, PairedQuicHostAdapter.HostViewHolder>(DIFF_CALLBACK) {
     /** Create one host-card holder. */
     override fun onCreateViewHolder(
@@ -34,6 +37,7 @@ internal class PairedQuicHostAdapter(
                 parent,
                 false,
             ),
+            onRoutesSelected,
             onHostSelected,
         )
 
@@ -48,20 +52,26 @@ internal class PairedQuicHostAdapter(
     /** Owns one Material host card and its single explicit selection action. */
     internal class HostViewHolder(
         private val binding: ItemPairedQuicHostBinding,
+        private val onRoutesSelected: (PairedQuicHostModel) -> Unit = {},
         private val onHostSelected: (PairedQuicHostModel) -> Unit,
     ) : RecyclerView.ViewHolder(binding.root) {
         /** Render one host without exposing protocol diagnostics. */
         fun bind(host: PairedQuicHostModel) {
             val context = binding.root.context
-            val title = hostTitle(host)
+            val title = hostTitle(context, host)
             val badge = hostBadge(context, host)
             val supporting = hostSupportingText(context, host)
             val progressVisible = hostShowsProgress(host)
-            val canOpen = host.connectionState != PairedQuicHostConnectionState.STARTING
+            val canOpen =
+                host.routeHost != null &&
+                    host.quicPort != null &&
+                    host.connectionState != PairedQuicHostConnectionState.STARTING
 
             binding.pairedQuicHostName.text = title
             binding.pairedQuicHostRoute.text =
-                if (title == host.routeHost) {
+                if (host.routeHost == null) {
+                    context.getString(R.string.paired_quic_hosts_no_enabled_route)
+                } else if (title == host.routeHost) {
                     context.getString(R.string.paired_quic_hosts_securely_paired)
                 } else {
                     host.routeHost
@@ -90,6 +100,23 @@ internal class PairedQuicHostAdapter(
                     onHostSelected(host)
                 }
             }
+            binding.pairedQuicHostRoutes.contentDescription =
+                context.getString(
+                    R.string.paired_quic_hosts_manage_routes_description,
+                    title,
+                )
+            binding.pairedQuicHostRoutes.text =
+                if (host.routeCount == 0) {
+                    context.getString(R.string.paired_quic_hosts_add_route)
+                } else {
+                    context.getString(
+                        R.string.paired_quic_hosts_route_count,
+                        host.routeCount,
+                    )
+                }
+            binding.pairedQuicHostRoutes.setOnClickListener {
+                onRoutesSelected(host)
+            }
         }
     }
 
@@ -114,14 +141,26 @@ internal class PairedQuicHostAdapter(
                 ): Boolean = oldItem == newItem
             }
 
-        /** Prefer authenticated host metadata, with the durable route as a safe fallback. */
-        fun hostTitle(host: PairedQuicHostModel): String =
+        /**
+         * Prefer authenticated host metadata, with the durable route as a safe fallback.
+         *
+         * <p>If neither exists, a short suffix of the already-canonical Host ID distinguishes rows
+         * for presentation only. It is never used as a Host identity or Route substitute.
+         */
+        fun hostTitle(
+            context: Context,
+            host: PairedQuicHostModel,
+        ): String =
             host.lastAuthenticatedDisplayName
                 ?: if (host.hostInfoProbeState == PairedQuicHostInfoProbeState.AUTHENTICATED) {
                     host.hostInfo?.displayName ?: host.routeHost
                 } else {
                     host.routeHost
                 }
+                ?: context.getString(
+                    R.string.paired_quic_hosts_unnamed_host_with_suffix,
+                    host.hostId.takeLast(HOST_ID_DISPLAY_SUFFIX_CHARACTERS),
+                )
 
         /** Return whether the row is waiting on connection or catalog work. */
         fun hostShowsProgress(host: PairedQuicHostModel): Boolean =
@@ -139,7 +178,11 @@ internal class PairedQuicHostAdapter(
         ): String =
             when (host.connectionState) {
                 PairedQuicHostConnectionState.IDLE -> {
-                    context.getString(R.string.paired_quic_hosts_open_hint)
+                    if (host.routeHost == null) {
+                        context.getString(R.string.paired_quic_hosts_add_route_hint)
+                    } else {
+                        context.getString(R.string.paired_quic_hosts_open_hint)
+                    }
                 }
 
                 PairedQuicHostConnectionState.STARTING -> {
@@ -158,7 +201,9 @@ internal class PairedQuicHostAdapter(
 
                         PairedQuicDisplayCatalogState.LOADING,
                         PairedQuicDisplayCatalogState.NOT_REQUESTED,
-                        -> context.getString(R.string.paired_quic_hosts_loading_screens_hint)
+                        -> {
+                            context.getString(R.string.paired_quic_hosts_loading_screens_hint)
+                        }
 
                         PairedQuicDisplayCatalogState.COMPLETE -> {
                             if (host.displays.isEmpty()) {
@@ -182,11 +227,19 @@ internal class PairedQuicHostAdapter(
         ): HostBadge =
             when (host.connectionState) {
                 PairedQuicHostConnectionState.IDLE -> {
-                    HostBadge(
-                        context.getString(R.string.paired_quic_hosts_paired),
-                        R.color.artemis_surface_container_high,
-                        R.color.artemis_text_secondary,
-                    )
+                    if (host.routeHost == null) {
+                        HostBadge(
+                            context.getString(R.string.paired_quic_hosts_no_route_short),
+                            R.color.artemis_surface_container_high,
+                            R.color.artemis_warning,
+                        )
+                    } else {
+                        HostBadge(
+                            context.getString(R.string.paired_quic_hosts_paired),
+                            R.color.artemis_surface_container_high,
+                            R.color.artemis_text_secondary,
+                        )
+                    }
                 }
 
                 PairedQuicHostConnectionState.STARTING -> {
@@ -237,5 +290,7 @@ internal class PairedQuicHostAdapter(
                     }
                 }
             }
+
+        private const val HOST_ID_DISPLAY_SUFFIX_CHARACTERS = 8
     }
 }
