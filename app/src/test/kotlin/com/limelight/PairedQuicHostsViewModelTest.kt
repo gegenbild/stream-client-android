@@ -98,7 +98,7 @@ class PairedQuicHostsViewModelTest {
         val fixture = Fixture()
         try {
             fixture.viewModel.enterForeground()
-            assertTrue(fixture.viewModel.loadScreensForHost(HOST_ID_TEXT))
+            assertTrue(fixture.viewModel.selectHost(HOST_ID_TEXT))
             fixture.gateway.emitReady()
             val retained = fixture.viewModel.models.value
 
@@ -113,6 +113,34 @@ class PairedQuicHostsViewModelTest {
             assertEquals(1, fixture.gateway.listCalls.get())
             assertEquals(1, fixture.gateway.startCalls.get())
             assertEquals(0, fixture.handle.closeCalls.get())
+            assertEquals(HOST_ID_TEXT, fixture.viewModel.selectedHostId.value)
+        } finally {
+            fixture.store.clear()
+        }
+    }
+
+    /** Verifies dismissing the retained picker clears selection and releases its exact handle. */
+    @Test
+    fun clearingHostSelectionReleasesPickerConnection() {
+        val fixture = Fixture()
+        try {
+            fixture.viewModel.enterForeground()
+            assertTrue(fixture.viewModel.selectHost(HOST_ID_TEXT))
+            fixture.gateway.emitReady()
+
+            fixture.viewModel.clearHostSelection()
+
+            assertNull(fixture.viewModel.selectedHostId.value)
+            assertEquals(1, fixture.handle.closeCalls.get())
+            assertEquals(
+                PairedQuicHostConnectionState.IDLE,
+                fixture.viewModel.models.value.hosts.single().connectionState,
+            )
+            fixture.gateway.emitReady()
+            assertEquals(
+                PairedQuicHostConnectionState.IDLE,
+                fixture.viewModel.models.value.hosts.single().connectionState,
+            )
         } finally {
             fixture.store.clear()
         }

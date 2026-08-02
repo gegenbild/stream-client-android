@@ -443,6 +443,48 @@ class PairedQuicHostsControllerTest {
         }
     }
 
+    /** Verifies dismissing one picker closes its handle and invalidates every late callback. */
+    @Test
+    fun releaseScreensForHostReturnsOnlyThatPickerToIdle() {
+        val handle = FakeHandle(correlationId = 5L)
+        val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(handle))
+        val models = ArrayList<PairedQuicHostsModel>()
+        val controller = PairedQuicHostsController(gateway, models::add)
+        try {
+            controller.refresh()
+            assertTrue(controller.loadScreensForHost(HOST_ID_TEXT))
+            gateway.emit(StreamingSessionState.READY)
+            gateway.emitHostInfo(hostInfoResponse(5))
+
+            assertTrue(controller.releaseScreensForHost(HOST_ID_TEXT))
+
+            assertEquals(1, handle.closeCalls.get())
+            val released = models.last().hosts.single()
+            assertEquals(PairedQuicHostConnectionState.IDLE, released.connectionState)
+            assertEquals(PairedQuicHostInfoProbeState.NOT_SENT, released.hostInfoProbeState)
+            assertTrue(released.displays.isEmpty())
+            assertEquals("Sunshine test", released.lastAuthenticatedDisplayName)
+            gateway.emit(StreamingSessionState.FAILED, StreamingConnectionFailure.TRANSPORT_CLOSED)
+            assertEquals(
+                PairedQuicHostConnectionState.IDLE,
+                controller.model.hosts.single().connectionState,
+            )
+            controller.refresh()
+            assertEquals(
+                "Sunshine test",
+                controller.model.hosts.single().lastAuthenticatedDisplayName,
+            )
+            assertFalse(
+                controller.releaseScreensForHost(
+                    "11111111-1111-1111-1111-111111111111",
+                ),
+            )
+        } finally {
+            controller.close()
+        }
+        assertEquals(1, handle.closeCalls.get())
+    }
+
     /**
      * Verifies a refresh reclaims a handle started while its directory read was outside the lock.
      */

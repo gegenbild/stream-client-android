@@ -8,8 +8,6 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.LinearLayout
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.appcompat.app.AlertDialog
@@ -19,29 +17,39 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.limelight.databinding.ActivityPairedQuicHostsBinding
-import com.limelight.databinding.DialogPairingInvitationPasteBinding
-import com.limelight.databinding.ItemPairedQuicHostBinding
-import com.limelight.nvstream.quic.HostSecurityBinding
-import com.limelight.nvstream.quic.QuicDisplayTarget
-import com.limelight.preferences.StreamSettings
+import androidx.recyclerview.widget.LinearLayoutManager
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.journeyapps.barcodescanner.ScanOptions
+import com.limelight.databinding.ActivityPairedQuicHostsBinding
+import com.limelight.databinding.DialogPairingInvitationPasteBinding
+import com.limelight.databinding.SheetPairedQuicHostDisplaysBinding
+import com.limelight.nvstream.quic.QuicDisplayTarget
+import com.limelight.preferences.StreamSettings
 import java.util.Arrays
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 /**
- * Accepts strict pairing invitations and displays authenticated Host Display choices.
+ * Product home for pairing a Sunshine host and explicitly selecting one authenticated display.
  *
- * <p>Selecting a Host first establishes an authenticated connection and retrieves its current
- * Display Catalog. A Display button always selects its opaque ID; labels are presentation-only.
- * QR scanning and paste fallback share [PairingInvitationIntake]. Views and invitation-entry
- * dialogs belong only to this Activity instance, while [PairedQuicHostsViewModel] retains the
- * controller and its Picker Connection across configuration replacement.
+ * <p>The primary surface is a diff-backed host directory. Selecting a host opens a separate
+ * display picker and establishes its authenticated Picker Connection; it never starts media.
+ * Only a subsequent explicit display-card click copies the opaque display ID into a direct-stream
+ * handoff. QR scanning, pasted invitations, and external links share [PairingInvitationIntake].
+ * The retained [PairedQuicHostsViewModel] owns both connection and picker selection across
+ * configuration replacement, while every View and dialog remains Activity-scoped.
  */
 class PairedQuicHostsActivity : AppCompatActivity() {
     private var binding: ActivityPairedQuicHostsBinding? = null
     private var stateOwner: PairedQuicHostsViewModel? = null
+    private lateinit var hostAdapter: PairedQuicHostAdapter
+    private lateinit var displayAdapter: QuicDisplayAdapter
+    private var displayPickerDialog: BottomSheetDialog? = null
+    private var displayPickerBinding: SheetPairedQuicHostDisplaysBinding? = null
+    private var suppressDisplayPickerDismiss = false
+    private var displaySelectionStale = false
     private var pairingEntryStatus = NO_STATUS
 
     private val cameraPermissionLauncher =
@@ -77,7 +85,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         ((String, ByteArray) -> DirectDisplayLaunchTarget?)? = null
 
     /**
-     * Inflate the paired Host directory and attach the application-owned QUIC runtime.
+     * Inflate the host directory, install local UI adapters, and attach the QUIC runtime.
      *
      * @param savedInstanceState Framework state bundle.
      */
@@ -86,7 +94,12 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         val activityBinding = ActivityPairedQuicHostsBinding.inflate(layoutInflater)
         binding = activityBinding
         setContentView(activityBinding.root)
-        bindNavigation(activityBinding)
+
+        hostAdapter = PairedQuicHostAdapter(::openHostDisplayPicker)
+        displayAdapter = QuicDisplayAdapter(::startSelectedDisplay)
+        activityBinding.pairedQuicHostsContainer.layoutManager = LinearLayoutManager(this)
+        activityBinding.pairedQuicHostsContainer.adapter = hostAdapter
+        bindToolbar(activityBinding)
         bindPairingEntry(activityBinding)
         pairingEntryStatus = savedInstanceState?.getInt(STATE_PAIRING_ENTRY_STATUS) ?: NO_STATUS
         renderPairingEntryStatus()
@@ -117,46 +130,45 @@ class PairedQuicHostsActivity : AppCompatActivity() {
             )[PairedQuicHostsViewModel::class.java]
         stateOwner = owner
         streamLaunchPreparer = owner::prepareStreamLaunch
-        activityBinding.pairedQuicHostsRefresh.setOnClickListener {
-            owner.refresh()
-        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                owner.models.collect { model ->
-                    render(model)
-                }
+                owner.models
+                    .combine(owner.selectedHostId) { model, selectedHostId ->
+                        model to selectedHostId
+                    }.collect { (model, selectedHostId) ->
+                        render(model, selectedHostId)
+                    }
             }
         }
     }
 
-    /**
-     * Refresh durable endpoints whenever the Activity becomes visible.
-     */
+    /** Refresh durable endpoints whenever a new Activity foreground lifetime starts. */
     override fun onStart() {
         super.onStart()
         stateOwner?.enterForeground()
     }
 
     /**
-     * Close every active Streaming handle before a real background transition.
+     * Close active Picker Connections before a real background transition.
      *
-     * <p>Configuration replacement keeps the ViewModel-owned Picker Connection alive; the new
-     * Activity instance resumes collection from the same immutable model.
+     * <p>Configuration replacement retains the ViewModel-owned connection and selection so the
+     * replacement Activity can recreate the current bottom sheet without reconnecting.
      */
     override fun onStop() {
         stateOwner?.leaveForeground(isChangingConfigurations)
         super.onStop()
     }
 
-    /**
-     * Release only Activity-owned references.
-     *
-     * <p>The framework clears the ViewModel and closes its controller after the screen scope is
-     * truly discarded, but retains it across configuration replacement.
-     */
+    /** Release Activity-owned adapters, dialogs, launch seams, and bindings. */
     override fun onDestroy() {
         activePasteInvitationDialog?.dismiss()
         activePasteInvitationDialog = null
+        suppressDisplayPickerDismiss = true
+        displayPickerDialog?.setOnDismissListener(null)
+        displayPickerDialog?.dismiss()
+        displayPickerDialog = null
+        displayPickerBinding = null
+        binding?.pairedQuicHostsContainer?.adapter = null
         streamLaunchPreparer = null
         cameraPermissionRequester = null
         pairingQrScannerLauncher = null
@@ -167,7 +179,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     }
 
     /**
-     * Persist only the non-sensitive pairing-entry disposition across Activity recreation.
+     * Persist only the non-sensitive invitation-entry disposition across recreation.
      *
      * @param outState Framework state bundle.
      */
@@ -177,23 +189,43 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     }
 
     /**
-     * Install non-network navigation handlers on one Activity binding.
+     * Install product-level toolbar actions without duplicating buttons in page content.
      *
-     * @param activityBinding Current Activity view binding.
+     * @param activityBinding Current Activity binding.
      */
-    private fun bindNavigation(activityBinding: ActivityPairedQuicHostsBinding) {
-        activityBinding.pairedQuicHostsClose.setOnClickListener {
-            finish()
-        }
-        activityBinding.pairedQuicHostsSettings.setOnClickListener {
-            startActivity(Intent(this, StreamSettings::class.java))
+    private fun bindToolbar(activityBinding: ActivityPairedQuicHostsBinding) {
+        activityBinding.pairedQuicHostsToolbar.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                R.id.action_pair_host -> {
+                    startPairingQrScan()
+                    true
+                }
+
+                R.id.action_refresh_hosts -> {
+                    displaySelectionStale = false
+                    stateOwner?.refresh()
+                    true
+                }
+
+                R.id.action_paste_invitation -> {
+                    showPasteInvitationDialog()
+                    true
+                }
+
+                R.id.action_stream_settings -> {
+                    startActivity(Intent(this, StreamSettings::class.java))
+                    true
+                }
+
+                else -> false
+            }
         }
     }
 
     /**
-     * Install invitation-only pairing actions on the screen picker.
+     * Install invitation-only empty-state actions.
      *
-     * @param activityBinding Current Activity view binding.
+     * @param activityBinding Current Activity binding.
      */
     private fun bindPairingEntry(activityBinding: ActivityPairedQuicHostsBinding) {
         activityBinding.pairingInvitationScanQr.setOnClickListener {
@@ -204,9 +236,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Request camera access only after the user chooses the QR action, or launch immediately.
-     */
+    /** Request camera access only after the user chooses the QR action, or launch immediately. */
     private fun startPairingQrScan() {
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
             showPairingEntryStatus(R.string.pairing_invitation_camera_unavailable)
@@ -235,9 +265,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Launch an unlocked, silent, QR-only scanner without enabling barcode image capture.
-     */
+    /** Launch an unlocked, silent, QR-only scanner without barcode-image capture. */
     private fun launchPairingQrScanner() {
         pairingQrScannerLauncher?.invoke()
     }
@@ -263,18 +291,13 @@ class PairedQuicHostsActivity : AppCompatActivity() {
      */
     internal fun onPairingQrScanResult(result: SecurePairingScanResult) {
         when (result) {
-            is SecurePairingScanResult.Review -> {
-                launchPairingReview(result.sessionId)
-            }
-
+            is SecurePairingScanResult.Review -> launchPairingReview(result.sessionId)
             SecurePairingScanResult.Cancelled -> {
                 showPairingEntryStatus(R.string.pairing_invitation_scan_cancelled)
             }
-
             SecurePairingScanResult.Invalid -> {
                 showPairingEntryStatus(R.string.pairing_invitation_scanned_invalid)
             }
-
             SecurePairingScanResult.Unavailable -> {
                 showPairingEntryStatus(R.string.pairing_invitation_intake_unavailable)
             }
@@ -317,23 +340,20 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     }
 
     /**
-     * Open one exact invitation and launch the existing sanitized review flow.
+     * Open one exact invitation and launch the sanitized review flow.
      *
      * @param invitationUri Exact QR or pasted text; whitespace is not normalized.
      */
     internal fun submitPairingInvitation(invitationUri: String) {
-        val result =
-            pairingInvitationIntake?.invoke(invitationUri)
-                ?: PairingInvitationIntakeResult.Unavailable
-        when (result) {
-            is PairingInvitationIntakeResult.Review -> {
-                launchPairingReview(result.sessionId)
-            }
-
+        when (
+            val result =
+                pairingInvitationIntake?.invoke(invitationUri)
+                    ?: PairingInvitationIntakeResult.Unavailable
+        ) {
+            is PairingInvitationIntakeResult.Review -> launchPairingReview(result.sessionId)
             PairingInvitationIntakeResult.Invalid -> {
                 showPairingEntryStatus(R.string.pairing_invitation_scanned_invalid)
             }
-
             PairingInvitationIntakeResult.Unavailable -> {
                 showPairingEntryStatus(R.string.pairing_invitation_intake_unavailable)
             }
@@ -341,16 +361,14 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     }
 
     /**
-     * Launch the existing sanitized review contract for one retained invitation session.
+     * Launch the sanitized review contract for one retained invitation session.
      *
      * @param sessionId Opaque process-local review session identifier.
      */
     private fun launchPairingReview(sessionId: String) {
         showPairingEntryStatus(NO_STATUS)
         try {
-            startActivity(
-                PairingReviewContract.sessionIntent(this, sessionId),
-            )
+            startActivity(PairingReviewContract.sessionIntent(this, sessionId))
         } catch (_: RuntimeException) {
             runtimeOrNull()?.let { runtime ->
                 runtime.cancel(sessionId)
@@ -360,11 +378,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Resolve the process security runtime without retaining it in a View or dialog.
-     *
-     * @return Runtime, or `null` when application initialization failed.
-     */
+    /** Resolve the process security runtime without retaining it in a View or dialog. */
     private fun runtimeOrNull() =
         try {
             (application as ArtemisApplication).quicSecurityRuntime
@@ -386,355 +400,236 @@ class PairedQuicHostsActivity : AppCompatActivity() {
 
     /** Render the retained invitation-entry disposition on the current view tree. */
     private fun renderPairingEntryStatus() {
-        val status = binding?.pairingInvitationEntryStatus ?: return
+        val activityBinding = binding ?: return
         if (pairingEntryStatus == NO_STATUS) {
-            status.text = null
-            status.visibility = View.GONE
+            activityBinding.pairingInvitationEntryStatus.text = null
+            activityBinding.pairingInvitationStatusCard.visibility = View.GONE
         } else {
-            status.setText(pairingEntryStatus)
-            status.visibility = View.VISIBLE
+            activityBinding.pairingInvitationEntryStatus.setText(pairingEntryStatus)
+            activityBinding.pairingInvitationStatusCard.visibility = View.VISIBLE
         }
     }
 
     /**
-     * Rebuild Host rows from one immutable controller snapshot.
+     * Render the host directory and selected-host display panel from immutable state.
      *
-     * @param model Immutable screen state.
+     * @param model Current paired-host directory snapshot.
+     * @param selectedHostId Selected host retained by the ViewModel, or `null`.
      */
-    private fun render(model: PairedQuicHostsModel) {
+    private fun render(
+        model: PairedQuicHostsModel,
+        selectedHostId: String?,
+    ) {
         val activityBinding = binding
         if (activityBinding == null || isFinishing || isDestroyed) {
             return
         }
-        activityBinding.pairedQuicHostsLoadError.visibility =
-            if (model.loadFailed) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
-        activityBinding.pairedQuicHostsEmpty.visibility =
-            if (!model.loadFailed && model.hosts.isEmpty()) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
+        val empty = !model.loadFailed && model.hosts.isEmpty()
+        activityBinding.pairedQuicHostsErrorCard.visibility =
+            if (model.loadFailed) View.VISIBLE else View.GONE
+        activityBinding.pairingInvitationEntry.visibility =
+            if (empty) View.VISIBLE else View.GONE
+        activityBinding.pairedQuicHostsContainer.visibility =
+            if (model.hosts.isEmpty()) View.GONE else View.VISIBLE
+        hostAdapter.submitList(model.hosts.toList())
 
-        activityBinding.pairedQuicHostsContainer.removeAllViews()
-        for (host in model.hosts) {
-            val rowBinding =
-                ItemPairedQuicHostBinding.inflate(
-                    layoutInflater,
-                    activityBinding.pairedQuicHostsContainer,
-                    false,
-                )
-            bindHostRow(rowBinding, host)
-            activityBinding.pairedQuicHostsContainer.addView(rowBinding.root)
+        val selectedHost = selectedHostId?.let { id -> model.hosts.firstOrNull { it.hostId == id } }
+        if (selectedHost == null) {
+            dismissDisplayPickerFromState()
+        } else {
+            showOrUpdateDisplayPicker(selectedHost)
         }
     }
 
     /**
-     * Bind one Paired Host row and its screen-loading action.
+     * Select one host and open its screen picker without starting a stream.
      *
-     * @param rowBinding Inflated Host-row binding.
-     * @param host Immutable Host presentation model.
+     * @param host Explicitly clicked host row.
      */
-    private fun bindHostRow(
-        rowBinding: ItemPairedQuicHostBinding,
-        host: PairedQuicHostModel,
-    ) {
-        rowBinding.pairedQuicHostId.text =
-            getString(R.string.paired_quic_hosts_host_id, host.hostId)
-        rowBinding.pairedQuicHostRoute.text =
-            getString(R.string.paired_quic_hosts_route, host.routeHost)
-        rowBinding.pairedQuicHostPort.text =
-            getString(R.string.paired_quic_hosts_port, host.quicPort)
-        rowBinding.pairedQuicHostState.text = connectionStateText(host)
-        rowBinding.pairedQuicHostPing.text = hostInfoProbeText(host)
-        rowBinding.pairedQuicHostDisplays.text = displayCatalogText(host)
-        bindDisplayChoices(rowBinding.pairedQuicHostDisplayChoices, host)
-
-        val canRefreshDisplays =
-            host.connectionState != PairedQuicHostConnectionState.STARTING
-        rowBinding.pairedQuicHostChooseScreen.isEnabled = canRefreshDisplays
-        rowBinding.pairedQuicHostChooseScreen.setText(
-            if (host.connectionState == PairedQuicHostConnectionState.IDLE) {
-                R.string.paired_quic_hosts_choose_display
-            } else {
-                R.string.paired_quic_hosts_refresh_displays
-            },
-        )
-        rowBinding.pairedQuicHostChooseScreen.setOnClickListener {
-            if (canRefreshDisplays) {
-                stateOwner?.loadScreensForHost(host.hostId)
-            }
-        }
-        rowBinding.root.setOnClickListener {
-            if (canRefreshDisplays) {
-                stateOwner?.loadScreensForHost(host.hostId)
-            }
-        }
-        // Installing a listener makes a View clickable, so apply the state last.
-        rowBinding.root.isClickable = canRefreshDisplays
+    private fun openHostDisplayPicker(host: PairedQuicHostModel) {
+        displaySelectionStale = false
+        stateOwner?.selectHost(host.hostId)
     }
 
     /**
-     * Render one stable authenticated Picker Connection state.
+     * Create the Activity-owned Material bottom sheet or update its selected-host state.
      *
-     * @param host Host presentation model.
-     * @return Localized status text.
+     * @param host Current selected host model.
      */
-    private fun connectionStateText(host: PairedQuicHostModel): String =
-        when (host.connectionState) {
-            PairedQuicHostConnectionState.IDLE -> {
-                getString(R.string.paired_quic_hosts_state_idle)
+    private fun showOrUpdateDisplayPicker(host: PairedQuicHostModel) {
+        var pickerBinding = displayPickerBinding
+        if (pickerBinding == null) {
+            pickerBinding = SheetPairedQuicHostDisplaysBinding.inflate(layoutInflater)
+            val dialog = BottomSheetDialog(this)
+            dialog.setContentView(pickerBinding.root)
+            pickerBinding.hostDisplayPickerScreens.layoutManager = LinearLayoutManager(this)
+            pickerBinding.hostDisplayPickerScreens.adapter = displayAdapter
+            pickerBinding.hostDisplayPickerClose.setOnClickListener {
+                dialog.dismiss()
             }
-
-            PairedQuicHostConnectionState.STARTING -> {
-                getString(R.string.paired_quic_hosts_state_starting)
+            pickerBinding.hostDisplayPickerRetry.setOnClickListener {
+                displaySelectionStale = false
+                stateOwner?.retrySelectedHost()
             }
-
-            PairedQuicHostConnectionState.READY -> {
-                getString(R.string.paired_quic_hosts_state_ready)
-            }
-
-            PairedQuicHostConnectionState.FAILED -> {
-                getString(
-                    R.string.paired_quic_hosts_state_failed,
-                    failureText(host),
-                )
-            }
-        }
-
-    /**
-     * Render the authenticated Host-information probe disposition.
-     *
-     * @param host Host presentation model.
-     * @return Localized probe text.
-     */
-    private fun hostInfoProbeText(host: PairedQuicHostModel): String =
-        when (host.hostInfoProbeState) {
-            PairedQuicHostInfoProbeState.NOT_SENT -> {
-                getString(
-                    if (host.connectionState == PairedQuicHostConnectionState.READY) {
-                        R.string.paired_quic_hosts_ping_waiting
-                    } else {
-                        R.string.paired_quic_hosts_ping_not_sent
-                    },
-                )
-            }
-
-            PairedQuicHostInfoProbeState.ACCEPTED_LOCALLY -> {
-                getString(
-                    R.string.paired_quic_hosts_ping_accepted,
-                    requireNotNull(host.hostInfoCorrelationId),
-                )
-            }
-
-            PairedQuicHostInfoProbeState.AUTHENTICATED -> {
-                val info = requireNotNull(host.hostInfo)
-                getString(
-                    R.string.paired_quic_hosts_ping_authenticated,
-                    requireNotNull(host.hostInfoCorrelationId),
-                    info.displayName,
-                    info.softwareVersion,
-                    info.configuredQuicPort,
-                    info.availableStreamSessionSlots,
-                    info.maximumActiveStreamSessions,
-                    java.lang.Long.toUnsignedString(info.authorizationGeneration),
-                    if (info.instanceVisibility ==
-                        HostSecurityBinding.VISIBILITY_SHARED
-                    ) {
-                        getString(R.string.paired_quic_hosts_visibility_shared)
-                    } else {
-                        getString(R.string.paired_quic_hosts_visibility_owner_only)
-                    },
-                )
-            }
-
-            PairedQuicHostInfoProbeState.REJECTED_LOCALLY -> {
-                getString(R.string.paired_quic_hosts_ping_rejected)
-            }
-        }
-
-    /**
-     * Render the current typed Display Catalog state.
-     *
-     * @param host Host presentation model.
-     * @return Localized catalog status.
-     */
-    private fun displayCatalogText(host: PairedQuicHostModel): String =
-        when (host.displayCatalogState) {
-            PairedQuicDisplayCatalogState.NOT_REQUESTED -> {
-                getString(R.string.paired_quic_hosts_displays_not_requested)
-            }
-
-            PairedQuicDisplayCatalogState.NOT_AUTHORIZED -> {
-                getString(R.string.paired_quic_hosts_displays_not_authorized)
-            }
-
-            PairedQuicDisplayCatalogState.LOADING -> {
-                getString(R.string.paired_quic_hosts_displays_loading)
-            }
-
-            PairedQuicDisplayCatalogState.COMPLETE -> {
-                getString(
-                    R.string.paired_quic_hosts_displays_choose,
-                    host.displays.size,
-                )
-            }
-
-            PairedQuicDisplayCatalogState.FAILED -> {
-                getString(
-                    R.string.paired_quic_hosts_displays_failed,
-                    host.displayCatalogFailureStatus?.name
-                        ?: getString(R.string.paired_quic_hosts_displays_protocol_failure),
-                )
-            }
-        }
-
-    /**
-     * Build one button per validated Display and bind selection by opaque ID.
-     *
-     * @param container Host-row Display button container.
-     * @param host Immutable Host presentation model.
-     */
-    private fun bindDisplayChoices(
-        container: LinearLayout,
-        host: PairedQuicHostModel,
-    ) {
-        container.removeAllViews()
-        container.visibility =
-            if (host.displayCatalogState == PairedQuicDisplayCatalogState.COMPLETE) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
-        for ((index, display) in host.displays.withIndex()) {
-            val button = Button(this)
-            button.isAllCaps = false
-            button.text =
-                displayChoiceText(
-                    display,
-                    index + 1,
-                )
-            button.setOnClickListener {
-                val displayId = display.copyDisplayId()
-                try {
-                    val target =
-                        streamLaunchPreparer?.invoke(
-                            host.hostId,
-                            displayId,
-                        )
-                    if (target != null) {
-                        startActivity(
-                            DirectDisplayStreamActivity.createIntent(
-                                this,
-                                target,
-                            ),
-                        )
-                    }
-                } finally {
-                    Arrays.fill(displayId, 0.toByte())
+            dialog.setOnDismissListener {
+                displayPickerDialog = null
+                displayPickerBinding?.hostDisplayPickerScreens?.adapter = null
+                displayPickerBinding = null
+                displayAdapter.submitList(emptyList())
+                if (!suppressDisplayPickerDismiss) {
+                    displaySelectionStale = false
+                    stateOwner?.clearHostSelection()
                 }
             }
-            container.addView(button)
+            displayPickerBinding = pickerBinding
+            displayPickerDialog = dialog
+            dialog.show()
+            dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+            dialog.behavior.skipCollapsed = true
         }
+
+        pickerBinding.hostDisplayPickerTitle.text = PairedQuicHostAdapter.hostTitle(host)
+        pickerBinding.hostDisplayPickerRoute.text = host.routeHost
+        val pickerState = displayPickerState(host)
+        pickerBinding.hostDisplayPickerStatus.setText(pickerState.statusString)
+        pickerBinding.hostDisplayPickerProgress.visibility =
+            if (pickerState.showProgress) View.VISIBLE else View.GONE
+        pickerBinding.hostDisplayPickerRetry.visibility =
+            if (pickerState.showRetry) View.VISIBLE else View.GONE
+        pickerBinding.hostDisplayPickerScreens.visibility =
+            if (pickerState.showScreens) View.VISIBLE else View.INVISIBLE
+        displayAdapter.submitList(
+            if (pickerState.showScreens) host.displays.toList() else emptyList(),
+        )
     }
 
+    /** User-visible state for one selected-host bottom sheet render. */
+    private data class DisplayPickerState(
+        @param:StringRes val statusString: Int,
+        val showProgress: Boolean,
+        val showRetry: Boolean,
+        val showScreens: Boolean,
+    )
+
     /**
-     * Format one Display choice without exposing its opaque ID.
+     * Reduce protocol state to actionable display-picker presentation.
      *
-     * @param display Validated Display record.
-     * @param ordinal One-based position in the immutable catalog snapshot.
-     * @return Localized button label.
+     * @param host Current selected host model.
+     * @return Concise picker state without protocol diagnostics.
      */
-    private fun displayChoiceText(
-        display: QuicDisplayTarget,
-        ordinal: Int,
-    ): String {
-        val metadataDetail =
-            if (display.metadataKnown) {
-                getString(
-                    R.string.paired_quic_hosts_display_details,
-                    display.label,
-                    display.width,
-                    display.height,
-                    display.refreshRateNumerator.toDouble() /
-                        display.refreshRateDenominator.toDouble(),
-                    display.originX,
-                    display.originY,
-                )
-            } else {
-                display.label
-            }
-        val detail =
-            getString(
-                R.string.paired_quic_hosts_display_choice_numbered,
-                ordinal,
-                metadataDetail,
+    private fun displayPickerState(host: PairedQuicHostModel): DisplayPickerState {
+        if (displaySelectionStale) {
+            return DisplayPickerState(
+                R.string.paired_quic_hosts_screen_picker_stale,
+                showProgress = false,
+                showRetry = true,
+                showScreens = false,
             )
-        return detail
+        }
+        return when (host.connectionState) {
+            PairedQuicHostConnectionState.IDLE,
+            PairedQuicHostConnectionState.STARTING,
+            -> DisplayPickerState(
+                R.string.paired_quic_hosts_screen_picker_connecting,
+                showProgress = true,
+                showRetry = false,
+                showScreens = false,
+            )
+
+            PairedQuicHostConnectionState.FAILED -> DisplayPickerState(
+                R.string.paired_quic_hosts_screen_picker_failed,
+                showProgress = false,
+                showRetry = true,
+                showScreens = false,
+            )
+
+            PairedQuicHostConnectionState.READY -> {
+                when (host.displayCatalogState) {
+                    PairedQuicDisplayCatalogState.NOT_REQUESTED,
+                    PairedQuicDisplayCatalogState.LOADING,
+                    -> DisplayPickerState(
+                        R.string.paired_quic_hosts_screen_picker_loading,
+                        showProgress = true,
+                        showRetry = false,
+                        showScreens = false,
+                    )
+
+                    PairedQuicDisplayCatalogState.NOT_AUTHORIZED -> DisplayPickerState(
+                        R.string.paired_quic_hosts_screen_picker_denied,
+                        showProgress = false,
+                        showRetry = false,
+                        showScreens = false,
+                    )
+
+                    PairedQuicDisplayCatalogState.FAILED -> DisplayPickerState(
+                        R.string.paired_quic_hosts_screen_picker_catalog_failed,
+                        showProgress = false,
+                        showRetry = true,
+                        showScreens = false,
+                    )
+
+                    PairedQuicDisplayCatalogState.COMPLETE -> DisplayPickerState(
+                        if (host.displays.isEmpty()) {
+                            R.string.paired_quic_hosts_screen_picker_empty
+                        } else {
+                            R.string.paired_quic_hosts_screen_picker_choose
+                        },
+                        showProgress = false,
+                        showRetry = host.displays.isEmpty(),
+                        showScreens = host.displays.isNotEmpty(),
+                    )
+                }
+            }
+        }
     }
 
     /**
-     * Render a stable sanitized failure detail.
+     * Prepare and launch only the explicitly selected display.
      *
-     * @param host Failed Host model.
-     * @return Localized or sanitized stable detail.
+     * @param display Immutable authenticated display record from the current sheet.
      */
-    private fun failureText(host: PairedQuicHostModel): String =
-        when (host.failure) {
-            PairedQuicHostFailure.UNKNOWN_HOST -> {
-                getString(R.string.paired_quic_hosts_failure_unknown_host)
+    private fun startSelectedDisplay(display: QuicDisplayTarget) {
+        val owner = stateOwner ?: return
+        val hostId = owner.selectedHostId.value ?: return
+        val displayId = display.copyDisplayId()
+        try {
+            val target = streamLaunchPreparer?.invoke(hostId, displayId)
+            if (target == null) {
+                displaySelectionStale = true
+                owner.models.value.hosts.firstOrNull { it.hostId == hostId }?.let {
+                    showOrUpdateDisplayPicker(it)
+                }
+                return
             }
-
-            PairedQuicHostFailure.ALREADY_ACTIVE -> {
-                getString(R.string.paired_quic_hosts_failure_already_active)
-            }
-
-            PairedQuicHostFailure.AT_CAPACITY -> {
-                getString(R.string.paired_quic_hosts_failure_at_capacity)
-            }
-
-            PairedQuicHostFailure.FAILED_TO_START -> {
-                getString(R.string.paired_quic_hosts_failure_start)
-            }
-
-            PairedQuicHostFailure.SESSION_FAILED -> {
-                host.transportFailure?.name
-                    ?: getString(R.string.paired_quic_hosts_failure_session)
-            }
-
-            PairedQuicHostFailure.SESSION_CLOSED -> {
-                getString(R.string.paired_quic_hosts_failure_closed)
-            }
-
-            PairedQuicHostFailure.HOST_INFO_FAILED -> {
-                getString(R.string.paired_quic_hosts_failure_host_info)
-            }
-
-            PairedQuicHostFailure.CONTROL_PROBE_FAILED -> {
-                getString(R.string.paired_quic_hosts_failure_control_probe)
-            }
-
-            PairedQuicHostFailure.DISPLAY_CATALOG_FAILED -> {
-                getString(R.string.paired_quic_hosts_failure_display_catalog)
-            }
-
-            null -> {
-                getString(R.string.paired_quic_hosts_failure_session)
-            }
+            owner.completeSelectionHandoff()
+            dismissDisplayPickerFromState()
+            startActivity(DirectDisplayStreamActivity.createIntent(this, target))
+        } finally {
+            Arrays.fill(displayId, 0.toByte())
         }
+    }
 
-    /**
-     * Render a local runtime-unavailable state.
-     */
+    /** Dismiss a sheet because retained state no longer selects a host. */
+    private fun dismissDisplayPickerFromState() {
+        val dialog = displayPickerDialog ?: return
+        suppressDisplayPickerDismiss = true
+        try {
+            dialog.dismiss()
+        } finally {
+            suppressDisplayPickerDismiss = false
+        }
+    }
+
+    /** Render a local runtime-unavailable state without exposing transport details. */
     private fun showUnavailable() {
         val activityBinding = binding ?: return
-        activityBinding.pairedQuicHostsRefresh.isEnabled = false
+        activityBinding.pairedQuicHostsToolbar.menu
+            .findItem(R.id.action_refresh_hosts)
+            ?.isEnabled = false
         activityBinding.pairedQuicHostsLoadError.setText(R.string.paired_quic_hosts_unavailable)
-        activityBinding.pairedQuicHostsLoadError.visibility = View.VISIBLE
-        activityBinding.pairedQuicHostsEmpty.visibility = View.GONE
+        activityBinding.pairedQuicHostsErrorCard.visibility = View.VISIBLE
+        activityBinding.pairingInvitationEntry.visibility = View.GONE
+        activityBinding.pairedQuicHostsContainer.visibility = View.GONE
     }
 
     companion object {
@@ -742,7 +637,7 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         private const val STATE_PAIRING_ENTRY_STATUS = "pairing_entry_status"
 
         /**
-         * Build an explicit in-app Intent for the paired QUIC Host directory.
+         * Build an explicit in-app Intent for the paired-host product home.
          *
          * @param context Launching context.
          * @return Explicit Activity Intent.

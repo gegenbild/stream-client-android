@@ -80,7 +80,7 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix ".noirdebug"
-            resValue "string", "app_label", "Diana"
+            resValue "string", "app_label", "Artemis"
 
             // Instrumentation shares the target APK's Kotlin runtime. Keep debug unshrunk so
             // test-only calls to Kotlin facade classes cannot be subtracted from the test APK

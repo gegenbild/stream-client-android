@@ -1,4 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="profileAccent">#FF4081</color>
+
+    <!-- Artemis product palette. Keep semantic roles here instead of hard-coding Views. -->
+    <color name="artemis_background">#0A1017</color>
+    <color name="artemis_surface">#101821</color>
+    <color name="artemis_surface_container">#17212C</color>
+    <color name="artemis_surface_container_high">#202C38</color>
+    <color name="artemis_outline">#344454</color>
+    <color name="artemis_primary">#69B9FF</color>
+    <color name="artemis_on_primary">#003353</color>
+    <color name="artemis_primary_container">#123D59</color>
+    <color name="artemis_on_primary_container">#D5ECFF</color>
+    <color name="artemis_text_primary">#F4F7FA</color>
+    <color name="artemis_text_secondary">#AAB7C4</color>
+    <color name="artemis_success">#66DDA6</color>
+    <color name="artemis_warning">#F5C76B</color>
+    <color name="artemis_error">#FF8E86</color>
 </resources>

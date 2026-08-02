@@ -9,11 +9,13 @@ import android.os.Looper
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
-import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.lifecycle.ViewModelProvider
+import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ApplicationProvider
+import com.google.android.material.appbar.MaterialToolbar
 import com.google.zxing.client.android.Intents
+import com.limelight.databinding.ItemPairedQuicHostBinding
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.preferences.StreamSettings
 import org.junit.Assert.assertEquals
@@ -28,6 +30,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowDialog
 
 /**
  * Exercises the paired QUIC Host Activity's explicit Display-selection boundary.
@@ -35,9 +38,7 @@ import org.robolectric.Shadows.shadowOf
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
 class PairedQuicHostsActivityTest {
-    /**
-     * Verifies a READY Host presents Displays without implicitly selecting Desktop.
-     */
+    /** Verifies host and display surfaces stay separate and never start a screen implicitly. */
     @Test
     fun readyHostRequiresExplicitDisplaySelection() {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -60,8 +61,8 @@ class PairedQuicHostsActivityTest {
                     .findViewById<TextView>(R.id.paired_quic_hosts_intro)
                     .text
                     .toString()
-            assertTrue(intro.contains("select the exact screen"))
-            assertTrue(intro.contains("never starts Desktop"))
+            assertTrue(intro.contains("pick the exact screen"))
+            assertFalse(intro.contains("Desktop"))
             assertEquals(
                 View.VISIBLE,
                 activity.findViewById<View>(R.id.paired_quic_hosts_title).visibility,
@@ -71,6 +72,7 @@ class PairedQuicHostsActivityTest {
                 PairedQuicHostsActivity::class.java.getDeclaredMethod(
                     "render",
                     PairedQuicHostsModel::class.java,
+                    String::class.java,
                 )
             render.isAccessible = true
             render.invoke(
@@ -110,73 +112,47 @@ class PairedQuicHostsActivityTest {
                     ),
                     loadFailed = false,
                 ),
+                "01020304-0506-0708-090a-0b0c0d0e0f10",
             )
-            val row =
-                activity
-                    .findViewById<LinearLayout>(R.id.paired_quic_hosts_container)
-                    .getChildAt(0)
-            val state =
-                row
-                    .findViewById<TextView>(R.id.paired_quic_host_state)
-                    .text
-                    .toString()
-            val ping =
-                row
-                    .findViewById<TextView>(R.id.paired_quic_host_ping)
-                    .text
-                    .toString()
-            val displays =
-                row
-                    .findViewById<TextView>(R.id.paired_quic_host_displays)
-                    .text
-                    .toString()
-            val choices =
-                row.findViewById<LinearLayout>(
-                    R.id.paired_quic_host_display_choices,
-                )
-            assertEquals(
-                activity.getString(R.string.paired_quic_hosts_state_ready),
-                state,
-            )
-            assertTrue(ping.contains("accepted by the local send queue"))
-            assertTrue(ping.contains("waiting for the Host response"))
-            assertTrue(displays.contains("1 available"))
-            assertTrue(displays.contains("choose one"))
-            assertEquals(1, choices.childCount)
-            assertTrue((choices.getChildAt(0) as Button).text.contains("Desktop"))
-            assertTrue((choices.getChildAt(0) as Button).text.startsWith("Screen 1:"))
-            assertFalse((choices.getChildAt(0) as Button).text.contains("Selected"))
+            shadowOf(Looper.getMainLooper()).idle()
 
-            assertTrue(row.performClick())
+            val hosts =
+                activity.findViewById<RecyclerView>(R.id.paired_quic_hosts_container)
+            assertEquals(1, hosts.adapter?.itemCount)
+            assertEquals(
+                View.GONE,
+                activity.findViewById<View>(R.id.pairing_invitation_entry).visibility,
+            )
+            val hostRow = boundItemView(hosts, 0)
+            assertEquals(
+                activity.resources.getQuantityString(
+                    R.plurals.paired_quic_hosts_screen_count,
+                    1,
+                    1,
+                ),
+                hostRow.findViewById<TextView>(R.id.paired_quic_host_state).text.toString(),
+            )
+            assertFalse(hostRow.toString().contains("01020304"))
+
+            val picker = requireNotNull(ShadowDialog.getLatestDialog())
+            val screens =
+                picker.findViewById<RecyclerView>(R.id.host_display_picker_screens)
+            assertEquals(1, screens.adapter?.itemCount)
+            assertTrue(
+                picker
+                    .findViewById<TextView>(R.id.host_display_picker_status)
+                    .text
+                    .contains("Select one screen"),
+            )
             assertNull(shadowOf(activity).nextStartedActivity)
 
-            var capturedHostId: String? = null
-            var capturedDisplayId = ByteArray(0)
-            activity.streamLaunchPreparer = { hostId, displayId ->
-                capturedHostId = hostId
-                capturedDisplayId = displayId.clone()
-                DirectDisplayLaunchTarget(hostId, displayId, 7)
-            }
-            assertTrue((choices.getChildAt(0) as Button).performClick())
-
+            val screenRow = boundItemView(screens, 0)
             assertEquals(
-                "01020304-0506-0708-090a-0b0c0d0e0f10",
-                capturedHostId,
+                "Desktop",
+                screenRow.findViewById<TextView>(R.id.quic_display_name).text.toString(),
             )
-            assertEquals(1, capturedDisplayId.last().toInt())
-            val launched = shadowOf(activity).nextStartedActivity
-            assertEquals(
-                DirectDisplayStreamActivity::class.java.name,
-                launched.component?.className,
-            )
-            assertEquals(3, requireNotNull(launched.extras).keySet().size)
-            val launchTarget =
-                requireNotNull(
-                    DirectDisplayStreamActivity.decodeLaunchTarget(launched),
-                )
-            assertEquals(capturedHostId, launchTarget.hostId)
-            assertEquals(7L, launchTarget.catalogRevision)
-            assertEquals(1, launchTarget.copyDisplayId().last().toInt())
+            assertTrue(screenRow.isClickable)
+            assertNull(shadowOf(activity).nextStartedActivity)
         } finally {
             controller.pause().stop().destroy()
             val application =
@@ -217,6 +193,7 @@ class PairedQuicHostsActivityTest {
                 PairedQuicHostsActivity::class.java.getDeclaredMethod(
                     "render",
                     PairedQuicHostsModel::class.java,
+                    String::class.java,
                 )
             render.isAccessible = true
             render.invoke(
@@ -242,19 +219,28 @@ class PairedQuicHostsActivityTest {
                     ),
                     loadFailed = false,
                 ),
+                "01020304-0506-0708-090a-0b0c0d0e0f10",
             )
+            shadowOf(Looper.getMainLooper()).idle()
 
-            val row =
-                activity
-                    .findViewById<LinearLayout>(R.id.paired_quic_hosts_container)
-                    .getChildAt(0)
+            val picker = requireNotNull(ShadowDialog.getLatestDialog())
             val choices =
-                row.findViewById<LinearLayout>(
-                    R.id.paired_quic_host_display_choices,
+                picker.findViewById<RecyclerView>(R.id.host_display_picker_screens)
+            assertEquals(32, choices.adapter?.itemCount)
+            assertEquals(
+                "Screen 1",
+                boundItemView(choices, 0)
+                    .findViewById<TextView>(R.id.quic_display_name)
+                    .text
+                    .toString(),
             )
-            assertEquals(32, choices.childCount)
-            assertFalse((choices.getChildAt(0) as Button).text.contains("Selected"))
-            assertFalse((choices.getChildAt(31) as Button).text.contains("Selected"))
+            assertEquals(
+                "Screen 32",
+                boundItemView(choices, 31)
+                    .findViewById<TextView>(R.id.quic_display_name)
+                    .text
+                    .toString(),
+            )
         } finally {
             controller.pause().stop().destroy()
             val application =
@@ -279,42 +265,29 @@ class PairedQuicHostsActivityTest {
                 .resume()
         try {
             val activity = controller.get()
-            val render =
-                PairedQuicHostsActivity::class.java.getDeclaredMethod(
-                    "render",
-                    PairedQuicHostsModel::class.java,
+            val host =
+                PairedQuicHostModel(
+                    "01020304-0506-0708-090a-0b0c0d0e0f10",
+                    "sunshine.local",
+                    47989,
+                    PairedQuicHostConnectionState.STARTING,
+                    PairedQuicHostInfoProbeState.NOT_SENT,
+                    null,
+                    null,
+                    null,
+                    null,
                 )
-            render.isAccessible = true
-            render.invoke(
-                activity,
-                PairedQuicHostsModel(
-                    listOf(
-                        PairedQuicHostModel(
-                            "01020304-0506-0708-090a-0b0c0d0e0f10",
-                            "sunshine.local",
-                            47989,
-                            PairedQuicHostConnectionState.STARTING,
-                            PairedQuicHostInfoProbeState.NOT_SENT,
-                            null,
-                            null,
-                            null,
-                            null,
-                        ),
-                    ),
-                    loadFailed = false,
-                ),
+            var selections = 0
+            val rowBinding = ItemPairedQuicHostBinding.inflate(activity.layoutInflater)
+            PairedQuicHostAdapter.HostViewHolder(rowBinding) { ++selections }.bind(host)
+            val row = rowBinding.root
+            assertFalse(row.isEnabled)
+            assertEquals(
+                activity.getString(R.string.paired_quic_hosts_connecting),
+                row.findViewById<TextView>(R.id.paired_quic_host_state).text.toString(),
             )
-
-            val row =
-                activity
-                    .findViewById<LinearLayout>(R.id.paired_quic_hosts_container)
-                    .getChildAt(0)
-            assertFalse(row.isClickable)
-            assertFalse(
-                row
-                    .findViewById<Button>(R.id.paired_quic_host_choose_screen)
-                    .isEnabled,
-            )
+            row.performClick()
+            assertEquals(0, selections)
         } finally {
             controller.pause().stop().destroy()
             val application =
@@ -807,8 +780,9 @@ class PairedQuicHostsActivityTest {
             val activity = controller.get()
             assertTrue(
                 activity
-                    .findViewById<Button>(R.id.paired_quic_hosts_settings)
-                    .performClick(),
+                    .findViewById<MaterialToolbar>(R.id.paired_quic_hosts_toolbar)
+                    .menu
+                    .performIdentifierAction(R.id.action_stream_settings, 0),
             )
             assertEquals(
                 StreamSettings::class.java.name,
@@ -859,5 +833,18 @@ class PairedQuicHostsActivityTest {
                 ApplicationProvider.getApplicationContext<ArtemisApplication>()
             application.quicSecurityRuntime.close()
         }
+    }
+
+    /** Inflate and bind one RecyclerView item synchronously for view-boundary assertions. */
+    @Suppress("UNCHECKED_CAST")
+    private fun boundItemView(
+        recyclerView: RecyclerView,
+        position: Int,
+    ): View {
+        val adapter =
+            requireNotNull(recyclerView.adapter) as RecyclerView.Adapter<RecyclerView.ViewHolder>
+        val holder = adapter.createViewHolder(recyclerView, adapter.getItemViewType(position))
+        adapter.bindViewHolder(holder, position)
+        return holder.itemView
     }
 }

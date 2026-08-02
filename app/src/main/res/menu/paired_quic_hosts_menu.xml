@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/action_pair_host"
+        android:icon="@drawable/ic_qr_code_24"
+        android:title="@string/pairing_invitation_scan_qr"
+        app:showAsAction="always" />
+
+    <item
+        android:id="@+id/action_refresh_hosts"
+        android:icon="@drawable/ic_refresh_24"
+        android:title="@string/paired_quic_hosts_refresh"
+        app:showAsAction="ifRoom" />
+
+    <item
+        android:id="@+id/action_paste_invitation"
+        android:title="@string/pairing_invitation_paste"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_stream_settings"
+        android:icon="@drawable/ic_settings_24"
+        android:title="@string/paired_quic_hosts_settings"
+        app:showAsAction="never" />
+
+</menu>

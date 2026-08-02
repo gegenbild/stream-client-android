@@ -6,7 +6,7 @@
         by AppBaseTheme from res/values-vXX/styles.xml on newer devices.
 
     -->
-    <style name="AppBaseTheme" parent="Theme.MaterialComponents.NoActionBar">
+    <style name="AppBaseTheme" parent="Theme.Material3.Dark.NoActionBar">
         <!--
             Theme customizations available in newer API levels can go in
             res/values-vXX/styles.xml, while customizations related to
@@ -19,10 +19,20 @@
         <!-- All customizations that are NOT specific to a particular API-level can go here. -->
         <item name="android:windowActionBar">false</item>
         <item name="android:windowNoTitle">true</item>
-        <item name="android:statusBarColor">#1A1A1A</item>
-        <item name="android:navigationBarColor">#1A1A1A</item>
-        <item name="android:colorBackground">#1A1A1A</item>
-        <item name="android:windowBackground">#1A1A1A</item>
+        <item name="colorPrimary">@color/artemis_primary</item>
+        <item name="colorOnPrimary">@color/artemis_on_primary</item>
+        <item name="colorPrimaryContainer">@color/artemis_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/artemis_on_primary_container</item>
+        <item name="colorSurface">@color/artemis_surface</item>
+        <item name="colorOnSurface">@color/artemis_text_primary</item>
+        <item name="colorOnSurfaceVariant">@color/artemis_text_secondary</item>
+        <item name="colorOutline">@color/artemis_outline</item>
+        <item name="colorError">@color/artemis_error</item>
+        <item name="android:statusBarColor">@color/artemis_background</item>
+        <item name="android:navigationBarColor">@color/artemis_background</item>
+        <item name="android:colorBackground">@color/artemis_background</item>
+        <item name="android:windowBackground">@color/artemis_background</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 
     <style name="StreamBaseTheme" parent="AppBaseTheme">

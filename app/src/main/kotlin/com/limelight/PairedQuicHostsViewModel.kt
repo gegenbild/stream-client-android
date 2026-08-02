@@ -20,11 +20,19 @@ internal class PairedQuicHostsViewModel(
     gateway: PairedQuicHostsGateway,
 ) : ViewModel() {
     private val visibilityLock = Any()
+    private val selectionLock = Any()
     private val mutableModels =
         MutableStateFlow(PairedQuicHostsModel(emptyList(), loadFailed = false))
+    private val mutableSelectedHostId = MutableStateFlow<String?>(null)
     private val controller =
         PairedQuicHostsController(gateway) { model ->
             mutableModels.value = model
+            synchronized(selectionLock) {
+                val selectedHostId = mutableSelectedHostId.value
+                if (selectedHostId != null && model.hosts.none { it.hostId == selectedHostId }) {
+                    mutableSelectedHostId.value = null
+                }
+            }
         }
     private var foregroundRetained = false
 
@@ -35,6 +43,15 @@ internal class PairedQuicHostsViewModel(
      * newest value without retaining an obsolete Activity or View hierarchy.
      */
     val models: StateFlow<PairedQuicHostsModel> = mutableModels.asStateFlow()
+
+    /**
+     * Host whose display picker is currently visible.
+     *
+     * <p>The cryptographic ID remains internal state and is never rendered. Retaining this value
+     * in the ViewModel lets configuration replacement rebuild the same picker without duplicating
+     * its authenticated connection.
+     */
+    val selectedHostId: StateFlow<String?> = mutableSelectedHostId.asStateFlow()
 
     /**
      * Enter the foreground and refresh once for a new visible lifecycle.
@@ -77,6 +94,9 @@ internal class PairedQuicHostsViewModel(
                 }
             }
         if (shouldStop) {
+            synchronized(selectionLock) {
+                mutableSelectedHostId.value = null
+            }
             controller.stop()
         }
     }
@@ -85,7 +105,71 @@ internal class PairedQuicHostsViewModel(
      * Reload the durable Paired Host directory on explicit user request.
      */
     fun refresh() {
+        synchronized(selectionLock) {
+            mutableSelectedHostId.value = null
+        }
         controller.refresh()
+    }
+
+    /**
+     * Select one exact paired host and start or retain only its Picker Connection.
+     *
+     * @param hostId Canonical cryptographic Host ID from the current model.
+     * @return Whether the current directory accepted the selection.
+     */
+    fun selectHost(hostId: String): Boolean {
+        val host = models.value.hosts.firstOrNull { it.hostId == hostId } ?: return false
+        val previous =
+            synchronized(selectionLock) {
+                val retained = mutableSelectedHostId.value
+                mutableSelectedHostId.value = hostId
+                retained
+            }
+        if (previous != null && previous != hostId) {
+            controller.releaseScreensForHost(previous)
+        }
+        if (
+            previous == hostId &&
+            host.connectionState != PairedQuicHostConnectionState.IDLE &&
+            host.connectionState != PairedQuicHostConnectionState.FAILED
+        ) {
+            return true
+        }
+        val accepted = controller.loadScreensForHost(hostId)
+        if (!accepted) {
+            synchronized(selectionLock) {
+                if (mutableSelectedHostId.value == hostId) {
+                    mutableSelectedHostId.value = null
+                }
+            }
+        }
+        return accepted
+    }
+
+    /** Retry the currently selected host after an actionable connection or catalog failure. */
+    fun retrySelectedHost(): Boolean {
+        val hostId = synchronized(selectionLock) { mutableSelectedHostId.value } ?: return false
+        return controller.loadScreensForHost(hostId)
+    }
+
+    /**
+     * Dismiss the current display picker and synchronously release its connection ownership.
+     */
+    fun clearHostSelection() {
+        val hostId =
+            synchronized(selectionLock) {
+                val selected = mutableSelectedHostId.value
+                mutableSelectedHostId.value = null
+                selected
+            }
+        hostId?.let(controller::releaseScreensForHost)
+    }
+
+    /** Clear only picker presentation after [prepareStreamLaunch] has already detached its handle. */
+    fun completeSelectionHandoff() {
+        synchronized(selectionLock) {
+            mutableSelectedHostId.value = null
+        }
     }
 
     /**
@@ -114,6 +198,9 @@ internal class PairedQuicHostsViewModel(
     override fun onCleared() {
         synchronized(visibilityLock) {
             foregroundRetained = false
+        }
+        synchronized(selectionLock) {
+            mutableSelectedHostId.value = null
         }
         controller.close()
     }

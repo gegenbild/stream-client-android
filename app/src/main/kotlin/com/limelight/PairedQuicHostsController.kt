@@ -127,6 +127,9 @@ internal enum class PairedQuicHostFailure {
  * @property displayCatalogFailureStatus Defined Host failure status when the request failed.
  * @property displayCatalogRevision Nonzero opaque revision of [displays], or `null`.
  * @property displays Last fully validated Host Display snapshot.
+ * @property lastAuthenticatedDisplayName Most recent process-local name received through an
+ * authenticated Host response. This value is presentation-only and never identifies or routes a
+ * Host.
  */
 internal data class PairedQuicHostModel(
     val hostId: String,
@@ -144,6 +147,7 @@ internal data class PairedQuicHostModel(
     val displayCatalogFailureStatus: ProtocolV1FailureStatus? = null,
     val displayCatalogRevision: Long? = null,
     val displays: List<QuicDisplayTarget> = emptyList(),
+    val lastAuthenticatedDisplayName: String? = null,
 )
 
 /**
@@ -241,6 +245,7 @@ internal class PairedQuicHostsController(
      */
     private val refreshPublicationLock = Any()
     private val entries = LinkedHashMap<String, Entry>()
+    private val authenticatedDisplayNames = LinkedHashMap<String, String>()
     private var closed = false
     private var nextAttempt = 1L
     private var refreshGeneration = 0L
@@ -306,6 +311,10 @@ internal class PairedQuicHostsController(
                                 null,
                                 null,
                                 null,
+                                lastAuthenticatedDisplayName =
+                                    synchronized(lock) {
+                                        authenticatedDisplayNames[canonicalHostId]
+                                    },
                             ),
                         )
                     retained = true
@@ -360,6 +369,7 @@ internal class PairedQuicHostsController(
                     null
                 } else {
                     entries.putAll(replacements)
+                    authenticatedDisplayNames.keys.retainAll(entries.keys)
                     rebuildModelLocked(loadFailed = false)
                 }
             }
@@ -510,6 +520,32 @@ internal class PairedQuicHostsController(
     }
 
     /**
+     * Release one host's Picker Connection and return its row to the paired idle state.
+     *
+     * <p>The attempt generation is invalidated under the controller lock before the detached
+     * handle closes. A synchronous start still returning on another thread therefore cannot
+     * republish callbacks or retain ownership after the picker has been dismissed.
+     *
+     * @param hostId Canonical Host UUID from [PairedQuicHostModel.hostId].
+     * @return Whether a current row was reset.
+     */
+    fun releaseScreensForHost(hostId: String): Boolean {
+        val detached: StreamingSessionHandle?
+        val published: PairedQuicHostsModel
+        synchronized(lock) {
+            if (closed) {
+                return false
+            }
+            val entry = entries[hostId] ?: return false
+            detached = detachEntryLocked(entry, resetModel = true)
+            published = rebuildModelLocked(loadFailed = currentModel.loadFailed)
+        }
+        closeHandle(detached)
+        onModelChanged(published)
+        return true
+    }
+
+    /**
      * Atomically hand one exact Display to a new direct-stream owner.
      *
      * <p>The current row must still be READY with a complete nonzero-revision catalog, and the
@@ -615,6 +651,7 @@ internal class PairedQuicHostsController(
                     closed = true
                     val detached = detachAllLocked(resetModels = false)
                     clearEntriesLocked()
+                    authenticatedDisplayNames.clear()
                     currentModel = PairedQuicHostsModel(emptyList(), loadFailed = false)
                     detached
                 }
@@ -926,10 +963,12 @@ internal class PairedQuicHostsController(
                 Arrays.fill(responseHostId, 0.toByte())
             }
         if (valid) {
+            authenticatedDisplayNames[entry.model.hostId] = event.response.displayName
             entry.model =
                 entry.model.copy(
                     hostInfoProbeState = PairedQuicHostInfoProbeState.AUTHENTICATED,
                     hostInfo = event.response,
+                    lastAuthenticatedDisplayName = event.response.displayName,
                     failure = null,
                     transportFailure = null,
                 )
@@ -1362,32 +1401,47 @@ internal class PairedQuicHostsController(
     private fun detachAllLocked(resetModels: Boolean): List<StreamingSessionHandle> {
         val handles = ArrayList<StreamingSessionHandle>()
         for (entry in entries.values) {
-            entry.attempt = nextAttempt++
-            entry.handle?.let(handles::add)
-            entry.handle = null
-            entry.hostInfoAttempted = false
-            entry.readyGeneration = null
-            entry.deferredHostInfo = null
-            entry.deferredHostPings.clear()
-            clearDisplayCatalogProgressLocked(entry)
-            if (resetModels) {
-                entry.model =
-                    entry.model.copy(
-                        connectionState = PairedQuicHostConnectionState.IDLE,
-                        hostInfoProbeState = PairedQuicHostInfoProbeState.NOT_SENT,
-                        hostInfoCorrelationId = null,
-                        hostInfo = null,
-                        failure = null,
-                        transportFailure = null,
-                        displayCatalogState = PairedQuicDisplayCatalogState.NOT_REQUESTED,
-                        displayCatalogCorrelationId = null,
-                        displayCatalogFailureStatus = null,
-                        displayCatalogRevision = null,
-                        displays = emptyList(),
-                    )
-            }
+            detachEntryLocked(entry, resetModels)?.let(handles::add)
         }
         return handles
+    }
+
+    /**
+     * Invalidate one entry and optionally restore its idle presentation under [lock].
+     *
+     * @param entry Controller-owned entry.
+     * @param resetModel Whether the public row returns to the paired idle state.
+     * @return Detached handle that must close outside [lock].
+     */
+    private fun detachEntryLocked(
+        entry: Entry,
+        resetModel: Boolean,
+    ): StreamingSessionHandle? {
+        entry.attempt = nextAttempt++
+        val detached = entry.handle
+        entry.handle = null
+        entry.hostInfoAttempted = false
+        entry.readyGeneration = null
+        entry.deferredHostInfo = null
+        entry.deferredHostPings.clear()
+        clearDisplayCatalogProgressLocked(entry)
+        if (resetModel) {
+            entry.model =
+                entry.model.copy(
+                    connectionState = PairedQuicHostConnectionState.IDLE,
+                    hostInfoProbeState = PairedQuicHostInfoProbeState.NOT_SENT,
+                    hostInfoCorrelationId = null,
+                    hostInfo = null,
+                    failure = null,
+                    transportFailure = null,
+                    displayCatalogState = PairedQuicDisplayCatalogState.NOT_REQUESTED,
+                    displayCatalogCorrelationId = null,
+                    displayCatalogFailureStatus = null,
+                    displayCatalogRevision = null,
+                    displays = emptyList(),
+                )
+        }
+        return detached
     }
 
     /**
