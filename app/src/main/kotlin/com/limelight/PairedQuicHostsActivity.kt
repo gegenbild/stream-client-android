@@ -1,35 +1,71 @@
 package com.limelight
 
+import android.Manifest
 import android.content.Context
+import android.content.DialogInterface
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.limelight.databinding.ActivityPairedQuicHostsBinding
+import com.limelight.databinding.DialogPairingInvitationPasteBinding
 import com.limelight.databinding.ItemPairedQuicHostBinding
 import com.limelight.nvstream.quic.HostSecurityBinding
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.preferences.StreamSettings
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.journeyapps.barcodescanner.ScanOptions
 import java.util.Arrays
 import kotlinx.coroutines.launch
 
 /**
- * Displays durable paired QUIC endpoints and their authenticated Host Display choices.
+ * Accepts strict pairing invitations and displays authenticated Host Display choices.
  *
  * <p>Selecting a Host first establishes an authenticated connection and retrieves its current
  * Display Catalog. A Display button always selects its opaque ID; labels are presentation-only.
- * Views belong only to this Activity instance, while [PairedQuicHostsViewModel] retains the
+ * QR scanning and paste fallback share [PairingInvitationIntake]. Views and invitation-entry
+ * dialogs belong only to this Activity instance, while [PairedQuicHostsViewModel] retains the
  * controller and its Picker Connection across configuration replacement.
  */
 class PairedQuicHostsActivity : AppCompatActivity() {
     private var binding: ActivityPairedQuicHostsBinding? = null
     private var stateOwner: PairedQuicHostsViewModel? = null
+    private var pairingEntryStatus = NO_STATUS
+
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            onCameraPermissionResult(granted)
+        }
+    private val qrScanLauncher =
+        registerForActivityResult(SecurePairingScanContract()) { result ->
+            onPairingQrScanResult(result)
+        }
+
+    /** Test seam for observing the action-scoped runtime permission request. */
+    internal var cameraPermissionRequester: (() -> Unit)? = null
+
+    /** Test seam for observing the QR scanner launch independently of camera hardware. */
+    internal var pairingQrScannerLauncher: (() -> Unit)? = null
+
+    /** Test seam for replacing only the strict invitation-ingress boundary. */
+    internal var pairingInvitationIntake:
+        ((String) -> PairingInvitationIntakeResult)? = null
+
+    /** Activity-owned paste dialog exposed only for lifecycle and view-boundary tests. */
+    internal var activePasteInvitationDialog: AlertDialog? = null
+        private set
 
     /**
      * Narrow launch seam replaced by tests without exposing runtime or credential state.
@@ -51,6 +87,16 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         binding = activityBinding
         setContentView(activityBinding.root)
         bindNavigation(activityBinding)
+        bindPairingEntry(activityBinding)
+        pairingEntryStatus = savedInstanceState?.getInt(STATE_PAIRING_ENTRY_STATUS) ?: NO_STATUS
+        renderPairingEntryStatus()
+
+        cameraPermissionRequester = {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+        pairingQrScannerLauncher = {
+            qrScanLauncher.launch(pairingQrScanOptions())
+        }
 
         val runtime =
             try {
@@ -59,6 +105,9 @@ class PairedQuicHostsActivity : AppCompatActivity() {
                 showUnavailable()
                 return
             }
+        pairingInvitationIntake = { invitationUri ->
+            PairingInvitationIntake.open(runtime, invitationUri)
+        }
         val owner =
             ViewModelProvider(
                 this,
@@ -106,10 +155,25 @@ class PairedQuicHostsActivity : AppCompatActivity() {
      * truly discarded, but retains it across configuration replacement.
      */
     override fun onDestroy() {
+        activePasteInvitationDialog?.dismiss()
+        activePasteInvitationDialog = null
         streamLaunchPreparer = null
+        cameraPermissionRequester = null
+        pairingQrScannerLauncher = null
+        pairingInvitationIntake = null
         stateOwner = null
         binding = null
         super.onDestroy()
+    }
+
+    /**
+     * Persist only the non-sensitive pairing-entry disposition across Activity recreation.
+     *
+     * @param outState Framework state bundle.
+     */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_PAIRING_ENTRY_STATUS, pairingEntryStatus)
     }
 
     /**
@@ -123,6 +187,212 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         }
         activityBinding.pairedQuicHostsSettings.setOnClickListener {
             startActivity(Intent(this, StreamSettings::class.java))
+        }
+    }
+
+    /**
+     * Install invitation-only pairing actions on the screen picker.
+     *
+     * @param activityBinding Current Activity view binding.
+     */
+    private fun bindPairingEntry(activityBinding: ActivityPairedQuicHostsBinding) {
+        activityBinding.pairingInvitationScanQr.setOnClickListener {
+            startPairingQrScan()
+        }
+        activityBinding.pairingInvitationPaste.setOnClickListener {
+            showPasteInvitationDialog()
+        }
+    }
+
+    /**
+     * Request camera access only after the user chooses the QR action, or launch immediately.
+     */
+    private fun startPairingQrScan() {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            showPairingEntryStatus(R.string.pairing_invitation_camera_unavailable)
+            return
+        }
+        if (
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            launchPairingQrScanner()
+        } else {
+            cameraPermissionRequester?.invoke()
+        }
+    }
+
+    /**
+     * Continue or reject the pending QR action after Android resolves camera permission.
+     *
+     * @param granted Whether the user granted camera access.
+     */
+    internal fun onCameraPermissionResult(granted: Boolean) {
+        if (granted) {
+            launchPairingQrScanner()
+        } else {
+            showPairingEntryStatus(R.string.pairing_invitation_camera_denied)
+        }
+    }
+
+    /**
+     * Launch an unlocked, silent, QR-only scanner without enabling barcode image capture.
+     */
+    private fun launchPairingQrScanner() {
+        pairingQrScannerLauncher?.invoke()
+    }
+
+    /**
+     * Construct the bounded scanner contract configuration.
+     *
+     * @return QR-only scanner options.
+     */
+    internal fun pairingQrScanOptions(): ScanOptions =
+        ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt(getString(R.string.pairing_invitation_scan_prompt))
+            .setBeepEnabled(false)
+            .setBarcodeImageEnabled(false)
+            .setOrientationLocked(false)
+            .setCaptureActivity(SecurePairingCaptureActivity::class.java)
+
+    /**
+     * Route one sanitized scanner result into the existing pairing review flow.
+     *
+     * @param result Non-sensitive result from the secure camera Activity.
+     */
+    internal fun onPairingQrScanResult(result: SecurePairingScanResult) {
+        when (result) {
+            is SecurePairingScanResult.Review -> {
+                launchPairingReview(result.sessionId)
+            }
+
+            SecurePairingScanResult.Cancelled -> {
+                showPairingEntryStatus(R.string.pairing_invitation_scan_cancelled)
+            }
+
+            SecurePairingScanResult.Invalid -> {
+                showPairingEntryStatus(R.string.pairing_invitation_scanned_invalid)
+            }
+
+            SecurePairingScanResult.Unavailable -> {
+                showPairingEntryStatus(R.string.pairing_invitation_intake_unavailable)
+            }
+        }
+    }
+
+    /**
+     * Present a non-retained fallback field for pasting an exact invitation URI.
+     *
+     * <p>The dialog disables view-state saving and clears its text on every dismissal so a bearer
+     * URI is not copied into Activity restoration state.
+     */
+    private fun showPasteInvitationDialog() {
+        val dialogBinding = DialogPairingInvitationPasteBinding.inflate(layoutInflater)
+        val input = dialogBinding.pairingInvitationPasteInput
+        val dialog =
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.pairing_invitation_paste_title)
+                .setView(dialogBinding.root)
+                .setNegativeButton(R.string.pairing_invitation_cancel, null)
+                .setPositiveButton(R.string.pairing_invitation_paste_open, null)
+                .create()
+        activePasteInvitationDialog = dialog
+        dialog.setOnShowListener {
+            dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val invitationUri = input.text?.toString().orEmpty()
+                input.text?.clear()
+                dialog.dismiss()
+                submitPairingInvitation(invitationUri)
+            }
+        }
+        dialog.setOnDismissListener {
+            input.text?.clear()
+            if (activePasteInvitationDialog === dialog) {
+                activePasteInvitationDialog = null
+            }
+        }
+        dialog.show()
+    }
+
+    /**
+     * Open one exact invitation and launch the existing sanitized review flow.
+     *
+     * @param invitationUri Exact QR or pasted text; whitespace is not normalized.
+     */
+    internal fun submitPairingInvitation(invitationUri: String) {
+        val result =
+            pairingInvitationIntake?.invoke(invitationUri)
+                ?: PairingInvitationIntakeResult.Unavailable
+        when (result) {
+            is PairingInvitationIntakeResult.Review -> {
+                launchPairingReview(result.sessionId)
+            }
+
+            PairingInvitationIntakeResult.Invalid -> {
+                showPairingEntryStatus(R.string.pairing_invitation_scanned_invalid)
+            }
+
+            PairingInvitationIntakeResult.Unavailable -> {
+                showPairingEntryStatus(R.string.pairing_invitation_intake_unavailable)
+            }
+        }
+    }
+
+    /**
+     * Launch the existing sanitized review contract for one retained invitation session.
+     *
+     * @param sessionId Opaque process-local review session identifier.
+     */
+    private fun launchPairingReview(sessionId: String) {
+        showPairingEntryStatus(NO_STATUS)
+        try {
+            startActivity(
+                PairingReviewContract.sessionIntent(this, sessionId),
+            )
+        } catch (_: RuntimeException) {
+            runtimeOrNull()?.let { runtime ->
+                runtime.cancel(sessionId)
+                runtime.dismissResult(sessionId)
+            }
+            showPairingEntryStatus(R.string.pairing_invitation_intake_unavailable)
+        }
+    }
+
+    /**
+     * Resolve the process security runtime without retaining it in a View or dialog.
+     *
+     * @return Runtime, or `null` when application initialization failed.
+     */
+    private fun runtimeOrNull() =
+        try {
+            (application as ArtemisApplication).quicSecurityRuntime
+        } catch (_: RuntimeException) {
+            null
+        }
+
+    /**
+     * Render one non-sensitive invitation-entry disposition.
+     *
+     * @param statusString String resource, or [NO_STATUS] to clear the status.
+     */
+    private fun showPairingEntryStatus(
+        @StringRes statusString: Int,
+    ) {
+        pairingEntryStatus = statusString
+        renderPairingEntryStatus()
+    }
+
+    /** Render the retained invitation-entry disposition on the current view tree. */
+    private fun renderPairingEntryStatus() {
+        val status = binding?.pairingInvitationEntryStatus ?: return
+        if (pairingEntryStatus == NO_STATUS) {
+            status.text = null
+            status.visibility = View.GONE
+        } else {
+            status.setText(pairingEntryStatus)
+            status.visibility = View.VISIBLE
         }
     }
 
@@ -468,6 +738,9 @@ class PairedQuicHostsActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val NO_STATUS = 0
+        private const val STATE_PAIRING_ENTRY_STATUS = "pairing_entry_status"
+
         /**
          * Build an explicit in-app Intent for the paired QUIC Host directory.
          *

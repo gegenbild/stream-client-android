@@ -22,7 +22,7 @@ import java.util.Arrays
 /**
  * Non-exported review and confirmation UI for a protocol-v1 Sunshine pairing invitation.
  *
- * <p>The exported [PairingInvitationActivity] transfers the complete invitation into the
+ * <p>[PairingInvitationIntake] transfers a deep-linked, scanned, or pasted invitation into the
  * process-level [QuicSecurityRuntime] before starting this Activity with only an opaque
  * process-local session identifier. This Activity performs no network work before the user presses
  * Confirm. Invitation hints and stored paired fallback routes remain manually replaceable, while a

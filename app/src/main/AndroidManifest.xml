@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         tools:node="remove" />
@@ -11,6 +12,16 @@
         tools:node="remove" />
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        tools:node="remove" />
+
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.screen.landscape"
+        tools:node="remove" />
+    <uses-feature
+        android:name="android.hardware.wifi"
         tools:node="remove" />
 
     <application
@@ -25,6 +36,21 @@
         android:localeConfig="@xml/locales_config"
         android:theme="@style/AppTheme"
         >
+
+        <activity
+            android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            tools:node="remove" />
+
+        <activity
+            android:name=".SecurePairingCaptureActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="@string/pairing_invitation_scan_qr"
+            android:screenOrientation="fullSensor"
+            android:stateNotNeeded="true"
+            android:theme="@style/zxing_CaptureTheme"
+            android:windowSoftInputMode="stateAlwaysHidden"
+            tools:ignore="DiscouragedApi" />
 
         <activity
             android:name=".PairingInvitationActivity"

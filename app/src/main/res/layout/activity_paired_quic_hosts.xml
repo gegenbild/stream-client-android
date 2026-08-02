@@ -24,6 +24,61 @@
         android:textColor="#D0D0D0"
         android:textSize="16sp" />
 
+    <LinearLayout
+        android:id="@+id/pairing_invitation_entry"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:background="#292929"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:id="@+id/pairing_invitation_entry_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/pairing_invitation_entry_title"
+            android:textColor="@android:color/white"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/pairing_invitation_entry_intro"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/pairing_invitation_entry_intro"
+            android:textColor="#D0D0D0"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/pairing_invitation_scan_qr"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/pairing_invitation_scan_qr" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/pairing_invitation_paste"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/pairing_invitation_paste"
+            android:textAllCaps="false" />
+
+        <TextView
+            android:id="@+id/pairing_invitation_entry_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:accessibilityLiveRegion="polite"
+            android:textColor="#FFCC80"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
+    </LinearLayout>
+
     <Button
         android:id="@+id/paired_quic_hosts_refresh"
         android:layout_width="wrap_content"

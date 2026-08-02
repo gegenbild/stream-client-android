@@ -61,22 +61,25 @@ class PairingInvitationActivity : Activity() {
      * @return Sanitized explicit review Intent.
      */
     private fun transferInvitation(invitationUri: String): Intent {
-        val runtime =
-            runtimeOrNull()
-                ?: return PairingReviewContract.errorIntent(
-                    this,
-                    PairingReviewContract.ERROR_UNAVAILABLE,
-                )
-        val snapshot =
-            try {
-                runtime.openInvitation(invitationUri)
-            } catch (_: RuntimeException) {
-                return PairingReviewContract.errorIntent(
+        return when (val result = PairingInvitationIntake.open(runtimeOrNull(), invitationUri)) {
+            is PairingInvitationIntakeResult.Review -> {
+                PairingReviewContract.sessionIntent(this, result.sessionId)
+            }
+
+            PairingInvitationIntakeResult.Invalid -> {
+                PairingReviewContract.errorIntent(
                     this,
                     PairingReviewContract.ERROR_INVALID,
                 )
             }
-        return PairingReviewContract.sessionIntent(this, snapshot.sessionId)
+
+            PairingInvitationIntakeResult.Unavailable -> {
+                PairingReviewContract.errorIntent(
+                    this,
+                    PairingReviewContract.ERROR_UNAVAILABLE,
+                )
+            }
+        }
     }
 
     /**

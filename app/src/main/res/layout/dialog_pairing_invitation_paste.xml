@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:padding="24dp">
+
+    <EditText
+        android:id="@+id/pairing_invitation_paste_input"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:fontFamily="monospace"
+        android:hint="@string/pairing_invitation_paste_hint"
+        android:imeOptions="flagNoPersonalizedLearning"
+        android:importantForAutofill="noExcludeDescendants"
+        android:inputType="textUri|textNoSuggestions|textMultiLine"
+        android:maxLines="5"
+        android:minLines="2"
+        android:saveEnabled="false" />
+
+</FrameLayout>

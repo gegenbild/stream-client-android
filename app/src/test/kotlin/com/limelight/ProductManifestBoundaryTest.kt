@@ -41,7 +41,7 @@ class ProductManifestBoundaryTest {
         assertTrue(declaredComponents.containsAll(REQUIRED_PRODUCT_COMPONENTS))
     }
 
-    /** The installed product requests only network transport and Android's generated guard. */
+    /** The installed product requests only transport, action-scoped QR capture, and guards. */
     @Test
     fun manifestExposesOnlyProductPermissionsAndNoLegacyHardwareRequirements() {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -52,13 +52,21 @@ class ProductManifestBoundaryTest {
             )
         val permissions = packageInfo.requestedPermissions.orEmpty().toSet()
         assertTrue(permissions.contains(Manifest.permission.INTERNET))
+        assertTrue(permissions.contains(Manifest.permission.CAMERA))
         assertTrue(
             permissions.all { permission ->
                 permission == Manifest.permission.INTERNET ||
+                    permission == Manifest.permission.CAMERA ||
                     permission.endsWith(DYNAMIC_RECEIVER_PERMISSION_SUFFIX)
             },
         )
-        assertEquals(emptySet<String>(), packageInfo.reqFeatures.orEmpty().mapNotNull { it.name }.toSet())
+        val features = packageInfo.reqFeatures.orEmpty().filter { it.name != null }
+        assertTrue(
+            features.all { feature ->
+                requireNotNull(feature.name) in OPTIONAL_PRODUCT_FEATURES &&
+                    feature.flags and android.content.pm.FeatureInfo.FLAG_REQUIRED == 0
+            },
+        )
     }
 
     private companion object {
@@ -84,11 +92,20 @@ class ProductManifestBoundaryTest {
                 PairingInvitationActivity::class.java.name,
                 PairingInvitationReviewActivity::class.java.name,
                 PairedQuicHostsActivity::class.java.name,
+                SecurePairingCaptureActivity::class.java.name,
                 DirectDisplayStreamActivity::class.java.name,
                 "com.limelight.preferences.StreamSettings",
             )
 
         const val DYNAMIC_RECEIVER_PERMISSION_SUFFIX =
             ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+
+        val OPTIONAL_PRODUCT_FEATURES =
+            setOf(
+                "android.hardware.camera",
+                "android.hardware.camera.front",
+                "android.hardware.camera.autofocus",
+                "android.hardware.camera.flash",
+            )
     }
 }

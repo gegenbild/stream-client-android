@@ -1,14 +1,19 @@
 package com.limelight
 
+import android.Manifest
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Looper
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
+import com.google.zxing.client.android.Intents
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.preferences.StreamSettings
 import org.junit.Assert.assertEquals
@@ -310,6 +315,416 @@ class PairedQuicHostsActivityTest {
                     .findViewById<Button>(R.id.paired_quic_host_choose_screen)
                     .isEnabled,
             )
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Camera permission is requested only after the explicit QR button action. */
+    @Test
+    fun qrActionRequestsCameraPermissionOnDemand() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        shadowOf(context.packageManager).setSystemFeature(PackageManager.FEATURE_CAMERA_ANY, true)
+        val application = ApplicationProvider.getApplicationContext<ArtemisApplication>()
+        shadowOf(application).denyPermissions(Manifest.permission.CAMERA)
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            var permissionRequests = 0
+            var scannerLaunches = 0
+            activity.cameraPermissionRequester = {
+                ++permissionRequests
+            }
+            activity.pairingQrScannerLauncher = {
+                ++scannerLaunches
+            }
+
+            assertEquals(0, permissionRequests)
+            assertEquals(0, scannerLaunches)
+            assertTrue(
+                activity
+                    .findViewById<Button>(R.id.pairing_invitation_scan_qr)
+                    .performClick(),
+            )
+            assertEquals(1, permissionRequests)
+            assertEquals(0, scannerLaunches)
+
+            activity.onCameraPermissionResult(false)
+            val status =
+                activity.findViewById<TextView>(R.id.pairing_invitation_entry_status)
+            assertEquals(View.VISIBLE, status.visibility)
+            assertTrue(status.text.contains("Camera access was not granted"))
+        } finally {
+            controller.pause().stop().destroy()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** A granted camera action launches the QR-only scanner without another permission request. */
+    @Test
+    fun grantedQrActionLaunchesScannerDirectly() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        shadowOf(context.packageManager).setSystemFeature(PackageManager.FEATURE_CAMERA_ANY, true)
+        val application = ApplicationProvider.getApplicationContext<ArtemisApplication>()
+        shadowOf(application).grantPermissions(Manifest.permission.CAMERA)
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            var permissionRequests = 0
+            var scannerLaunches = 0
+            activity.cameraPermissionRequester = {
+                ++permissionRequests
+            }
+            activity.pairingQrScannerLauncher = {
+                ++scannerLaunches
+            }
+
+            activity.findViewById<Button>(R.id.pairing_invitation_scan_qr).performClick()
+
+            assertEquals(0, permissionRequests)
+            assertEquals(1, scannerLaunches)
+        } finally {
+            controller.pause().stop().destroy()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** The scanner contract is QR-only, silent, non-recording, and app-owned. */
+    @Test
+    fun qrContractTargetsSecureAppScanner() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            val scanIntent =
+                SecurePairingScanContract().createIntent(
+                    activity,
+                    activity.pairingQrScanOptions(),
+                )
+
+            assertEquals(
+                SecurePairingCaptureActivity::class.java.name,
+                scanIntent.component?.className,
+            )
+            assertEquals(
+                "QR_CODE",
+                scanIntent.getStringExtra(Intents.Scan.FORMATS),
+            )
+            assertFalse(scanIntent.getBooleanExtra(Intents.Scan.BEEP_ENABLED, true))
+            assertFalse(
+                scanIntent.getBooleanExtra(
+                    Intents.Scan.BARCODE_IMAGE_ENABLED,
+                    true,
+                ),
+            )
+            assertFalse(scanIntent.getBooleanExtra(Intents.Scan.ORIENTATION_LOCKED, true))
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Devices without a camera receive an explicit paste fallback without a permission prompt. */
+    @Test
+    fun cameraLessDeviceShowsPasteFallback() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        shadowOf(context.packageManager).setSystemFeature(PackageManager.FEATURE_CAMERA_ANY, false)
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            var permissionRequests = 0
+            activity.cameraPermissionRequester = {
+                ++permissionRequests
+            }
+
+            activity.findViewById<Button>(R.id.pairing_invitation_scan_qr).performClick()
+
+            assertEquals(0, permissionRequests)
+            val status =
+                activity.findViewById<TextView>(R.id.pairing_invitation_entry_status)
+            assertEquals(View.VISIBLE, status.visibility)
+            assertTrue(status.text.contains("no available camera"))
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Scanner cancellation is explicit and never invokes the invitation parser. */
+    @Test
+    fun cancelledQrScanDoesNotOpenInvitation() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            var intakeCalls = 0
+            activity.pairingInvitationIntake = {
+                ++intakeCalls
+                PairingInvitationIntakeResult.Invalid
+            }
+
+            activity.onPairingQrScanResult(SecurePairingScanResult.Cancelled)
+
+            assertEquals(0, intakeCalls)
+            val status =
+                activity.findViewById<TextView>(R.id.pairing_invitation_entry_status)
+            assertTrue(status.text.contains("cancelled"))
+            assertNull(shadowOf(activity).nextStartedActivity)
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Sanitized invalid and unavailable scan outcomes present distinct actionable feedback. */
+    @Test
+    fun rejectedQrOutcomesRemainDistinct() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            val status =
+                activity.findViewById<TextView>(R.id.pairing_invitation_entry_status)
+
+            activity.onPairingQrScanResult(SecurePairingScanResult.Invalid)
+            assertTrue(status.text.contains("sunshine://pair/v1"))
+
+            activity.onPairingQrScanResult(SecurePairingScanResult.Unavailable)
+            assertTrue(status.text.contains("cannot open"))
+            assertNull(shadowOf(activity).nextStartedActivity)
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Legacy pasted payloads reach strict shared intake unchanged and fail without navigation. */
+    @Test
+    fun legacyPinPasteIsRejectedBySharedInvitationIntake() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            val legacy = "moonlight://pair?host=legacy.local&pin=1234"
+
+            activity.submitPairingInvitation(legacy)
+
+            val status =
+                activity.findViewById<TextView>(R.id.pairing_invitation_entry_status)
+            assertTrue(status.text.contains("sunshine://pair/v1"))
+            assertNull(shadowOf(activity).nextStartedActivity)
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** An accepted scan launches only the existing sanitized review-session contract. */
+    @Test
+    fun acceptedQrStartsExistingReviewFlow() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            activity.onPairingQrScanResult(
+                SecurePairingScanResult.Review("review-session-9"),
+            )
+
+            val reviewIntent = shadowOf(activity).nextStartedActivity
+            assertEquals(
+                PairingInvitationReviewActivity::class.java.name,
+                reviewIntent.component?.className,
+            )
+            assertEquals(PairingReviewContract.ACTION_REVIEW, reviewIntent.action)
+            assertEquals(
+                setOf(PairingReviewContract.EXTRA_SESSION_ID),
+                reviewIntent.extras?.keySet(),
+            )
+            assertEquals(
+                "review-session-9",
+                reviewIntent.getStringExtra(PairingReviewContract.EXTRA_SESSION_ID),
+            )
+            assertNull(reviewIntent.data)
+            assertFalse(reviewIntent.toString().contains("sunshine://"))
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Pasted text is an explicit fallback and is cleared before reaching shared intake. */
+    @Test
+    fun pasteFallbackClearsBearerAndUsesSharedIntake() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            var received: String? = null
+            activity.pairingInvitationIntake = {
+                received = it
+                PairingInvitationIntakeResult.Invalid
+            }
+            activity.findViewById<Button>(R.id.pairing_invitation_paste).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val dialog = requireNotNull(activity.activePasteInvitationDialog)
+            val input =
+                requireNotNull(
+                    dialog.findViewById<EditText>(R.id.pairing_invitation_paste_input),
+                )
+            val pasted = "sunshine://pair/v1/pasted-bearer"
+            input.setText(pasted)
+
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+
+            assertEquals(pasted, received)
+            assertEquals(0, input.text.length)
+            assertFalse(dialog.isShowing)
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Configuration replacement dismisses and clears an Activity-owned pasted bearer field. */
+    @Test
+    fun recreationClearsOpenPasteDialog() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val firstActivity = controller.get()
+            firstActivity.findViewById<Button>(R.id.pairing_invitation_paste).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val oldDialog = requireNotNull(firstActivity.activePasteInvitationDialog)
+            val oldInput =
+                requireNotNull(
+                    oldDialog.findViewById<EditText>(R.id.pairing_invitation_paste_input),
+                )
+            oldInput.setText("sunshine://pair/v1/rotation-bearer")
+
+            controller.recreate()
+
+            assertEquals(0, oldInput.text.length)
+            assertFalse(oldDialog.isShowing)
+            assertNull(controller.get().activePasteInvitationDialog)
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Non-sensitive scan feedback survives replacement without retaining QR contents. */
+    @Test
+    fun recreationRetainsOnlyScanDisposition() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            controller
+                .get()
+                .onPairingQrScanResult(SecurePairingScanResult.Cancelled)
+
+            controller.recreate()
+
+            val replacement = controller.get()
+            val status =
+                replacement.findViewById<TextView>(R.id.pairing_invitation_entry_status)
+            assertEquals(View.VISIBLE, status.visibility)
+            assertTrue(status.text.contains("cancelled"))
         } finally {
             controller.pause().stop().destroy()
             val application =
