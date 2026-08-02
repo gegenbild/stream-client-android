@@ -344,18 +344,20 @@ class NativeStreamingAdmissionCodec : StreamingAdmissionCodec {
  */
 interface StreamingControlCodec {
     /**
-     * Encode one post-READY Client request.
+     * Encode one strict empty GET_HOST_INFO request.
      *
-     * @param messageType Protocol-v1 request message type.
      * @param correlationId Client correlation ID greater than the reserved IDs 1 and 2.
-     * @param payload Complete canonical message payload.
-     * @return Newly owned, preface-free Control frame.
+     * @return Newly owned, preface-free GET_HOST_INFO request frame.
      */
-    fun encodeRequest(
-        messageType: Int,
-        correlationId: Long,
-        payload: ByteArray,
-    ): ByteArray
+    fun encodeGetHostInfoRequest(correlationId: Long): ByteArray
+
+    /**
+     * Encode one strict empty GET_DISPLAY_LIST request.
+     *
+     * @param correlationId Client correlation ID greater than the reserved IDs 1 and 2.
+     * @return Newly owned, preface-free GET_DISPLAY_LIST request frame.
+     */
+    fun encodeGetDisplayListRequest(correlationId: Long): ByteArray
 
     /**
      * Encode one successful PING response that echoes the peer token.
@@ -367,20 +369,6 @@ interface StreamingControlCodec {
     fun encodePingResponse(
         correlationId: Long,
         token: ByteArray,
-    ): ByteArray
-
-    /**
-     * Encode one strict GET_APP_LIST request.
-     *
-     * @param correlationId Client correlation ID greater than reserved IDs 1 and 2.
-     * @param cursor Absent first-page cursor or exact 16-byte continuation cursor.
-     * @param maximumEntries Zero for the Host default or an explicit value from 1 through 128.
-     * @return Newly owned, preface-free GET_APP_LIST request frame.
-     */
-    fun encodeGetAppListRequest(
-        correlationId: Long,
-        cursor: ByteArray?,
-        maximumEntries: Int,
     ): ByteArray
 
     /**
@@ -440,14 +428,6 @@ interface StreamingControlCodec {
     fun decodeHostInfoResponse(responseFrame: ByteArray): HostInfoResponse = ProtocolV1Bridge.decodePostReadyHostInfoResponse(responseFrame)
 
     /**
-     * Decode one complete successful GET_APP_LIST response.
-     *
-     * @param responseFrame Exact preface-free response envelope and payload.
-     * @return Strict immutable catalog page.
-     */
-    fun decodeGetAppListResponse(responseFrame: ByteArray): AppListPage
-
-    /**
      * Decode one complete successful GET_DISPLAY_LIST response.
      *
      * @param responseFrame Exact preface-free response envelope and payload.
@@ -478,16 +458,11 @@ interface StreamingControlCodec {
  * Production post-admission Control codec backed by moonlight-common-c.
  */
 class NativeStreamingControlCodec : StreamingControlCodec {
-    override fun encodeRequest(
-        messageType: Int,
-        correlationId: Long,
-        payload: ByteArray,
-    ): ByteArray =
-        ProtocolV1Bridge.encodePostReadyControlRequest(
-            messageType,
-            correlationId,
-            payload,
-        )
+    override fun encodeGetHostInfoRequest(correlationId: Long): ByteArray =
+        ProtocolV1Bridge.encodePostReadyGetHostInfoRequest(correlationId)
+
+    override fun encodeGetDisplayListRequest(correlationId: Long): ByteArray =
+        ProtocolV1Bridge.encodePostReadyGetDisplayListRequest(correlationId)
 
     override fun encodePingResponse(
         correlationId: Long,
@@ -496,17 +471,6 @@ class NativeStreamingControlCodec : StreamingControlCodec {
         ProtocolV1Bridge.encodePostReadyPingResponse(
             correlationId,
             token,
-        )
-
-    override fun encodeGetAppListRequest(
-        correlationId: Long,
-        cursor: ByteArray?,
-        maximumEntries: Int,
-    ): ByteArray =
-        ProtocolV1Bridge.encodePostReadyGetAppListRequest(
-            correlationId,
-            cursor,
-            maximumEntries,
         )
 
     override fun encodeStartSessionRequest(
@@ -529,9 +493,6 @@ class NativeStreamingControlCodec : StreamingControlCodec {
 
     override fun decodeHostInfoResponse(responseFrame: ByteArray): HostInfoResponse =
         ProtocolV1Bridge.decodePostReadyHostInfoResponse(responseFrame)
-
-    override fun decodeGetAppListResponse(responseFrame: ByteArray): AppListPage =
-        ProtocolV1Bridge.decodePostReadyGetAppListResponse(responseFrame)
 
     override fun decodeGetDisplayListResponse(responseFrame: ByteArray): DisplayCatalogSnapshot =
         ProtocolV1Bridge.decodePostReadyGetDisplayListResponse(responseFrame)
@@ -662,37 +623,6 @@ sealed class StreamingConnectionEvent {
     class HostInfoUpdated(
         val generation: Long,
         val response: HostInfoResponse,
-    ) : StreamingConnectionEvent()
-
-    /**
-     * One successful correlated GET_APP_LIST page from the authenticated Host.
-     *
-     * <p>The complete raw frame is still published through [ControlData]; this additional typed
-     * event is the strict message-specific view used by catalog coordinators.
-     *
-     * @property generation Process-local transport generation.
-     * @property page Strict immutable catalog response page.
-     */
-    class AppListPageReceived(
-        val generation: Long,
-        val page: AppListPage,
-    ) : StreamingConnectionEvent()
-
-    /**
-     * One canonical non-success response to a correlated GET_APP_LIST request.
-     *
-     * <p>The error response carries no payload. Keeping the session READY lets the catalog
-     * coordinator restart a cursor-conflicted snapshot or surface a bounded Host failure without
-     * weakening envelope validation.
-     *
-     * @property generation Process-local transport generation.
-     * @property correlationId Exact failed Client request correlation.
-     * @property status Defined nonzero protocol-v1 status.
-     */
-    class AppListRequestFailed(
-        val generation: Long,
-        val correlationId: Long,
-        val status: ProtocolV1FailureStatus,
     ) : StreamingConnectionEvent()
 
     /**
@@ -1303,15 +1233,6 @@ internal class StreamingQuicConnectionActor
             /** Strict GET_HOST_INFO response expected for this correlation. */
             data object HostInfo : PendingResponse(ProtocolV1Bridge.MESSAGE_GET_HOST_INFO)
 
-            /**
-             * Strict GET_APP_LIST response expected for this correlation.
-             *
-             * @property maximumEntries Normalized per-response application limit.
-             */
-            class AppList(
-                val maximumEntries: Int,
-            ) : PendingResponse(ProtocolV1Bridge.MESSAGE_GET_APP_LIST)
-
             /** Strict GET_DISPLAY_LIST response expected for this correlation. */
             data object DisplayCatalog :
                 PendingResponse(ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST)
@@ -1342,15 +1263,6 @@ internal class StreamingQuicConnectionActor
             class RequestIdr(
                 val request: RequestIdrRequest,
             ) : PendingResponse(ProtocolV1Bridge.MESSAGE_REQUEST_IDR)
-
-            /**
-             * Response whose schema is not yet exposed as a typed actor event.
-             *
-             * @property expectedMessageType Exact envelope message type.
-             */
-            class Generic(
-                val expectedMessageType: Int,
-            ) : PendingResponse(expectedMessageType)
         }
 
         private val softwareVersion = softwareVersionUtf8.clone()
@@ -1469,36 +1381,15 @@ internal class StreamingQuicConnectionActor
         }
 
         /**
-         * Queue one canonical post-READY Client request without blocking for native I/O.
+         * Queue one strict empty GET_HOST_INFO request without blocking for native I/O.
          *
-         * <p>Acceptance reserves one of eight logical sends and its encoded bytes until the matching
-         * native send completion. The encoded payload must also fit the Host maximum negotiated during
-         * admission. The returned correlation ID identifies the protocol request; it is deliberately
-         * independent of the transport completion tag. Invalid input, pre-READY use, local-FIN
-         * submission, terminal state, negotiated-limit rejection, and bounded-ledger exhaustion
-         * return `null`.
+         * <p>The typed codec fixes both message type and payload. Acceptance reserves one of eight
+         * logical sends and its encoded bytes until native completion; the correlation remains owned
+         * by the strict Host-information response decoder.
          *
-         * START_SESSION, SESSION_READY, REQUEST_IDR, and STOP_SESSION are reserved for typed stateful
-         * APIs; STOP_SESSION remains unavailable until its typed transition is implemented.
-         *
-         * @param messageType Supported post-READY Client request message type.
-         * @param payload Complete canonical request payload. It is copied before this method returns.
-         * @return Newly allocated correlation ID, or `null` when the request was not accepted.
+         * @return Newly allocated correlation ID, or `null` on lifecycle, codec, or budget rejection.
          */
-        fun sendControlRequest(
-            messageType: Int,
-            payload: ByteArray,
-        ): Long? {
-            if (messageType == ProtocolV1Bridge.MESSAGE_GET_APP_LIST ||
-                messageType == ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST ||
-                messageType == ProtocolV1Bridge.MESSAGE_START_SESSION ||
-                messageType == ProtocolV1Bridge.MESSAGE_SESSION_READY ||
-                messageType == ProtocolV1Bridge.MESSAGE_REQUEST_IDR ||
-                messageType == ProtocolV1Bridge.MESSAGE_STOP_SESSION
-            ) {
-                return null
-            }
-            val payloadCopy = payload.clone()
+        fun sendGetHostInfoRequest(): Long? {
             var encoded: ByteArray? = null
             var correlationId: Long? = null
             try {
@@ -1511,10 +1402,8 @@ internal class StreamingQuicConnectionActor
                         val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
                         val frame =
                             try {
-                                controlCodec.encodeRequest(
-                                    messageType,
+                                controlCodec.encodeGetHostInfoRequest(
                                     allocatedCorrelationId,
-                                    payloadCopy,
                                 )
                             } catch (_: IllegalArgumentException) {
                                 return null
@@ -1526,7 +1415,7 @@ internal class StreamingQuicConnectionActor
                             !reserveOutboundLocked(
                                 frame,
                                 allocatedCorrelationId,
-                                pendingResponseForGenericRequest(messageType),
+                                PendingResponse.HostInfo,
                                 fin = false,
                             )
                         ) {
@@ -1545,7 +1434,6 @@ internal class StreamingQuicConnectionActor
                     }
                 }
             } finally {
-                Arrays.fill(payloadCopy, 0.toByte())
                 encoded?.let { Arrays.fill(it, 0.toByte()) }
             }
             return correlationId
@@ -1554,8 +1442,7 @@ internal class StreamingQuicConnectionActor
         /**
          * Queue one strict empty GET_DISPLAY_LIST request.
          *
-         * <p>Only this typed boundary may reserve a Display Catalog correlation. This prevents a
-         * successful response from being consumed by the schema-less generic response path.
+         * <p>Only this typed boundary may reserve a Display Catalog correlation.
          *
          * @return Newly allocated correlation ID, or `null` on lifecycle or budget rejection.
          */
@@ -1572,10 +1459,8 @@ internal class StreamingQuicConnectionActor
                         val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
                         val frame =
                             try {
-                                controlCodec.encodeRequest(
-                                    ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST,
+                                controlCodec.encodeGetDisplayListRequest(
                                     allocatedCorrelationId,
-                                    ByteArray(0),
                                 )
                             } catch (_: IllegalArgumentException) {
                                 return null
@@ -2001,81 +1886,6 @@ internal class StreamingQuicConnectionActor
                     }
                 }
             }
-        }
-
-        /**
-         * Queue one strict GET_APP_LIST request without exposing its canonical TLV payload.
-         *
-         * <p>Only this typed boundary may reserve a GET_APP_LIST correlation, so a matching response
-         * can never be consumed by the generic raw-response path. The requested maximum is normalized
-         * and retained with that exact correlation; a larger decoded page fails the actor closed.
-         *
-         * @param cursor Absent first-page cursor or exact 16-byte continuation cursor.
-         * @param maximumEntries Zero for the Host default or an explicit value from 1 through 128.
-         * @return Newly allocated correlation ID, or `null` on validation, lifecycle, or budget
-         * rejection.
-         */
-        fun sendGetAppListRequest(
-            cursor: ByteArray?,
-            maximumEntries: Int,
-        ): Long? {
-            val normalizedMaximumEntries =
-                when (maximumEntries) {
-                    0 -> AppListPage.DEFAULT_MAXIMUM_ENTRIES
-                    in 1..AppListPage.MAXIMUM_APPLICATIONS_PER_PAGE -> maximumEntries
-                    else -> return null
-                }
-            val cursorCopy = cursor?.clone()
-            var encoded: ByteArray? = null
-            var correlationId: Long? = null
-            try {
-                synchronized(terminalPublicationLock) {
-                    if (outboundApiCallInProgress || !canAcceptOutboundLocked()) {
-                        return null
-                    }
-                    outboundApiCallInProgress = true
-                    try {
-                        val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
-                        val frame =
-                            try {
-                                controlCodec.encodeGetAppListRequest(
-                                    allocatedCorrelationId,
-                                    cursorCopy,
-                                    maximumEntries,
-                                )
-                            } catch (_: IllegalArgumentException) {
-                                return null
-                            } catch (_: IllegalStateException) {
-                                return null
-                            }
-                        encoded = frame
-                        if (!canAcceptOutboundLocked() ||
-                            !reserveOutboundLocked(
-                                frame,
-                                allocatedCorrelationId,
-                                PendingResponse.AppList(normalizedMaximumEntries),
-                                fin = false,
-                            )
-                        ) {
-                            return null
-                        }
-                        correlationId = allocatedCorrelationId
-                        val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
-                        if (!submitActor { submitOutboundOnActor(tag) }) {
-                            discardOutboundLocked(tag)
-                            correlationId = null
-                        } else {
-                            encoded = null
-                        }
-                    } finally {
-                        outboundApiCallInProgress = false
-                    }
-                }
-            } finally {
-                cursorCopy?.let { Arrays.fill(it, 0.toByte()) }
-                encoded?.let { Arrays.fill(it, 0.toByte()) }
-            }
-            return correlationId
         }
 
         /**
@@ -3422,11 +3232,9 @@ internal class StreamingQuicConnectionActor
          *
          * <p>Correlation ownership survives native send completion. GET_HOST_INFO is decoded by the
          * shared strict schema, checked against the authenticated admission, committed to the durable
-         * authorization store, and only then published as a typed acknowledgement. GET_APP_LIST is
-         * decoded through its strict schema and published as a typed page. GET_DISPLAY_LIST is
-         * decoded as one complete immutable snapshot. Canonical empty catalog error responses are
-         * published as typed statuses without closing the session. Other correlated successful
-         * responses remain available as complete raw Control frames for future coordinators.
+         * authorization store, and only then published as a typed acknowledgement. GET_DISPLAY_LIST
+         * is decoded as one complete immutable snapshot. Canonical empty typed error responses are
+         * published as typed statuses without closing the session.
          *
          * @param envelope Strict response envelope.
          * @param frame Complete preface-free response frame.
@@ -3484,8 +3292,7 @@ internal class StreamingQuicConnectionActor
 
             if (envelope.isErrorResponse) {
                 check(
-                    expectedResponse is PendingResponse.AppList ||
-                        expectedResponse === PendingResponse.DisplayCatalog ||
+                    expectedResponse === PendingResponse.DisplayCatalog ||
                         expectedResponse is PendingResponse.StartSession ||
                         expectedResponse is PendingResponse.SessionReady ||
                         expectedResponse is PendingResponse.RequestIdr,
@@ -3580,14 +3387,6 @@ internal class StreamingQuicConnectionActor
                 }
                 val event =
                     when (expectedResponse) {
-                        is PendingResponse.AppList -> {
-                            StreamingConnectionEvent.AppListRequestFailed(
-                                transport.generation,
-                                envelope.correlationId,
-                                status,
-                            )
-                        }
-
                         PendingResponse.DisplayCatalog -> {
                             StreamingConnectionEvent.DisplayCatalogRequestFailed(
                                 transport.generation,
@@ -3855,34 +3654,6 @@ internal class StreamingQuicConnectionActor
                 return
             }
 
-            if (expectedResponse is PendingResponse.AppList) {
-                val page = controlCodec.decodeGetAppListResponse(frame)
-                check(page.correlationId == envelope.correlationId) {
-                    "GET_APP_LIST decoders disagree about correlation"
-                }
-                check(page.applications.size <= expectedResponse.maximumEntries) {
-                    "GET_APP_LIST response exceeds the requested maximum entries"
-                }
-                synchronized(terminalPublicationLock) {
-                    check(
-                        pendingResponses.remove(envelope.correlationId) === expectedResponse,
-                    ) {
-                        "GET_APP_LIST correlation ownership changed during decode"
-                    }
-                }
-                check(
-                    publishIfOpen(
-                        StreamingConnectionEvent.AppListPageReceived(
-                            transport.generation,
-                            page,
-                        ),
-                    ),
-                ) {
-                    "GET_APP_LIST page lost its open actor"
-                }
-                return
-            }
-
             if (expectedResponse === PendingResponse.DisplayCatalog) {
                 val snapshot = controlCodec.decodeGetDisplayListResponse(frame)
                 check(snapshot.correlationId == envelope.correlationId) {
@@ -4027,22 +3798,6 @@ internal class StreamingQuicConnectionActor
             }
             return null
         }
-
-        /**
-         * Select exact response ownership for the legacy generic request boundary.
-         *
-         * <p>Typed catalog and direct-session messages are deliberately excluded by
-         * [sendControlRequest] and can only enter through their schema-specific methods.
-         *
-         * @param messageType Supported schema-less Client request type.
-         * @return Host-information ownership or a schema-less exact message type.
-         */
-        private fun pendingResponseForGenericRequest(messageType: Int): PendingResponse =
-            if (messageType == ProtocolV1Bridge.MESSAGE_GET_HOST_INFO) {
-                PendingResponse.HostInfo
-            } else {
-                PendingResponse.Generic(messageType)
-            }
 
         /**
          * Validate one complete frame against the negotiated Host payload limit and charge it to the

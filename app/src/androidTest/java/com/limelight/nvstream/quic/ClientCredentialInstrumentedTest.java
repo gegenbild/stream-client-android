@@ -280,7 +280,9 @@ public class ClientCredentialInstrumentedTest {
                     ProtocolV1Bridge.decodeStreamingAdmissionResponse(
                             encodedStreamingResponse);
             assertArrayEquals(hostId, streamingResponse.getHostId());
-            assertEquals(0x3f, streamingResponse.getCapabilityBits());
+            assertEquals(
+                    StreamingAdmissionResponse.CAPABILITY_MASK,
+                    streamingResponse.getCapabilityBits());
             assertEquals(65536, streamingResponse.getMaximumControlPayload());
             assertEquals(16777216, streamingResponse.getMaximumBulkPayload());
             encodedStreamingResponse[23] ^= 1;
@@ -378,8 +380,13 @@ public class ClientCredentialInstrumentedTest {
 
     private static byte[] successfulStreamingResponse(byte[] hostId) {
         ByteBuffer payload = ByteBuffer.allocate(74).order(ByteOrder.BIG_ENDIAN);
-        putTlv(payload, 1, ByteBuffer.allocate(2).putShort((short) 0).array());
-        putTlv(payload, 2, ByteBuffer.allocate(8).putLong(0x3f).array());
+        putTlv(payload, 1, ByteBuffer.allocate(2).putShort((short) 1).array());
+        putTlv(
+                payload,
+                2,
+                ByteBuffer.allocate(8)
+                        .putLong(StreamingAdmissionResponse.CAPABILITY_MASK)
+                        .array());
         putTlv(payload, 3, hostId);
         putTlv(payload, 4, ByteBuffer.allocate(4).putInt(65536).array());
         putTlv(payload, 5, ByteBuffer.allocate(4).putInt(16777216).array());

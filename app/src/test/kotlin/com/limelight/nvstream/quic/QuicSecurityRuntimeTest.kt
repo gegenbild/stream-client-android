@@ -519,15 +519,7 @@ class QuicSecurityRuntimeTest {
                 object : StreamingSessionActor {
                     override fun start(): Boolean = true
 
-                    override fun sendControlRequest(
-                        messageType: Int,
-                        payload: ByteArray,
-                    ): Long? = null
-
-                    override fun sendGetAppListRequest(
-                        cursor: ByteArray?,
-                        maximumEntries: Int,
-                    ): Long? = null
+                    override fun sendGetHostInfoRequest(): Long? = null
 
                     override fun sendGetDisplayListRequest(): Long? = null
 

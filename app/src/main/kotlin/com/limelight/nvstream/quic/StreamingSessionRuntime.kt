@@ -177,36 +177,6 @@ sealed class StreamingSessionEvent {
     ) : StreamingSessionEvent()
 
     /**
-     * Strict successful GET_APP_LIST response for one current READY generation.
-     *
-     * <p>The corresponding wire bytes are independently preserved in [ControlData].
-     *
-     * @property hostId Canonical cryptographic Host UUID text.
-     * @property generation Process-local transport generation.
-     * @property page Immutable correlated catalog page.
-     */
-    class AppListPageReceived(
-        val hostId: String,
-        val generation: Long,
-        val page: AppListPage,
-    ) : StreamingSessionEvent()
-
-    /**
-     * Canonical empty non-success response to one current GET_APP_LIST request.
-     *
-     * @property hostId Canonical cryptographic Host UUID text.
-     * @property generation Process-local transport generation.
-     * @property correlationId Exact failed Client request correlation.
-     * @property status Defined protocol-v1 failure status.
-     */
-    class AppListRequestFailed(
-        val hostId: String,
-        val generation: Long,
-        val correlationId: Long,
-        val status: ProtocolV1FailureStatus,
-    ) : StreamingSessionEvent()
-
-    /**
      * Strict successful GET_DISPLAY_LIST response for one current READY generation.
      *
      * @property hostId Canonical cryptographic Host UUID text.
@@ -515,32 +485,11 @@ interface StreamingSessionHandle : Closeable {
     val snapshot: StreamingSessionSnapshot
 
     /**
-     * Queue one canonical post-READY Client request.
+     * Queue one strict empty GET_HOST_INFO request on the exact current READY session.
      *
-     * <p>This method never waits for native completion. The payload is copied synchronously.
-     * Native send completion releases only local buffer budget and is not a Host business ACK.
-     *
-     * @param messageType Supported post-READY Client request message type.
-     * @param payload Complete canonical request payload.
-     * @return Newly allocated correlation ID, or `null` if this handle is stale, not READY,
-     * closing, invalid, above its negotiated Host payload maximum, or at its bounded send limit.
-     */
-    fun sendControlRequest(
-        messageType: Int,
-        payload: ByteArray,
-    ): Long?
-
-    /**
-     * Queue one strict GET_APP_LIST request on the exact current READY session.
-     *
-     * @param cursor Absent first-page cursor or exact 16-byte continuation cursor.
-     * @param maximumEntries Zero for the Host default or an explicit value from 1 through 128.
      * @return Newly allocated correlation ID, or `null` on stale/lifecycle/budget rejection.
      */
-    fun sendGetAppListRequest(
-        cursor: ByteArray?,
-        maximumEntries: Int,
-    ): Long?
+    fun sendGetHostInfoRequest(): Long?
 
     /**
      * Queue one strict empty GET_DISPLAY_LIST request on the exact current READY session.
@@ -668,28 +617,11 @@ internal interface StreamingSessionActor : Closeable {
     fun start(): Boolean
 
     /**
-     * Queue one post-READY request and synchronously copy [payload].
+     * Queue one strict empty GET_HOST_INFO request.
      *
-     * @param messageType Supported Client request type.
-     * @param payload Canonical payload that must not be retained by reference.
      * @return Allocated correlation ID, or `null` on bounded or lifecycle rejection.
      */
-    fun sendControlRequest(
-        messageType: Int,
-        payload: ByteArray,
-    ): Long?
-
-    /**
-     * Queue one strict catalog request and synchronously copy [cursor].
-     *
-     * @param cursor Absent first-page cursor or exact 16-byte continuation cursor.
-     * @param maximumEntries Zero for the Host default or an explicit value from 1 through 128.
-     * @return Allocated correlation ID, or `null` on bounded or lifecycle rejection.
-     */
-    fun sendGetAppListRequest(
-        cursor: ByteArray?,
-        maximumEntries: Int,
-    ): Long?
+    fun sendGetHostInfoRequest(): Long?
 
     /**
      * Queue one strict empty Display Catalog request.
@@ -894,15 +826,7 @@ internal class StreamingSessionRuntime(
         override val snapshot: StreamingSessionSnapshot
             get() = session.snapshot
 
-        override fun sendControlRequest(
-            messageType: Int,
-            payload: ByteArray,
-        ): Long? = sendControlRequestFromHandle(session, messageType, payload)
-
-        override fun sendGetAppListRequest(
-            cursor: ByteArray?,
-            maximumEntries: Int,
-        ): Long? = sendGetAppListRequestFromHandle(session, cursor, maximumEntries)
+        override fun sendGetHostInfoRequest(): Long? = sendGetHostInfoRequestFromHandle(session)
 
         override fun sendGetDisplayListRequest(): Long? =
             sendGetDisplayListRequestFromHandle(session)
@@ -1202,33 +1126,6 @@ internal class StreamingSessionRuntime(
                         )
                     }
 
-                    is StreamingConnectionEvent.AppListPageReceived -> {
-                        if (session.snapshot.state != StreamingSessionState.READY ||
-                            session.snapshot.generation != event.generation
-                        ) {
-                            return
-                        }
-                        StreamingSessionEvent.AppListPageReceived(
-                            session.key,
-                            event.generation,
-                            event.page,
-                        )
-                    }
-
-                    is StreamingConnectionEvent.AppListRequestFailed -> {
-                        if (session.snapshot.state != StreamingSessionState.READY ||
-                            session.snapshot.generation != event.generation
-                        ) {
-                            return
-                        }
-                        StreamingSessionEvent.AppListRequestFailed(
-                            session.key,
-                            event.generation,
-                            event.correlationId,
-                            event.status,
-                        )
-                    }
-
                     is StreamingConnectionEvent.DisplayCatalogReceived -> {
                         if (session.snapshot.state != StreamingSessionState.READY ||
                             session.snapshot.generation != event.generation
@@ -1479,18 +1376,12 @@ internal class StreamingSessionRuntime(
     }
 
     /**
-     * Route a request only through the exact current READY session.
+     * Route one strict Host-information request only through the exact current READY session.
      *
      * @param session Session captured by the public handle.
-     * @param messageType Supported Client request type.
-     * @param payload Canonical request payload.
      * @return Actor-allocated correlation ID, or `null` on stale/lifecycle rejection.
      */
-    private fun sendControlRequestFromHandle(
-        session: Session,
-        messageType: Int,
-        payload: ByteArray,
-    ): Long? {
+    private fun sendGetHostInfoRequestFromHandle(session: Session): Long? {
         val actor =
             synchronized(this) {
                 if (sessions[session.key] !== session ||
@@ -1501,43 +1392,7 @@ internal class StreamingSessionRuntime(
                     session.actor
                 }
             } ?: return null
-        val payloadCopy = payload.clone()
-        return try {
-            actor.sendControlRequest(messageType, payloadCopy)
-        } finally {
-            Arrays.fill(payloadCopy, 0.toByte())
-        }
-    }
-
-    /**
-     * Route one strict catalog request only through the exact current READY session.
-     *
-     * @param session Session captured by the public handle.
-     * @param cursor Absent first-page cursor or exact 16-byte continuation cursor.
-     * @param maximumEntries Zero for the Host default or an explicit value from 1 through 128.
-     * @return Actor-allocated correlation ID, or `null` on stale/lifecycle rejection.
-     */
-    private fun sendGetAppListRequestFromHandle(
-        session: Session,
-        cursor: ByteArray?,
-        maximumEntries: Int,
-    ): Long? {
-        val actor =
-            synchronized(this) {
-                if (sessions[session.key] !== session ||
-                    session.snapshot.state != StreamingSessionState.READY
-                ) {
-                    null
-                } else {
-                    session.actor
-                }
-            } ?: return null
-        val cursorCopy = cursor?.clone()
-        return try {
-            actor.sendGetAppListRequest(cursorCopy, maximumEntries)
-        } finally {
-            cursorCopy?.let { Arrays.fill(it, 0.toByte()) }
-        }
+        return actor.sendGetHostInfoRequest()
     }
 
     /**

@@ -383,13 +383,7 @@ class StreamingQuicConnectionActorTest {
                 )
             fixture.controlCodec.hostInfoResponse = response
 
-            assertEquals(
-                3L,
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    ByteArray(0),
-                ),
-            )
+            assertEquals(3L, fixture.actor.sendGetHostInfoRequest())
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
             fixture.transport.emitSendComplete(2)
             val frame = controlResponseFrame(0x0200, 3, byteArrayOf(7))
@@ -414,72 +408,6 @@ class StreamingQuicConnectionActorTest {
             assertArrayEquals(
                 frame.copyOfRange(11, frame.size),
                 fixture.controlData[1].copyData(),
-            )
-            assertNull(fixture.failed.get())
-        } finally {
-            fixture.close()
-        }
-    }
-
-    /**
-     * Verifies only the typed request boundary can reserve GET_APP_LIST, and a strict decoded page
-     * is published in addition to the unchanged raw Control callback.
-     */
-    @Test
-    fun appListUsesExactPendingTypeAndPublishesTypedPageWithRawControlData() {
-        val fixture = Fixture()
-        try {
-            fixture.becomeReady()
-            val cursor = ByteArray(16) { (it + 1).toByte() }
-            val nextCursor = ByteArray(16) { (it + 17).toByte() }
-            val page =
-                AppListPage(
-                    3,
-                    listOf(
-                        QuicApplication(
-                            "desktop".toByteArray(),
-                            "Desktop".toByteArray(),
-                            null,
-                        ),
-                    ),
-                    nextCursor,
-                )
-            fixture.controlCodec.appListPage = page
-
-            assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0201,
-                    ByteArray(0),
-                ),
-            )
-            assertEquals(
-                3L,
-                fixture.actor.sendGetAppListRequest(
-                    cursor,
-                    64,
-                ),
-            )
-            cursor.fill(0)
-            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
-            assertEquals(0, fixture.controlCodec.requestCalls.get())
-            assertEquals(1, fixture.controlCodec.appListRequestCalls.get())
-            assertArrayEquals(
-                ByteArray(16) { (it + 1).toByte() },
-                fixture.controlCodec.appListCursors.single(),
-            )
-            assertEquals(64, fixture.controlCodec.appListMaximumEntries.single())
-
-            val frame = controlResponseFrame(0x0201, 3, byteArrayOf(9))
-            fixture.transport.emitData(122, frame)
-
-            assertTrue(waitUntil { fixture.appListPages.size == 1 })
-            assertEquals(page, fixture.appListPages.single().page)
-            assertEquals(fixture.transport.generation, fixture.appListPages.single().generation)
-            assertEquals(1, fixture.controlData.size)
-            assertArrayEquals(frame, fixture.controlData.single().copyData())
-            assertTrue(
-                fixture.events.indexOf(fixture.appListPages.single()) <
-                    fixture.events.indexOf(fixture.controlData.single()),
             )
             assertNull(fixture.failed.get())
         } finally {
@@ -517,16 +445,9 @@ class StreamingQuicConnectionActorTest {
                 )
             fixture.controlCodec.displayCatalogSnapshot = snapshot
 
-            assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0203,
-                    ByteArray(0),
-                ),
-            )
             assertEquals(3L, fixture.actor.sendGetDisplayListRequest())
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
-            assertEquals(1, fixture.controlCodec.requestCalls.get())
-            assertArrayEquals(ByteArray(0), fixture.controlCodec.requestPayloads.single())
+            assertEquals(1, fixture.controlCodec.displayListRequestCalls.get())
 
             val frame = controlResponseFrame(0x0203, 3, byteArrayOf(9))
             fixture.transport.emitData(122, frame)
@@ -550,8 +471,8 @@ class StreamingQuicConnectionActorTest {
     }
 
     /**
-     * Verifies stateful session messages cannot enter through the generic TLV boundary and
-     * START_SESSION and SESSION_READY advance only through their exact typed response owners.
+     * Verifies START_SESSION and SESSION_READY advance only through their exact typed response
+     * owners.
      */
     @Test
     fun directSessionUsesStrictTypedRequestSequence() {
@@ -562,24 +483,6 @@ class StreamingQuicConnectionActorTest {
             val response = startSessionResponse(correlationId = 3)
             fixture.controlCodec.startSessionResponse = response
 
-            assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0320,
-                    ByteArray(0),
-                ),
-            )
-            assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0321,
-                    ByteArray(0),
-                ),
-            )
-            assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0322,
-                    ByteArray(0),
-                ),
-            )
             assertEquals(3L, fixture.actor.sendStartSessionRequest(request))
             assertNull(fixture.actor.sendStartSessionRequest(request))
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
@@ -1887,134 +1790,6 @@ class StreamingQuicConnectionActorTest {
     }
 
     /**
-     * Verifies each pending catalog response is bounded by its normalized requested page size.
-     */
-    @Test
-    fun appListResponseCannotExceedNormalizedRequestedMaximumEntries() {
-        data class LimitCase(
-            val requestedMaximumEntries: Int,
-            val returnedEntries: Int,
-        )
-
-        val cases =
-            listOf(
-                LimitCase(requestedMaximumEntries = 1, returnedEntries = 2),
-                LimitCase(requestedMaximumEntries = 0, returnedEntries = 65),
-            )
-        for (limitCase in cases) {
-            val fixture = Fixture()
-            try {
-                fixture.becomeReady()
-                fixture.controlCodec.appListPage =
-                    AppListPage(
-                        3,
-                        List(limitCase.returnedEntries) { index ->
-                            val identifier = "application-${index.toString().padStart(3, '0')}"
-                            QuicApplication(
-                                identifier.toByteArray(),
-                                "Application $index".toByteArray(),
-                                null,
-                            )
-                        },
-                        null,
-                    )
-
-                assertEquals(
-                    3L,
-                    fixture.actor.sendGetAppListRequest(
-                        null,
-                        limitCase.requestedMaximumEntries,
-                    ),
-                )
-                assertTrue(waitUntil { fixture.transport.sends.size == 2 })
-                assertEquals(
-                    limitCase.requestedMaximumEntries,
-                    fixture.controlCodec.appListMaximumEntries.single(),
-                )
-                fixture.transport.emitData(
-                    122,
-                    controlResponseFrame(0x0201, 3, byteArrayOf(9)),
-                )
-
-                assertTrue(waitUntil { fixture.failed.get() != null })
-                assertEquals(
-                    StreamingConnectionFailure.PROTOCOL_FAILED,
-                    requireNotNull(fixture.failed.get()).reason,
-                )
-                assertTrue(fixture.appListPages.isEmpty())
-                assertTrue(fixture.controlData.isEmpty())
-            } finally {
-                fixture.close()
-            }
-        }
-    }
-
-    /**
-     * Verifies a canonical empty GET_APP_LIST error consumes only its exact correlation, remains
-     * READY, publishes a typed status plus raw bytes, and permits a later retry.
-     */
-    @Test
-    fun appListErrorStatusRemainsReadyAndAllowsRetry() {
-        val fixture = Fixture()
-        try {
-            fixture.becomeReady()
-            assertEquals(3L, fixture.actor.sendGetAppListRequest(null, 64))
-            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
-            val errorFrame =
-                controlFrame(
-                    messageType = 0x0201,
-                    flags = 3,
-                    correlationId = 3,
-                    payload = ByteArray(0),
-                    status = ProtocolV1FailureStatus.CONFLICT.wireValue,
-                )
-
-            fixture.transport.emitData(122, errorFrame)
-
-            assertTrue(waitUntil { fixture.appListFailures.size == 1 })
-            val failure = fixture.appListFailures.single()
-            assertEquals(3L, failure.correlationId)
-            assertEquals(ProtocolV1FailureStatus.CONFLICT, failure.status)
-            assertArrayEquals(errorFrame, fixture.controlData.single().copyData())
-            assertNull(fixture.failed.get())
-            assertEquals(4L, fixture.actor.sendGetAppListRequest(null, 64))
-            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
-        } finally {
-            fixture.close()
-        }
-    }
-
-    /**
-     * Verifies a GET_APP_LIST error payload is never accepted as a typed Host failure.
-     */
-    @Test
-    fun appListErrorPayloadFailsClosed() {
-        val fixture = Fixture()
-        try {
-            fixture.becomeReady()
-            assertEquals(3L, fixture.actor.sendGetAppListRequest(null, 64))
-            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
-
-            fixture.transport.emitData(
-                122,
-                controlFrame(
-                    messageType = 0x0201,
-                    flags = 3,
-                    correlationId = 3,
-                    payload = byteArrayOf(1),
-                    status = ProtocolV1FailureStatus.INTERNAL.wireValue,
-                ),
-            )
-
-            assertTrue(waitUntil { fixture.failed.get() != null })
-            assertTrue(fixture.appListFailures.isEmpty())
-            assertTrue(fixture.controlData.isEmpty())
-        } finally {
-            fixture.close()
-        }
-    }
-
-    /**
      * Verifies unknown response correlation fails before schema decode or durable mutation.
      */
     @Test
@@ -2022,7 +1797,7 @@ class StreamingQuicConnectionActorTest {
         val fixture = Fixture()
         try {
             fixture.becomeReady()
-            assertEquals(3L, fixture.actor.sendControlRequest(0x0200, ByteArray(0)))
+            assertEquals(3L, fixture.actor.sendGetHostInfoRequest())
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
 
             fixture.transport.emitData(
@@ -2065,7 +1840,7 @@ class StreamingQuicConnectionActorTest {
                     2,
                     HostSecurityBinding.VISIBILITY_SHARED,
                 )
-            assertEquals(3L, fixture.actor.sendControlRequest(0x0200, ByteArray(0)))
+            assertEquals(3L, fixture.actor.sendGetHostInfoRequest())
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
             fixture.transport.emitData(
                 122,
@@ -2638,10 +2413,7 @@ class StreamingQuicConnectionActorTest {
         try {
             fixture.setReadyAction {
                 requestCorrelation.set(
-                    fixture.actor.sendControlRequest(
-                        0x0200,
-                        byteArrayOf(7, 8),
-                    ),
+                    fixture.actor.sendGetHostInfoRequest(),
                 )
                 pingAccepted.set(
                     fixture.actor.sendPingResponse(
@@ -2657,10 +2429,7 @@ class StreamingQuicConnectionActorTest {
             assertEquals(3L, requestCorrelation.get())
             assertFalse(pingAccepted.get())
             assertEquals(listOf(1L, 2L), fixture.transport.sends.map { it.tag })
-            assertArrayEquals(
-                byteArrayOf(7, 8),
-                fixture.controlCodec.requestPayloads.single(),
-            )
+            assertEquals(1, fixture.controlCodec.requestCalls.get())
             assertTrue(fixture.controlCodec.pingTokens.isEmpty())
             assertNull(fixture.failed.get())
         } finally {
@@ -2669,25 +2438,23 @@ class StreamingQuicConnectionActorTest {
     }
 
     /**
-     * Verifies caller mutation cannot affect an accepted write and completion overwrites the
-     * actor-retained encoded frame without implying a Host business acknowledgement.
+     * Verifies completion overwrites the actor-retained typed request frame without implying a
+     * Host business acknowledgement.
      */
     @Test
-    fun outboundRequestCopiesCallerBytesAndZeroizesOnCompletion() {
+    fun outboundRequestZeroizesEncodedFrameOnCompletion() {
         val fixture = Fixture()
         try {
             fixture.becomeReady()
-            val payload = byteArrayOf(9, 8, 7)
 
-            assertEquals(3L, fixture.actor.sendControlRequest(0x0200, payload))
-            payload.fill(42)
+            assertEquals(3L, fixture.actor.sendGetHostInfoRequest())
 
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
             val send = fixture.transport.sends.last()
             assertEquals(2L, send.tag)
-            assertArrayEquals(byteArrayOf(9, 8, 7), send.data.copyOfRange(24, 27))
+            assertEquals(24, send.data.size)
             val encoded = fixture.controlCodec.encodedReferences.single()
-            assertArrayEquals(byteArrayOf(9, 8, 7), encoded.copyOfRange(24, 27))
+            assertEquals(24, encoded.size)
 
             fixture.transport.emitSendComplete(send.tag)
 
@@ -2706,7 +2473,7 @@ class StreamingQuicConnectionActorTest {
     fun outboundBoundaryRejectsPreReadyAndPostFinCalls() {
         val fixture = Fixture()
         try {
-            assertNull(fixture.actor.sendControlRequest(0x0200, byteArrayOf(1)))
+            assertNull(fixture.actor.sendGetHostInfoRequest())
             assertFalse(fixture.actor.sendPingResponse(3, byteArrayOf()))
             assertFalse(fixture.actor.finishControlStream())
             assertEquals(0, fixture.controlCodec.requestCalls.get())
@@ -2714,12 +2481,6 @@ class StreamingQuicConnectionActorTest {
 
             fixture.becomeReady()
             assertFalse(fixture.actor.sendPingResponse(0, byteArrayOf()))
-            assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0332,
-                    ByteArray(0),
-                ),
-            )
             fixture.transport.emitData(
                 122,
                 pingRequestFrame(Long.MIN_VALUE, ByteArray(0)),
@@ -2732,7 +2493,7 @@ class StreamingQuicConnectionActorTest {
                 ),
             )
             assertTrue(fixture.actor.finishControlStream())
-            assertNull(fixture.actor.sendControlRequest(0x0200, byteArrayOf(2)))
+            assertNull(fixture.actor.sendGetHostInfoRequest())
             assertFalse(fixture.actor.sendPingResponse(3, byteArrayOf()))
             assertFalse(fixture.actor.finishControlStream())
 
@@ -2758,17 +2519,13 @@ class StreamingQuicConnectionActorTest {
         val oversizedCorrelation = AtomicReference<Long?>()
         try {
             fixture.setReadyAction {
+                fixture.controlCodec.requestFrameSizeOverride = 27
                 exactCorrelation.set(
-                    fixture.actor.sendControlRequest(
-                        0x0200,
-                        byteArrayOf(1, 2, 3),
-                    ),
+                    fixture.actor.sendGetHostInfoRequest(),
                 )
+                fixture.controlCodec.requestFrameSizeOverride = 28
                 oversizedCorrelation.set(
-                    fixture.actor.sendControlRequest(
-                        0x0200,
-                        byteArrayOf(4, 5, 6, 7),
-                    ),
+                    fixture.actor.sendGetHostInfoRequest(),
                 )
             }
 
@@ -2873,10 +2630,7 @@ class StreamingQuicConnectionActorTest {
             assertTrue(waitUntil { fixture.hostPingRequests.size == 1 })
 
             assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(1),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
             assertFalse(
                 fixture.actor.sendPingResponse(
@@ -2910,19 +2664,13 @@ class StreamingQuicConnectionActorTest {
             fixture.becomeReady()
             fixture.controlCodec.requestAction = {
                 nestedResult.set(
-                    fixture.actor.sendControlRequest(
-                        0x0202,
-                        byteArrayOf(4),
-                    ),
+                    fixture.actor.sendGetHostInfoRequest(),
                 )
             }
 
             assertEquals(
                 3L,
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(3),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
 
             assertNull(nestedResult.get())
@@ -2934,12 +2682,11 @@ class StreamingQuicConnectionActorTest {
                     .last()
                     .tag,
             )
-            assertArrayEquals(
-                byteArrayOf(3),
+            assertEquals(
+                24,
                 fixture.transport.sends
                     .last()
-                    .data
-                    .copyOfRange(24, 25),
+                    .data.size,
             )
             assertNull(fixture.failed.get())
         } finally {
@@ -2963,10 +2710,7 @@ class StreamingQuicConnectionActorTest {
 
             assertEquals(
                 3L,
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(3),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
 
             assertFalse(nestedFinish.get())
@@ -2996,10 +2740,7 @@ class StreamingQuicConnectionActorTest {
             }
 
             assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(3),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
 
             assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
@@ -3039,10 +2780,7 @@ class StreamingQuicConnectionActorTest {
             }
 
             assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(5),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
 
             assertEquals(0, fixture.transport.closeCalls.get())
@@ -3058,10 +2796,7 @@ class StreamingQuicConnectionActorTest {
             assertTrue(queuedTaskCompleted.await(5, TimeUnit.SECONDS))
             assertEquals(
                 4L,
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(6),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
             assertEquals(0, fixture.transport.closeCalls.get())
@@ -3084,15 +2819,10 @@ class StreamingQuicConnectionActorTest {
             assertEquals(
                 (3L..10L).toList(),
                 (1..8).map {
-                    countFixture.actor.sendControlRequest(0x0002, byteArrayOf(it.toByte()))
+                    countFixture.actor.sendGetHostInfoRequest()
                 },
             )
-            assertNull(
-                countFixture.actor.sendControlRequest(
-                    0x0002,
-                    byteArrayOf(99),
-                ),
-            )
+            assertNull(countFixture.actor.sendGetHostInfoRequest())
             assertTrue(waitUntil { countFixture.transport.sends.size == 9 })
 
             countFixture.transport.emitSendComplete(5)
@@ -3103,12 +2833,26 @@ class StreamingQuicConnectionActorTest {
                     }
                 },
             )
-            val response = controlResponseFrame(0x0002, 6, ByteArray(0))
+            countFixture.controlCodec.hostInfoResponse =
+                HostInfoResponse(
+                    6,
+                    countFixture.hostId,
+                    "Sunshine test".toByteArray(),
+                    "2026.7.30".toByteArray(),
+                    47989,
+                    0x7f,
+                    8,
+                    5,
+                    0x3f,
+                    2,
+                    HostSecurityBinding.VISIBILITY_SHARED,
+                )
+            val response = controlResponseFrame(0x0200, 6, byteArrayOf(7))
             countFixture.transport.emitData(122, response)
-            assertTrue(waitUntil { countFixture.controlData.size == 1 })
+            assertTrue(waitUntil { countFixture.hostInfoUpdates.size == 1 })
             assertEquals(
                 12L,
-                countFixture.actor.sendControlRequest(0x0002, byteArrayOf(11)),
+                countFixture.actor.sendGetHostInfoRequest(),
             )
             assertNull(countFixture.failed.get())
         } finally {
@@ -3118,21 +2862,11 @@ class StreamingQuicConnectionActorTest {
         val byteFixture = Fixture()
         try {
             byteFixture.becomeReady()
-            val maximumPayload = ByteArray(65_536) { 7 }
+            byteFixture.controlCodec.requestFrameSizeOverride = 24 + 65_536
             repeat(3) {
-                assertNotNull(
-                    byteFixture.actor.sendControlRequest(
-                        0x0200,
-                        maximumPayload,
-                    ),
-                )
+                assertNotNull(byteFixture.actor.sendGetHostInfoRequest())
             }
-            assertNull(
-                byteFixture.actor.sendControlRequest(
-                    0x0200,
-                    maximumPayload,
-                ),
-            )
+            assertNull(byteFixture.actor.sendGetHostInfoRequest())
             assertNull(byteFixture.failed.get())
         } finally {
             byteFixture.close()
@@ -3148,8 +2882,8 @@ class StreamingQuicConnectionActorTest {
         val fixture = Fixture()
         try {
             fixture.becomeReady()
-            assertNotNull(fixture.actor.sendControlRequest(0x0200, byteArrayOf(1)))
-            assertNotNull(fixture.actor.sendControlRequest(0x0202, byteArrayOf(2)))
+            assertNotNull(fixture.actor.sendGetHostInfoRequest())
+            assertNotNull(fixture.actor.sendGetHostInfoRequest())
             assertTrue(waitUntil { fixture.transport.sends.size == 3 })
 
             fixture.transport.emitSendComplete(3)
@@ -3192,17 +2926,9 @@ class StreamingQuicConnectionActorTest {
 
             assertEquals(
                 Long.MAX_VALUE,
-                correlationFixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(1),
-                ),
+                correlationFixture.actor.sendGetHostInfoRequest(),
             )
-            assertNull(
-                correlationFixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(2),
-                ),
-            )
+            assertNull(correlationFixture.actor.sendGetHostInfoRequest())
             assertNull(correlationFixture.failed.get())
         } finally {
             correlationFixture.close()
@@ -3213,25 +2939,16 @@ class StreamingQuicConnectionActorTest {
             tagFixture.becomeReady()
             assertEquals(
                 3L,
-                tagFixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(3),
-                ),
+                tagFixture.actor.sendGetHostInfoRequest(),
             )
             setPrivateLong(tagFixture.actor, "nextControlTag", Long.MAX_VALUE)
             assertEquals(
                 4L,
-                tagFixture.actor.sendControlRequest(
-                    0x0202,
-                    byteArrayOf(4),
-                ),
+                tagFixture.actor.sendGetHostInfoRequest(),
             )
             assertEquals(
                 5L,
-                tagFixture.actor.sendControlRequest(
-                    0x0300,
-                    byteArrayOf(5),
-                ),
+                tagFixture.actor.sendGetHostInfoRequest(),
             )
 
             assertTrue(waitUntil { tagFixture.transport.sends.size == 4 })
@@ -3256,8 +2973,8 @@ class StreamingQuicConnectionActorTest {
         val fixture = Fixture()
         try {
             fixture.becomeReady()
-            assertNotNull(fixture.actor.sendControlRequest(0x0200, byteArrayOf(1)))
-            assertNotNull(fixture.actor.sendControlRequest(0x0202, byteArrayOf(2)))
+            assertNotNull(fixture.actor.sendGetHostInfoRequest())
+            assertNotNull(fixture.actor.sendGetHostInfoRequest())
             assertTrue(waitUntil { fixture.transport.sends.size == 3 })
 
             fixture.transport.emitSendComplete(2, QuicNativeStatus.TRANSPORT_FAILURE)
@@ -3290,10 +3007,7 @@ class StreamingQuicConnectionActorTest {
 
             assertEquals(
                 3L,
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(9),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
 
             assertTrue(waitUntil { fixture.failed.get() != null })
@@ -3324,10 +3038,7 @@ class StreamingQuicConnectionActorTest {
 
             assertEquals(
                 3L,
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(9),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
 
             assertTrue(waitUntil { fixture.failed.get() != null })
@@ -3361,10 +3072,7 @@ class StreamingQuicConnectionActorTest {
 
             assertEquals(
                 3L,
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(9),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
 
             assertTrue(waitUntil { fixture.actorFatalFailure.get() === fatal })
@@ -3492,12 +3200,7 @@ class StreamingQuicConnectionActorTest {
             assertTrue(cleanupEntered.await(5, TimeUnit.SECONDS))
             val codecCalls = fixture.controlCodec.requestCalls.get()
 
-            assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(9),
-                ),
-            )
+            assertNull(fixture.actor.sendGetHostInfoRequest())
             fixture.actor.close()
             assertEquals(codecCalls, fixture.controlCodec.requestCalls.get())
 
@@ -3544,12 +3247,7 @@ class StreamingQuicConnectionActorTest {
             fixture.transport.emitClosed()
             assertTrue(cleanupEntered.await(5, TimeUnit.SECONDS))
             val codecCalls = fixture.controlCodec.requestCalls.get()
-            assertNull(
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(7),
-                ),
-            )
+            assertNull(fixture.actor.sendGetHostInfoRequest())
             assertEquals(codecCalls, fixture.controlCodec.requestCalls.get())
             fixture.actor.close()
             releaseCleanup.countDown()
@@ -3598,10 +3296,7 @@ class StreamingQuicConnectionActorTest {
             fixture.becomeReady()
             assertEquals(
                 3L,
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(1, 2, 3),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
             assertTrue(fixture.actor.finishControlStream())
             assertTrue(waitUntil { fixture.transport.sends.size == 3 })
@@ -3642,10 +3337,7 @@ class StreamingQuicConnectionActorTest {
             }
             assertEquals(
                 3L,
-                fixture.actor.sendControlRequest(
-                    0x0200,
-                    byteArrayOf(9, 8, 7),
-                ),
+                fixture.actor.sendGetHostInfoRequest(),
             )
             assertTrue(sendEntered.await(5, TimeUnit.SECONDS))
             val closer =
@@ -3723,10 +3415,6 @@ class StreamingQuicConnectionActorTest {
         val failed = AtomicReference<StreamingConnectionEvent.Failed?>()
         val controlData = CopyOnWriteArrayList<StreamingConnectionEvent.ControlData>()
         val hostInfoUpdates = CopyOnWriteArrayList<StreamingConnectionEvent.HostInfoUpdated>()
-        val appListPages =
-            CopyOnWriteArrayList<StreamingConnectionEvent.AppListPageReceived>()
-        val appListFailures =
-            CopyOnWriteArrayList<StreamingConnectionEvent.AppListRequestFailed>()
         val displayCatalogs =
             CopyOnWriteArrayList<StreamingConnectionEvent.DisplayCatalogReceived>()
         val startSessionSuccesses =
@@ -3781,14 +3469,6 @@ class StreamingQuicConnectionActorTest {
 
                         is StreamingConnectionEvent.HostInfoUpdated -> {
                             hostInfoUpdates.add(it)
-                        }
-
-                        is StreamingConnectionEvent.AppListPageReceived -> {
-                            appListPages.add(it)
-                        }
-
-                        is StreamingConnectionEvent.AppListRequestFailed -> {
-                            appListFailures.add(it)
                         }
 
                         is StreamingConnectionEvent.DisplayCatalogReceived -> {
@@ -4442,17 +4122,14 @@ class StreamingQuicConnectionActorTest {
 
     private class FakeControlCodec : StreamingControlCodec {
         val encodedReferences = CopyOnWriteArrayList<ByteArray>()
-        val requestPayloads = CopyOnWriteArrayList<ByteArray>()
         val pingTokens = CopyOnWriteArrayList<ByteArray>()
-        val appListCursors = CopyOnWriteArrayList<ByteArray?>()
-        val appListMaximumEntries = CopyOnWriteArrayList<Int>()
         val startSessionRequests = CopyOnWriteArrayList<StartSessionRequest>()
         val sessionReadyRequests = CopyOnWriteArrayList<SessionReadyRequest>()
         val requestIdrRequests = CopyOnWriteArrayList<RequestIdrRequest>()
         val requestIdrCorrelations = CopyOnWriteArrayList<Long>()
         val requestCalls = AtomicInteger()
+        val displayListRequestCalls = AtomicInteger()
         val pingCalls = AtomicInteger()
-        val appListRequestCalls = AtomicInteger()
         val startSessionRequestCalls = AtomicInteger()
         val sessionReadyRequestCalls = AtomicInteger()
         val requestIdrRequestCalls = AtomicInteger()
@@ -4461,24 +4138,26 @@ class StreamingQuicConnectionActorTest {
         var requestAction: ((Long) -> Unit)? = null
         var pingAction: ((Long) -> Unit)? = null
         var hostInfoResponse: HostInfoResponse? = null
-        var appListPage: AppListPage? = null
         var displayCatalogSnapshot: DisplayCatalogSnapshot? = null
         var startSessionResponse: StartSessionResponse? = null
         var requestIdrSelectedRepair = QuicVideoRepair.IDR
 
-        override fun encodeRequest(
-            messageType: Int,
-            correlationId: Long,
-            payload: ByteArray,
-        ): ByteArray {
+        override fun encodeGetHostInfoRequest(correlationId: Long): ByteArray {
             requestCalls.incrementAndGet()
-            require(messageType > 0 && correlationId >= 3)
+            require(correlationId >= 3)
             requestAction?.invoke(correlationId)
-            requestPayloads.add(payload.clone())
             val encoded =
                 requestFrameSizeOverride?.let { ByteArray(it) { 0x5a } }
-                    ?: (ByteArray(24) + payload)
+                    ?: ByteArray(24)
             return encoded.also {
+                encodedReferences.add(it)
+            }
+        }
+
+        override fun encodeGetDisplayListRequest(correlationId: Long): ByteArray {
+            displayListRequestCalls.incrementAndGet()
+            require(correlationId >= 3)
+            return ByteArray(24).also {
                 encodedReferences.add(it)
             }
         }
@@ -4501,20 +4180,6 @@ class StreamingQuicConnectionActorTest {
                 pingFrameSizeOverride?.let { ByteArray(it) { 0x6b } }
                     ?: (ByteArray(24) + payload)
             return encoded.also {
-                encodedReferences.add(it)
-            }
-        }
-
-        override fun encodeGetAppListRequest(
-            correlationId: Long,
-            cursor: ByteArray?,
-            maximumEntries: Int,
-        ): ByteArray {
-            appListRequestCalls.incrementAndGet()
-            require(correlationId >= 3)
-            appListCursors.add(cursor?.clone())
-            appListMaximumEntries.add(maximumEntries)
-            return ByteArray(24).also {
                 encodedReferences.add(it)
             }
         }
@@ -4560,13 +4225,6 @@ class StreamingQuicConnectionActorTest {
             require(responseFrame.size >= 24)
             return requireNotNull(hostInfoResponse) {
                 "Fake GET_HOST_INFO response is unavailable"
-            }
-        }
-
-        override fun decodeGetAppListResponse(responseFrame: ByteArray): AppListPage {
-            require(responseFrame.size >= 24)
-            return requireNotNull(appListPage) {
-                "Fake GET_APP_LIST response is unavailable"
             }
         }
 

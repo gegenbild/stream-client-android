@@ -3,17 +3,15 @@ package com.limelight.nvstream.jni;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration;
-import com.limelight.nvstream.quic.AppListPage;
+import com.limelight.nvstream.quic.DisplayCatalogSnapshot;
 import com.limelight.nvstream.quic.HostInfoResponse;
 import com.limelight.nvstream.quic.HostSecurityBinding;
-import com.limelight.nvstream.quic.QuicApplication;
+import com.limelight.nvstream.quic.QuicDisplayTarget;
 import com.limelight.nvstream.quic.QuicVideoChroma;
 import com.limelight.nvstream.quic.QuicVideoCodec;
 import com.limelight.nvstream.quic.QuicVideoDynamicRange;
@@ -38,242 +36,126 @@ import java.util.Arrays;
  */
 @RunWith(AndroidJUnit4.class)
 public final class ProtocolV1BridgeInstrumentedTest {
-    private static final int[] ALLOWED_REQUEST_TYPES = {
-            ProtocolV1Bridge.MESSAGE_PING,
-            ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
-            ProtocolV1Bridge.MESSAGE_LIST_APPLICATION_INSTANCES,
-            ProtocolV1Bridge.MESSAGE_START_APPLICATION,
-            ProtocolV1Bridge.MESSAGE_STOP_APPLICATION,
-            ProtocolV1Bridge.MESSAGE_ATTACH_APPLICATION,
-            ProtocolV1Bridge.MESSAGE_DETACH_APPLICATION,
-            ProtocolV1Bridge.MESSAGE_MEDIA_EPOCH_READY,
-            ProtocolV1Bridge.MESSAGE_REQUEST_IDR,
-    };
-
-    private static final int[] REJECTED_REQUEST_TYPES = {
-            0x0000,
-            0x0001,
-            0x0003,
-            0x0004,
-            0x0100,
-            ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
-            ProtocolV1Bridge.MESSAGE_START_SESSION,
-            ProtocolV1Bridge.MESSAGE_SESSION_READY,
-            ProtocolV1Bridge.MESSAGE_STOP_SESSION,
-            0x0302,
-            0x0323,
-            0x0330,
-            0x0333,
-            0x0400,
-            0x0500,
-            0xffff,
-            0x10000,
-            -1,
-    };
-
     /**
-     * Verifies the exact post-READY Client request allowlist and excluded lane/direction types.
+     * Verifies the typed GET_HOST_INFO boundary fixes the message type and empty payload.
      */
     @Test
-    public void requestTypeAllowlistIsExact() {
-        for (int messageType : ALLOWED_REQUEST_TYPES) {
-            byte[] encoded = ProtocolV1Bridge.encodePostReadyControlRequest(
-                    messageType,
-                    3,
-                    new byte[0]);
-            assertEquals(24, encoded.length);
-            assertEquals(messageType, unsignedShort(encoded, 4));
-            assertEquals(0, unsignedShort(encoded, 6));
-        }
-
-        for (int messageType : REJECTED_REQUEST_TYPES) {
-            expectIllegalArgument(
-                    () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                            messageType,
-                            3,
-                            new byte[0]));
-        }
-    }
-
-    /**
-     * Verifies Client and Host requests use independent correlation identifier namespaces.
-     */
-    @Test
-    public void correlationNamespacesAreDirectionLocal() {
-        long[] rejected = {Long.MIN_VALUE, -1, 0, 1, 2};
-        for (long correlationId : rejected) {
-            expectIllegalArgument(
-                    () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                            ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
-                            correlationId,
-                            new byte[0]));
-        }
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyPingResponse(0, new byte[0]));
-
-        assertEquals(
-                3,
-                longAt(
-                        ProtocolV1Bridge.encodePostReadyControlRequest(
-                                ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
-                                3,
-                                new byte[0]),
-                        16));
-        assertEquals(
-                1,
-                longAt(
-                        ProtocolV1Bridge.encodePostReadyPingResponse(
-                                1,
-                                new byte[0]),
-                        16));
-        assertEquals(
-                2,
-                longAt(
-                        ProtocolV1Bridge.encodePostReadyPingResponse(
-                                2,
-                                new byte[0]),
-                        16));
-        assertEquals(
-                Long.MIN_VALUE,
-                longAt(
-                        ProtocolV1Bridge.encodePostReadyPingResponse(
-                                Long.MIN_VALUE,
-                                new byte[0]),
-                        16));
-    }
-
-    /**
-     * Verifies canonical envelope bytes, payload ownership, and absence of a lane preface.
-     */
-    @Test
-    public void getAppListRequestEncodingIsCanonicalAndOwnsCursor() {
-        byte[] cursor = {
-                0x01, 0x02, 0x03, 0x04,
-                0x05, 0x06, 0x07, 0x08,
-                0x09, 0x0a, 0x0b, 0x0c,
-                0x0d, 0x0e, 0x0f, 0x10,
-        };
+    public void getHostInfoRequestEncodingIsCanonicalAndStrict() {
         byte[] expected = {
                 0x53, 0x51, 0x4d, 0x31,
-                0x02, 0x01,
+                0x02, 0x00,
                 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x22,
+                0x00, 0x00, 0x00, 0x00,
                 0x00, 0x00, 0x00, 0x00,
                 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-                0x00, 0x01, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x10,
-                0x01, 0x02, 0x03, 0x04,
-                0x05, 0x06, 0x07, 0x08,
-                0x09, 0x0a, 0x0b, 0x0c,
-                0x0d, 0x0e, 0x0f, 0x10,
-                0x00, 0x02, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x02,
-                0x00, 0x40,
         };
-        byte[] encoded = ProtocolV1Bridge.encodePostReadyGetAppListRequest(
-                0x0102030405060708L,
-                cursor,
-                64);
 
-        assertArrayEquals(expected, encoded);
-        Arrays.fill(cursor, (byte) 0x7f);
-        assertArrayEquals(expected, encoded);
-        assertEquals(
-                24,
-                ProtocolV1Bridge.encodePostReadyGetAppListRequest(
-                        3,
-                        null,
-                        0).length);
-        assertEquals(
-                34,
-                ProtocolV1Bridge.encodePostReadyGetAppListRequest(
-                        3,
-                        null,
-                        1).length);
-        assertEquals(
-                34,
-                ProtocolV1Bridge.encodePostReadyGetAppListRequest(
-                        3,
-                        null,
-                        128).length);
-
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyGetAppListRequest(2, null, 0));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyGetAppListRequest(3, new byte[15], 0));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyGetAppListRequest(3, new byte[17], 0));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyGetAppListRequest(3, null, -1));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyGetAppListRequest(3, null, 129));
+        assertArrayEquals(
+                expected,
+                ProtocolV1Bridge.encodePostReadyGetHostInfoRequest(
+                        0x0102030405060708L));
+        assertTypedDiscoveryCorrelationBoundary(
+                ProtocolV1Bridge::encodePostReadyGetHostInfoRequest);
     }
 
     /**
-     * Verifies zero, exact 64-KiB, oversized, null, and malformed TLV payload boundaries.
+     * Verifies the typed GET_DISPLAY_LIST boundary fixes the message type and empty payload.
      */
     @Test
-    public void requestPayloadBoundaryAndCanonicalTlvAreEnforced() {
-        byte[] empty = ProtocolV1Bridge.encodePostReadyControlRequest(
-                ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
+    public void getDisplayListRequestEncodingIsCanonicalAndStrict() {
+        byte[] expected = {
+                0x53, 0x51, 0x4d, 0x31,
+                0x02, 0x03,
+                0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00,
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        };
+
+        assertArrayEquals(
+                expected,
+                ProtocolV1Bridge.encodePostReadyGetDisplayListRequest(
+                        0x0102030405060708L));
+        assertTypedDiscoveryCorrelationBoundary(
+                ProtocolV1Bridge::encodePostReadyGetDisplayListRequest);
+    }
+
+    /**
+     * Verifies the typed GET_DISPLAY_LIST response decoder owns the complete canonical frame.
+     */
+    @Test
+    public void getDisplayListResponseDecoderIsCanonicalAndStrict() {
+        byte[] displayId = new byte[QuicDisplayTarget.DISPLAY_ID_BYTES];
+        displayId[displayId.length - 1] = 1;
+        byte[] label = "Display 1".getBytes(StandardCharsets.UTF_8);
+        byte[] nested = ByteBuffer.allocate(24 + 8 + label.length + 7 * 12)
+                .put(tlv(1, displayId))
+                .put(tlv(2, label))
+                .put(tlv(3, scalarInt(3840)))
+                .put(tlv(4, scalarInt(2160)))
+                .put(tlv(5, scalarInt(60000)))
+                .put(tlv(6, scalarInt(1001)))
+                .put(tlv(7, scalarInt(-1920)))
+                .put(tlv(8, scalarInt(-1080)))
+                .put(tlv(9, scalarInt(QuicDisplayTarget.FLAG_MASK)))
+                .array();
+        byte[] payload = concatenate(
+                tlv(1, scalarLong(0x0102030405060708L)),
+                tlvWithFlags(2, 1, nested));
+        byte[] frame = controlFrame(
+                ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST,
+                1,
+                0,
                 3,
-                new byte[0]);
-        assertEquals(24, empty.length);
+                payload);
 
-        byte[] maximum = maximumCanonicalPayload(65536);
-        byte[] maximumFrame = ProtocolV1Bridge.encodePostReadyControlRequest(
-                ProtocolV1Bridge.MESSAGE_START_APPLICATION,
-                4,
-                maximum);
-        assertEquals(65560, maximumFrame.length);
-        assertEquals(65536, intAt(maximumFrame, 8));
-        assertArrayEquals(
-                maximum,
-                Arrays.copyOfRange(maximumFrame, 24, maximumFrame.length));
+        DisplayCatalogSnapshot snapshot =
+                ProtocolV1Bridge.decodePostReadyGetDisplayListResponse(frame);
+        assertEquals(3, snapshot.getCorrelationId());
+        assertEquals(0x0102030405060708L, snapshot.getCatalogRevision());
+        assertEquals(1, snapshot.getDisplays().size());
+        QuicDisplayTarget display = snapshot.getDisplays().get(0);
+        assertArrayEquals(displayId, display.copyDisplayId());
+        assertEquals("Display 1", display.getLabel());
+        assertEquals(3840, display.getWidth());
+        assertEquals(2160, display.getHeight());
+        assertEquals(60000, display.getRefreshRateNumerator());
+        assertEquals(1001, display.getRefreshRateDenominator());
+        assertEquals(-1920, display.getOriginX());
+        assertEquals(-1080, display.getOriginY());
+        assertEquals(QuicDisplayTarget.FLAG_MASK, display.getFlags());
 
         expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_START_APPLICATION,
-                        4,
-                        maximumCanonicalPayload(65537)));
+                () -> ProtocolV1Bridge.decodePostReadyGetDisplayListResponse(null));
         expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
-                        4,
-                        null));
+                () -> ProtocolV1Bridge.decodePostReadyGetDisplayListResponse(
+                        Arrays.copyOf(frame, frame.length + 1)));
         expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_LIST_APPLICATION_INSTANCES,
-                        4,
-                        new byte[]{0x00}));
+                () -> ProtocolV1Bridge.decodePostReadyGetDisplayListResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST,
+                                1,
+                                0,
+                                2,
+                                payload)));
         expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_LIST_APPLICATION_INSTANCES,
-                        4,
-                        malformedLengthTlv()));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_LIST_APPLICATION_INSTANCES,
-                        4,
-                        descendingTlv()));
+                () -> ProtocolV1Bridge.decodePostReadyGetDisplayListResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST,
+                                1,
+                                0,
+                                3,
+                                concatenate(
+                                        tlv(1, scalarLong(0x0102030405060708L)),
+                                        tlv(2, nested)))));
     }
 
     /**
-     * Verifies PING request token schema and canonical PING response generation.
+     * Verifies strict canonical PING response generation for Host-owned correlations.
      */
     @Test
-    public void pingTokenSchemaAndResponseAreCanonical() {
+    public void pingResponseTokenSchemaIsCanonical() {
         byte[] token = {0x10, 0x20, 0x30, 0x40};
-        byte[] requestPayload = tlv(1, token);
-        byte[] request = ProtocolV1Bridge.encodePostReadyControlRequest(
-                ProtocolV1Bridge.MESSAGE_PING,
-                7,
-                requestPayload);
-        assertEquals(0, unsignedShort(request, 6));
-        assertArrayEquals(
-                requestPayload,
-                Arrays.copyOfRange(request, 24, request.length));
-
         byte[] expectedResponse = {
                 0x53, 0x51, 0x4d, 0x31,
                 0x00, 0x02,
@@ -300,25 +182,14 @@ public final class ProtocolV1BridgeInstrumentedTest {
         expectIllegalArgument(
                 () -> ProtocolV1Bridge.encodePostReadyPingResponse(9, null));
         expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_PING,
-                        9,
-                        tlv(2, token)));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_PING,
-                        9,
-                        tlv(1, new byte[0])));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_PING,
-                        9,
-                        tlv(1, new byte[33])));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.encodePostReadyControlRequest(
-                        ProtocolV1Bridge.MESSAGE_PING,
-                        9,
-                        concatenate(tlv(1, token), tlv(2, token))));
+                () -> ProtocolV1Bridge.encodePostReadyPingResponse(0, new byte[0]));
+        assertEquals(
+                Long.MIN_VALUE,
+                longAt(
+                        ProtocolV1Bridge.encodePostReadyPingResponse(
+                                Long.MIN_VALUE,
+                                new byte[0]),
+                        16));
     }
 
     /**
@@ -459,147 +330,6 @@ public final class ProtocolV1BridgeInstrumentedTest {
         expectIllegalArgument(
                 () -> ProtocolV1Bridge.decodePostReadyHostInfoResponse(
                         mutatedHostInfoFrame(32, new byte[16])));
-    }
-
-    /**
-     * Verifies strict nested GET_APP_LIST response decoding, immutable ownership, ordering, and
-     * envelope rejection.
-     */
-    @Test
-    public void appListResponseDecoderValidatesCompleteFrame() {
-        byte[] iconDigest = new byte[32];
-        byte[] cursor = new byte[16];
-        for (int index = 0; index < iconDigest.length; ++index) {
-            iconDigest[index] = (byte) (0x80 + index);
-        }
-        for (int index = 0; index < cursor.length; ++index) {
-            cursor[index] = (byte) (index + 1);
-        }
-        byte[] frame = appListFrame(
-                0x0102030405060708L,
-                cursor,
-                applicationRecord("desktop", "Desktop", null),
-                applicationRecord("steam", "Steam 🌞", iconDigest));
-
-        AppListPage page = ProtocolV1Bridge.decodePostReadyGetAppListResponse(frame);
-
-        assertEquals(0x0102030405060708L, page.getCorrelationId());
-        assertEquals(2, page.getApplications().size());
-        QuicApplication desktop = page.getApplications().get(0);
-        QuicApplication steam = page.getApplications().get(1);
-        assertEquals("desktop", desktop.getApplicationId());
-        assertEquals("Desktop", desktop.getDisplayName());
-        assertNull(desktop.copyIconAssetSha256());
-        assertEquals("steam", steam.getApplicationId());
-        assertEquals("Steam 🌞", steam.getDisplayName());
-        assertArrayEquals(iconDigest, steam.copyIconAssetSha256());
-        assertTrue(page.getHasNextPage());
-        assertArrayEquals(cursor, page.copyNextCursor());
-
-        Arrays.fill(frame, (byte) 0);
-        Arrays.fill(cursor, (byte) 0);
-        Arrays.fill(iconDigest, (byte) 0);
-        assertEquals("desktop", page.getApplications().get(0).getApplicationId());
-        assertArrayEquals(
-                new byte[]{
-                        1, 2, 3, 4, 5, 6, 7, 8,
-                        9, 10, 11, 12, 13, 14, 15, 16,
-                },
-                page.copyNextCursor());
-
-        AppListPage empty = ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                appListFrame(3, null));
-        assertTrue(empty.getApplications().isEmpty());
-        assertNull(empty.copyNextCursor());
-
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(null));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(new byte[23]));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        controlFrame(
-                                ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
-                                1,
-                                0,
-                                3,
-                                new byte[0])));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        controlFrame(
-                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
-                                0,
-                                0,
-                                3,
-                                new byte[0])));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        controlFrame(
-                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
-                                3,
-                                7,
-                                3,
-                                new byte[0])));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        appListFrame(2, null)));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        Arrays.copyOf(
-                                appListFrame(3, null),
-                                appListFrame(3, null).length + 1)));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        appListFrame(
-                                3,
-                                null,
-                                applicationRecord("steam", "Steam", null),
-                                applicationRecord("desktop", "Desktop", null))));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        appListFrame(
-                                3,
-                                null,
-                                applicationRecord("desktop", "Desktop", null),
-                                applicationRecord("desktop", "Duplicate", null))));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        controlFrame(
-                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
-                                1,
-                                0,
-                                3,
-                                tlvWithFlags(
-                                        1,
-                                        0,
-                                        applicationRecord("desktop", "Desktop", null)))));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        controlFrame(
-                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
-                                1,
-                                0,
-                                3,
-                                tlvWithFlags(
-                                        1,
-                                        1,
-                                        tlv(1, "desktop".getBytes(StandardCharsets.UTF_8))))));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        controlFrame(
-                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
-                                1,
-                                0,
-                                3,
-                                tlv(2, new byte[15]))));
-        expectIllegalArgument(
-                () -> ProtocolV1Bridge.decodePostReadyGetAppListResponse(
-                        controlFrame(
-                                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
-                                1,
-                                0,
-                                3,
-                                tlv(2, new byte[16]))));
     }
 
     /**
@@ -851,28 +581,6 @@ public final class ProtocolV1BridgeInstrumentedTest {
                                 tlv(1, new byte[]{3}))));
     }
 
-    private static byte[] maximumCanonicalPayload(int payloadSize) {
-        ByteBuffer payload = ByteBuffer.allocate(payloadSize).order(ByteOrder.BIG_ENDIAN);
-        payload.putShort((short) 1);
-        payload.putShort((short) 0);
-        payload.putInt(payloadSize - 8);
-        return payload.array();
-    }
-
-    private static byte[] malformedLengthTlv() {
-        return ByteBuffer.allocate(9)
-                .order(ByteOrder.BIG_ENDIAN)
-                .putShort((short) 1)
-                .putShort((short) 0)
-                .putInt(2)
-                .put((byte) 1)
-                .array();
-    }
-
-    private static byte[] descendingTlv() {
-        return concatenate(tlv(2, new byte[]{1}), tlv(1, new byte[]{2}));
-    }
-
     private static byte[] tlv(int fieldId, byte[] value) {
         return tlvWithFlags(fieldId, 0, value);
     }
@@ -900,7 +608,7 @@ public final class ProtocolV1BridgeInstrumentedTest {
                 .put(tlv(2, "Sunshine 🌞".getBytes(StandardCharsets.UTF_8)))
                 .put(tlv(3, "2026.7.30".getBytes(StandardCharsets.UTF_8)))
                 .put(tlv(4, scalarShort(47989)))
-                .put(tlv(5, scalarLong(0x3f)))
+                .put(tlv(5, scalarLong(StreamingAdmissionResponse.CAPABILITY_MASK)))
                 .put(tlv(6, scalarInt(8)))
                 .put(tlv(7, scalarInt(3)))
                 .put(tlv(8, scalarLong(0x7f)))
@@ -917,37 +625,6 @@ public final class ProtocolV1BridgeInstrumentedTest {
                 .putLong(correlationId)
                 .put(payload)
                 .array();
-    }
-
-    private static byte[] applicationRecord(
-            String applicationId,
-            String displayName,
-            byte[] iconDigest) {
-        byte[] record = concatenate(
-                tlv(1, applicationId.getBytes(StandardCharsets.UTF_8)),
-                tlv(2, displayName.getBytes(StandardCharsets.UTF_8)));
-        return iconDigest == null
-                ? record
-                : concatenate(record, tlv(3, iconDigest));
-    }
-
-    private static byte[] appListFrame(
-            long correlationId,
-            byte[] nextCursor,
-            byte[]... records) {
-        byte[] payload = new byte[0];
-        for (byte[] record : records) {
-            payload = concatenate(payload, tlvWithFlags(1, 1, record));
-        }
-        if (nextCursor != null) {
-            payload = concatenate(payload, tlv(2, nextCursor));
-        }
-        return controlFrame(
-                ProtocolV1Bridge.MESSAGE_GET_APP_LIST,
-                1,
-                0,
-                correlationId,
-                payload);
     }
 
     private static byte[] controlFrame(
@@ -1003,24 +680,31 @@ public final class ProtocolV1BridgeInstrumentedTest {
                 .array();
     }
 
-    private static int unsignedShort(byte[] value, int offset) {
-        return ByteBuffer.wrap(value, offset, 2)
-                .order(ByteOrder.BIG_ENDIAN)
-                .getShort() & 0xffff;
-    }
-
-    private static int intAt(byte[] value, int offset) {
-        return ByteBuffer.wrap(value, offset, 4)
-                .order(ByteOrder.BIG_ENDIAN)
-                .getInt();
-    }
-
     private static long longAt(byte[] value, int offset) {
         return ByteBuffer.wrap(value, offset, 8)
                 .order(ByteOrder.BIG_ENDIAN)
                 .getLong();
     }
 
+    /**
+     * Verifies the shared post-admission Client correlation lower bound for a typed request.
+     *
+     * @param encoder Fixed-message typed encoder under test.
+     */
+    private static void assertTypedDiscoveryCorrelationBoundary(TypedRequestEncoder encoder) {
+        long[] rejected = {Long.MIN_VALUE, -1, 0, 1, 2};
+        for (long correlationId : rejected) {
+            expectIllegalArgument(() -> encoder.encode(correlationId));
+        }
+        assertEquals(3L, longAt(encoder.encode(3), 16));
+        assertEquals(Long.MAX_VALUE, longAt(encoder.encode(Long.MAX_VALUE), 16));
+    }
+
+    /**
+     * Assert that one invalid bridge call throws a documented argument failure.
+     *
+     * @param runnable Operation expected to reject its arguments.
+     */
     private static void expectIllegalArgument(ThrowingRunnable runnable) {
         try {
             runnable.run();
@@ -1039,5 +723,19 @@ public final class ProtocolV1BridgeInstrumentedTest {
          * Invoke the operation.
          */
         void run();
+    }
+
+    /**
+     * Typed empty post-admission Control request encoder.
+     */
+    @FunctionalInterface
+    private interface TypedRequestEncoder {
+        /**
+         * Encode one request for the supplied Client correlation.
+         *
+         * @param correlationId Positive non-reserved Client correlation.
+         * @return Complete owned preface-free Control frame.
+         */
+        byte[] encode(long correlationId);
     }
 }

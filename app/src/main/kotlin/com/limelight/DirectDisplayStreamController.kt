@@ -574,8 +574,6 @@ internal class DirectDisplayStreamController(
             }
 
             is StreamingSessionEvent.HostInfoUpdated,
-            is StreamingSessionEvent.AppListPageReceived,
-            is StreamingSessionEvent.AppListRequestFailed,
             is StreamingSessionEvent.ControlData,
             -> Unit
         }

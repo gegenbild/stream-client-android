@@ -1,6 +1,5 @@
 package com.limelight
 
-import com.limelight.nvstream.jni.ProtocolV1Bridge
 import com.limelight.nvstream.quic.DisplayCatalogSnapshot
 import com.limelight.nvstream.quic.HostInfoResponse
 import com.limelight.nvstream.quic.HostSecurityBinding
@@ -91,9 +90,7 @@ class PairedQuicHostsControllerTest {
             gateway.emit(StreamingSessionState.READY)
             gateway.emit(StreamingSessionState.READY)
 
-            assertEquals(1, handle.sendCalls.get())
-            assertEquals(ProtocolV1Bridge.MESSAGE_GET_HOST_INFO, handle.lastMessageType)
-            assertArrayEquals(ByteArray(0), handle.lastPayload)
+            assertEquals(1, handle.hostInfoRequestCalls.get())
             val ready = models.last().hosts.single()
             assertEquals(PairedQuicHostConnectionState.READY, ready.connectionState)
             assertEquals(PairedQuicHostInfoProbeState.ACCEPTED_LOCALLY, ready.hostInfoProbeState)
@@ -132,7 +129,7 @@ class PairedQuicHostsControllerTest {
             controller.refresh()
             controller.loadScreensForHost(HOST_ID_TEXT)
 
-            assertEquals(1, handle.sendCalls.get())
+            assertEquals(1, handle.hostInfoRequestCalls.get())
             val ready = models.last().hosts.single()
             assertEquals(PairedQuicHostConnectionState.FAILED, ready.connectionState)
             assertEquals(PairedQuicHostInfoProbeState.REJECTED_LOCALLY, ready.hostInfoProbeState)
@@ -247,7 +244,6 @@ class PairedQuicHostsControllerTest {
             assertEquals(1, handle.displayCatalogSendCalls.get())
             assertEquals(42L, host.displayCatalogCorrelationId)
             assertTrue(host.displays.isEmpty())
-            assertEquals(0, handle.appListSendCalls.get())
 
             val first = display(1, "Desktop", primary = true)
             val second = display(2, "Desktop", primary = false)
@@ -437,7 +433,7 @@ class PairedQuicHostsControllerTest {
                 models.last().hosts.single().connectionState,
             )
             gateway.emit(StreamingSessionState.READY)
-            assertEquals(0, handle.sendCalls.get())
+            assertEquals(0, handle.hostInfoRequestCalls.get())
             assertEquals(
                 PairedQuicHostConnectionState.IDLE,
                 models.last().hosts.single().connectionState,
@@ -722,34 +718,18 @@ class PairedQuicHostsControllerTest {
                 null,
                 null,
             )
-        val sendCalls = AtomicInteger()
+        val hostInfoRequestCalls = AtomicInteger()
         val pingCalls = AtomicInteger()
-        val appListSendCalls = AtomicInteger()
         val displayCatalogSendCalls = AtomicInteger()
         val closeCalls = AtomicInteger()
-        var lastMessageType = -1
-        var lastPayload = ByteArray(0)
         var lastPingCorrelation = -1L
         var lastPingToken = ByteArray(0)
         var sendAction: (() -> Unit)? = null
 
-        override fun sendControlRequest(
-            messageType: Int,
-            payload: ByteArray,
-        ): Long? {
-            sendCalls.incrementAndGet()
-            lastMessageType = messageType
-            lastPayload = payload.clone()
+        override fun sendGetHostInfoRequest(): Long? {
+            hostInfoRequestCalls.incrementAndGet()
             sendAction?.invoke()
             return correlationId
-        }
-
-        override fun sendGetAppListRequest(
-            cursor: ByteArray?,
-            maximumEntries: Int,
-        ): Long? {
-            appListSendCalls.incrementAndGet()
-            return null
         }
 
         override fun sendGetDisplayListRequest(): Long? {

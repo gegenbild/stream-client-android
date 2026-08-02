@@ -545,59 +545,6 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
-     * Verifies typed catalog pages and defined failure statuses retain the current Host identity
-     * and READY generation while stale-generation events are dropped.
-     */
-    @Test
-    fun typedAppListEventsForwardOnlyForCurrentReadyGeneration() {
-        val events = ArrayList<StreamingSessionEvent>()
-        val factory = FakeStreamingActorFactory()
-        val runtime = runtime(MutableBindingLookup(testBinding()), factory)
-        try {
-            startedHandle(
-                runtime.startStreamingSession(
-                    request(),
-                    StreamingSessionListener(events::add),
-                ),
-            )
-            val actor = factory.actors.single()
-            actor.ready(admissionResponse())
-            val page =
-                AppListPage(
-                    3,
-                    listOf(
-                        QuicApplication(
-                            "desktop".toByteArray(),
-                            "Desktop".toByteArray(),
-                            null,
-                        ),
-                    ),
-                    null,
-                )
-
-            actor.appListPage(page)
-            actor.appListFailure(4, ProtocolV1FailureStatus.INTERNAL)
-
-            assertEquals(4, events.size)
-            val received = events[2] as StreamingSessionEvent.AppListPageReceived
-            assertEquals(HOST_ID_TEXT, received.hostId)
-            assertEquals(41L, received.generation)
-            assertSame(page, received.page)
-            val failed = events[3] as StreamingSessionEvent.AppListRequestFailed
-            assertEquals(HOST_ID_TEXT, failed.hostId)
-            assertEquals(41L, failed.generation)
-            assertEquals(4L, failed.correlationId)
-            assertEquals(ProtocolV1FailureStatus.INTERNAL, failed.status)
-
-            actor.appListPage(page, generation = 42)
-            actor.appListFailure(5, ProtocolV1FailureStatus.CONFLICT, generation = 42)
-            assertEquals(4, events.size)
-        } finally {
-            runtime.close()
-        }
-    }
-
-    /**
      * Verifies typed Display Catalog snapshots and failures retain current Host ownership while
      * stale-generation events are dropped.
      */
@@ -750,8 +697,8 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
-     * Verifies the public handle routes non-blocking Control and input writes only to its exact
-     * current READY actor and defensively owns every caller array.
+     * Verifies the public handle routes typed non-blocking Control and input writes only to its
+     * exact current READY actor and defensively owns every caller array accepted by typed methods.
      */
     @Test
     fun readyHandleRoutesOutboundControlAndRejectsStaleReplacement() {
@@ -760,8 +707,7 @@ class StreamingSessionRuntimeTest {
         try {
             val handle = startedHandle(runtime.startStreamingSession(request()))
             val actor = factory.actors.single()
-            assertNull(handle.sendControlRequest(0x0200, byteArrayOf(1)))
-            assertNull(handle.sendGetAppListRequest(null, 64))
+            assertNull(handle.sendGetHostInfoRequest())
             assertNull(handle.sendGetDisplayListRequest())
             assertNull(handle.sendStartSessionRequest(startSessionRequest()))
             assertNull(handle.sendSessionReadyRequest(sessionReadyRequest()))
@@ -787,14 +733,11 @@ class StreamingSessionRuntimeTest {
             )
             assertFalse(handle.sendPingResponse(3, byteArrayOf()))
             assertFalse(handle.finishControlStream())
-            assertEquals(0, actor.controlRequestCalls.get())
+            assertEquals(0, actor.hostInfoRequestCalls.get())
 
             actor.ready(admissionResponse())
-            val requestPayload = byteArrayOf(9, 8)
-            val appListCursor = ByteArray(16) { (it + 1).toByte() }
             val pingToken = byteArrayOf(7, 6, 5)
-            assertEquals(3L, handle.sendControlRequest(0x0200, requestPayload))
-            assertEquals(3L, handle.sendGetAppListRequest(appListCursor, 64))
+            assertEquals(3L, handle.sendGetHostInfoRequest())
             assertEquals(3L, handle.sendGetDisplayListRequest())
             val startSessionRequest = startSessionRequest()
             val sessionReadyRequest = sessionReadyRequest()
@@ -810,18 +753,9 @@ class StreamingSessionRuntimeTest {
             )
             assertTrue(handle.sendPingResponse(2, pingToken))
             assertTrue(handle.finishControlStream())
-            requestPayload.fill(0)
-            appListCursor.fill(0)
             pingToken.fill(0)
-            assertArrayEquals(byteArrayOf(9, 8), actor.lastRequestPayload.get())
             assertArrayEquals(byteArrayOf(7, 6, 5), actor.lastPingToken.get())
-            assertArrayEquals(
-                ByteArray(16) { (it + 1).toByte() },
-                actor.lastAppListCursor.get(),
-            )
-            assertEquals(64, actor.lastAppListMaximumEntries.get())
-            assertEquals(1, actor.controlRequestCalls.get())
-            assertEquals(1, actor.appListRequestCalls.get())
+            assertEquals(1, actor.hostInfoRequestCalls.get())
             assertEquals(1, actor.displayCatalogRequestCalls.get())
             assertEquals(1, actor.startSessionRequestCalls.get())
             assertEquals(1, actor.sessionReadyRequestCalls.get())
@@ -840,8 +774,7 @@ class StreamingSessionRuntimeTest {
             val replacement = startedHandle(runtime.startStreamingSession(request()))
             val replacementActor = factory.actors.last()
             replacementActor.ready(admissionResponse())
-            assertNull(handle.sendControlRequest(0x0200, byteArrayOf(2)))
-            assertNull(handle.sendGetAppListRequest(null, 64))
+            assertNull(handle.sendGetHostInfoRequest())
             assertNull(handle.sendGetDisplayListRequest())
             assertNull(handle.sendStartSessionRequest(startSessionRequest()))
             assertNull(handle.sendSessionReadyRequest(sessionReadyRequest()))
@@ -852,9 +785,9 @@ class StreamingSessionRuntimeTest {
                 DirectDisplayInputSubmitResult.NOT_READY,
                 handle.sendDirectDisplayTouch(touchUpdate),
             )
-            assertEquals(0, replacementActor.controlRequestCalls.get())
+            assertEquals(0, replacementActor.hostInfoRequestCalls.get())
             assertEquals(0, replacementActor.touchSubmitCalls.get())
-            assertEquals(3L, replacement.sendControlRequest(0x0200, byteArrayOf(3)))
+            assertEquals(3L, replacement.sendGetHostInfoRequest())
             replacement.close()
         } finally {
             runtime.close()
@@ -1833,8 +1766,7 @@ class StreamingSessionRuntimeTest {
         val startCalls = AtomicInteger()
         val closeCalls = AtomicInteger()
         val resourceLimitCloseCalls = AtomicInteger()
-        val controlRequestCalls = AtomicInteger()
-        val appListRequestCalls = AtomicInteger()
+        val hostInfoRequestCalls = AtomicInteger()
         val displayCatalogRequestCalls = AtomicInteger()
         val startSessionRequestCalls = AtomicInteger()
         val sessionReadyRequestCalls = AtomicInteger()
@@ -1843,9 +1775,6 @@ class StreamingSessionRuntimeTest {
         val touchSubmitCalls = AtomicInteger()
         val pingResponseCalls = AtomicInteger()
         val finishCalls = AtomicInteger()
-        val lastRequestPayload = AtomicReference<ByteArray?>()
-        val lastAppListCursor = AtomicReference<ByteArray?>()
-        val lastAppListMaximumEntries = AtomicInteger(-1)
         val lastStartSessionRequest = AtomicReference<StartSessionRequest?>()
         val lastSessionReadyRequest = AtomicReference<SessionReadyRequest?>()
         val lastConfirmedRecoveryFrameId = AtomicLong()
@@ -1867,22 +1796,8 @@ class StreamingSessionRuntimeTest {
             return startResult.get()
         }
 
-        override fun sendControlRequest(
-            messageType: Int,
-            payload: ByteArray,
-        ): Long? {
-            controlRequestCalls.incrementAndGet()
-            lastRequestPayload.set(payload.clone())
-            return requestResult.get()
-        }
-
-        override fun sendGetAppListRequest(
-            cursor: ByteArray?,
-            maximumEntries: Int,
-        ): Long? {
-            appListRequestCalls.incrementAndGet()
-            lastAppListCursor.set(cursor?.clone())
-            lastAppListMaximumEntries.set(maximumEntries)
+        override fun sendGetHostInfoRequest(): Long? {
+            hostInfoRequestCalls.incrementAndGet()
             return requestResult.get()
         }
 
@@ -2009,32 +1924,6 @@ class StreamingSessionRuntimeTest {
                     41,
                     correlationId,
                     token,
-                ),
-            )
-        }
-
-        fun appListPage(
-            page: AppListPage,
-            generation: Long = 41,
-        ) {
-            listener.onEvent(
-                StreamingConnectionEvent.AppListPageReceived(
-                    generation,
-                    page,
-                ),
-            )
-        }
-
-        fun appListFailure(
-            correlationId: Long,
-            status: ProtocolV1FailureStatus,
-            generation: Long = 41,
-        ) {
-            listener.onEvent(
-                StreamingConnectionEvent.AppListRequestFailed(
-                    generation,
-                    correlationId,
-                    status,
                 ),
             )
         }

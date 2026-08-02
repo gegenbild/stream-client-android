@@ -1,6 +1,5 @@
 package com.limelight
 
-import com.limelight.nvstream.jni.ProtocolV1Bridge
 import com.limelight.nvstream.quic.HostInfoResponse
 import com.limelight.nvstream.quic.HostSecurityBinding
 import com.limelight.nvstream.quic.PairedHostEndpoint
@@ -770,8 +769,6 @@ internal class PairedQuicHostsController(
             is StreamingSessionEvent.RequestIdrRequestFailed,
             is StreamingSessionEvent.VideoAccessUnit,
             is StreamingSessionEvent.AudioPcmBlock,
-            is StreamingSessionEvent.AppListPageReceived,
-            is StreamingSessionEvent.AppListRequestFailed,
             -> Unit
         }
     }
@@ -855,10 +852,7 @@ internal class PairedQuicHostsController(
     ) {
         val correlationId =
             try {
-                handle.sendControlRequest(
-                    ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
-                    ByteArray(0),
-                )
+                handle.sendGetHostInfoRequest()
             } catch (_: RuntimeException) {
                 null
             }

@@ -1003,19 +1003,7 @@ class QuicSecurityRuntime private constructor(
                     object : StreamingSessionActor {
                         override fun start(): Boolean = actor.start()
 
-                        override fun sendControlRequest(
-                            messageType: Int,
-                            payload: ByteArray,
-                        ): Long? = actor.sendControlRequest(messageType, payload)
-
-                        override fun sendGetAppListRequest(
-                            cursor: ByteArray?,
-                            maximumEntries: Int,
-                        ): Long? =
-                            actor.sendGetAppListRequest(
-                                cursor,
-                                maximumEntries,
-                            )
+                        override fun sendGetHostInfoRequest(): Long? = actor.sendGetHostInfoRequest()
 
                         override fun sendGetDisplayListRequest(): Long? = actor.sendGetDisplayListRequest()
 

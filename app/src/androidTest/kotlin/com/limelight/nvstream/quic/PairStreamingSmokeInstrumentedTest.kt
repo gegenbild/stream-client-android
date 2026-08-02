@@ -5,7 +5,6 @@ import android.util.Base64
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.limelight.ArtemisApplication
-import com.limelight.nvstream.jni.ProtocolV1Bridge
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,16 +15,13 @@ import org.junit.Assume
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.util.Arrays
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -38,77 +34,14 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class PairStreamingSmokeInstrumentedTest {
     /**
-     * Verifies the final typed catalog page cannot make its following raw callback look like PING.
-     */
-    @Test
-    fun appListRawTailFenceSeparatesFinalPageFromPing() {
-        val observer = StreamingSmokeObserver()
-        val page =
-            AppListPage(
-                3,
-                listOf(
-                    QuicApplication(
-                        "desktop".toByteArray(),
-                        "Desktop".toByteArray(),
-                        null,
-                    ),
-                ),
-                null,
-            )
-        observer.onEvent(
-            StreamingSessionEvent.AppListPageReceived(
-                TEST_HOST_ID,
-                1,
-                page,
-            ),
-        )
-        assertEquals(page, observer.awaitAppListPage(3))
-
-        val rawAppListFrame = ByteArray(CONTROL_ENVELOPE_BYTES) { 0x5a }
-        observer.onEvent(
-            StreamingSessionEvent.ControlData(
-                TEST_HOST_ID,
-                1,
-                STREAMING_ADMISSION_RESPONSE_BYTES.toLong(),
-                rawAppListFrame,
-                false,
-            ),
-        )
-        observer.awaitAppListRawTail(3)
-
-        observer.armPing()
-        val pingFrame =
-            ByteBuffer
-                .allocate(CONTROL_ENVELOPE_BYTES)
-                .order(ByteOrder.BIG_ENDIAN)
-                .putInt(CONTROL_MAGIC)
-                .putShort(ProtocolV1Bridge.MESSAGE_PING.toShort())
-                .putShort(RESPONSE_FLAG.toShort())
-                .putInt(0)
-                .putInt(STATUS_OK)
-                .putLong(4)
-                .array()
-        observer.onEvent(
-            StreamingSessionEvent.ControlData(
-                TEST_HOST_ID,
-                1,
-                STREAMING_ADMISSION_RESPONSE_BYTES + rawAppListFrame.size.toLong(),
-                pingFrame,
-                false,
-            ),
-        )
-        observer.awaitCanonicalPing(4)
-    }
-
-    /**
-     * Pair, reconnect, persist authenticated Host information, then exchange an empty PING.
+     * Pair, reconnect, and persist authenticated Host information through the typed request API.
      *
      * <p>The test refuses to touch an existing binding or Keystore alias. When it starts from
      * pristine state, every binding and credential it may create is removed in `finally`, including
      * failure and timeout paths.
      */
     @Test
-    fun productionRuntimePairsStreamsAndEchoesEmptyPing() {
+    fun productionRuntimePairsAndLoadsDisplays() {
         val arguments = InstrumentationRegistry.getArguments()
         val encodedInvitation = arguments.getString(ARGUMENT_INVITATION_BASE64)
         Assume.assumeTrue(
@@ -245,12 +178,9 @@ class PairStreamingSmokeInstrumentedTest {
             streamingObserver.awaitReady(hostId)
 
             val hostInfoCorrelation =
-                streamingHandle.sendControlRequest(
-                    ProtocolV1Bridge.MESSAGE_GET_HOST_INFO,
-                    ByteArray(0),
-                )
+                streamingHandle.sendGetHostInfoRequest()
             assertNotNull(
-                "READY session rejected an empty GET_HOST_INFO request",
+                "READY session rejected the typed GET_HOST_INFO request",
                 hostInfoCorrelation,
             )
             assertEquals(
@@ -286,126 +216,26 @@ class PairStreamingSmokeInstrumentedTest {
             }
 
             assertTrue(
-                "Paired Principal lacks VIEW_CATALOG required by the smoke gate",
+                "Paired Principal lacks VIEW_DISPLAYS required by the smoke gate",
                 hostInfo.aclPermissionBits and
-                    HostSecurityBinding.ACL_PERMISSION_VIEW_CATALOG != 0L,
+                    HostSecurityBinding.ACL_PERMISSION_VIEW_DISPLAYS != 0L,
             )
-            val applications = LinkedHashMap<String, QuicApplication>()
-            val observedCursors = ArrayList<ByteArray>()
-            var previousApplicationId: ByteArray? = null
-            var cursor: ByteArray? = null
-            var nextCorrelation = FIRST_POST_READY_CORRELATION_ID + 1L
-            var pageCount = 0
-            try {
-                do {
-                    val appListCorrelation =
-                        streamingHandle.sendGetAppListRequest(
-                            cursor,
-                            APP_LIST_PAGE_SIZE,
-                        )
-                    cursor?.let { Arrays.fill(it, 0.toByte()) }
-                    cursor = null
-                    assertNotNull(
-                        "READY session rejected a strict GET_APP_LIST request",
-                        appListCorrelation,
-                    )
-                    assertEquals(
-                        "GET_APP_LIST correlation was not monotonic",
-                        nextCorrelation,
-                        appListCorrelation,
-                    )
-                    val page =
-                        streamingObserver.awaitAppListPage(
-                            requireNotNull(appListCorrelation),
-                        )
-                    streamingObserver.awaitAppListRawTail(page.correlationId)
-                    pageCount += 1
-                    assertTrue(
-                        "GET_APP_LIST exceeded the smoke page limit",
-                        pageCount <= MAXIMUM_APP_LIST_PAGES,
-                    )
-                    assertTrue(
-                        "GET_APP_LIST exceeded the requested page size",
-                        page.applications.size <= APP_LIST_PAGE_SIZE,
-                    )
-                    assertTrue(
-                        "GET_APP_LIST exceeded the smoke application limit",
-                        page.applications.size <=
-                            MAXIMUM_APP_LIST_APPLICATIONS - applications.size,
-                    )
-                    for (application in page.applications) {
-                        val applicationId =
-                            application.applicationId.toByteArray(StandardCharsets.UTF_8)
-                        val ordered =
-                            previousApplicationId == null ||
-                                compareUnsignedBytes(
-                                    requireNotNull(previousApplicationId),
-                                    applicationId,
-                                ) < 0
-                        previousApplicationId?.let { Arrays.fill(it, 0.toByte()) }
-                        assertTrue(
-                            "GET_APP_LIST application IDs were not globally ordered",
-                            ordered,
-                        )
-                        previousApplicationId = applicationId
-                        assertNull(
-                            "GET_APP_LIST returned a duplicate application ID",
-                            applications.put(application.applicationId, application),
-                        )
-                    }
-
-                    val nextCursor = page.copyNextCursor()
-                    if (nextCursor != null) {
-                        assertTrue(
-                            "GET_APP_LIST returned an empty non-final page",
-                            page.applications.isNotEmpty(),
-                        )
-                        assertTrue(
-                            "GET_APP_LIST repeated an opaque cursor",
-                            observedCursors.none {
-                                java.security.MessageDigest.isEqual(it, nextCursor)
-                            },
-                        )
-                        observedCursors.add(nextCursor.clone())
-                    }
-                    cursor = nextCursor
-                    nextCorrelation += 1L
-                } while (cursor != null)
-            } finally {
-                cursor?.let { Arrays.fill(it, 0.toByte()) }
-                previousApplicationId?.let { Arrays.fill(it, 0.toByte()) }
-                for (observedCursor in observedCursors) {
-                    Arrays.fill(observedCursor, 0.toByte())
-                }
-                observedCursors.clear()
-            }
-            val desktopApplications =
-                applications.values.filter {
-                    it.displayName == "Desktop"
-                }
+            val displayCorrelation = streamingHandle.sendGetDisplayListRequest()
+            assertNotNull(
+                "READY session rejected the typed GET_DISPLAY_LIST request",
+                displayCorrelation,
+            )
             assertEquals(
-                "Complete visible catalog must contain exactly one configured Desktop",
-                1,
-                desktopApplications.size,
+                "GET_DISPLAY_LIST correlation was not monotonic",
+                FIRST_POST_READY_CORRELATION_ID + 1L,
+                displayCorrelation,
             )
+            val displayCatalog =
+                streamingObserver.awaitDisplayCatalog(requireNotNull(displayCorrelation))
             assertTrue(
-                "Configured Desktop application ID was empty",
-                desktopApplications.single().applicationId.isNotEmpty(),
+                "Authenticated Host returned no selectable Displays",
+                displayCatalog.displays.isNotEmpty(),
             )
-
-            streamingObserver.armPing()
-            val pingCorrelation =
-                streamingHandle.sendControlRequest(
-                    ProtocolV1Bridge.MESSAGE_PING,
-                    ByteArray(0),
-                )
-            assertNotNull("READY session rejected an empty PING request", pingCorrelation)
-            assertEquals(
-                "PING did not use the next monotonic post-READY correlation",
-                nextCorrelation,
-                pingCorrelation,
-            )
-            streamingObserver.awaitCanonicalPing(requireNotNull(pingCorrelation))
         } catch (failure: Throwable) {
             primaryFailure = failure
             throw failure
@@ -650,39 +480,17 @@ class PairStreamingSmokeInstrumentedTest {
         }
     }
 
-    /**
-     * Fragment-safe READY, durable Host-information, and canonical PING-response observer.
-     */
+    /** Fragment-safe observer for READY, durable Host information, and the Display Catalog. */
     private class StreamingSmokeObserver : StreamingSessionListener {
-        private sealed class CatalogObservation {
-            class Page(
-                val page: AppListPage,
-            ) : CatalogObservation()
-
-            class Failed(
-                val correlationId: Long,
-                val status: ProtocolV1FailureStatus,
-            ) : CatalogObservation()
-
-            class Terminal(
-                val description: String,
-            ) : CatalogObservation()
-        }
-
         private val ready = CountDownLatch(1)
         private val hostInfoDelivered = CountDownLatch(1)
-        private val pingDelivered = CountDownLatch(1)
+        private val displayCatalogDelivered = CountDownLatch(1)
         private val readySnapshot = AtomicReference<StreamingSessionSnapshot?>()
         private val hostInfoResponse = AtomicReference<HostInfoResponse?>()
+        private val displayCatalog = AtomicReference<DisplayCatalogSnapshot?>()
         private val failure = AtomicReference<String?>()
         private val awaitingHostInfoRawTail = AtomicBoolean(false)
-        private val awaitingAppListRawTail = AtomicLong(NO_CORRELATION)
-        private val pingArmed = AtomicBoolean(false)
-        private val pingResponse = ByteArray(CONTROL_ENVELOPE_BYTES)
-        private val catalogObservations =
-            LinkedBlockingQueue<CatalogObservation>(MAXIMUM_APP_LIST_PAGES + 1)
-        private val appListRawTails = LinkedBlockingQueue<Long>(MAXIMUM_APP_LIST_PAGES)
-        private var pingResponseSize = 0
+        private val awaitingDisplayCatalogRawTail = AtomicBoolean(false)
         private var nextControlOffset = STREAMING_ADMISSION_RESPONSE_BYTES.toLong()
 
         /**
@@ -714,8 +522,8 @@ class PairStreamingSmokeInstrumentedTest {
                             if (hostInfoDelivered.count != 0L) {
                                 recordFailure("Streaming closed before GET_HOST_INFO response")
                             }
-                            if (pingDelivered.count != 0L) {
-                                recordFailure("Streaming closed before PING response")
+                            if (displayCatalogDelivered.count != 0L) {
+                                recordFailure("Streaming closed before GET_DISPLAY_LIST response")
                             }
                         }
                     }
@@ -729,39 +537,18 @@ class PairStreamingSmokeInstrumentedTest {
                     }
                 }
 
-                is StreamingSessionEvent.AppListPageReceived -> {
-                    if (!awaitingAppListRawTail.compareAndSet(
-                            NO_CORRELATION,
-                            event.page.correlationId,
-                        )
-                    ) {
-                        recordFailure("GET_APP_LIST typed pages overlapped their raw callback tails")
-                    } else if (!catalogObservations.offer(CatalogObservation.Page(event.page))) {
-                        recordFailure("GET_APP_LIST observer queue exceeded its page limit")
-                    }
-                }
-
-                is StreamingSessionEvent.AppListRequestFailed -> {
-                    if (!catalogObservations.offer(
-                            CatalogObservation.Failed(
-                                event.correlationId,
-                                event.status,
-                            ),
-                        )
-                    ) {
-                        recordFailure("GET_APP_LIST observer queue exceeded its status limit")
-                    }
-                }
-
                 is StreamingSessionEvent.DisplayCatalogReceived -> {
-                    recordFailure(
-                        "Host unexpectedly returned GET_DISPLAY_LIST during the application-catalog smoke gate",
-                    )
+                    if (!displayCatalog.compareAndSet(null, event.snapshot)) {
+                        recordFailure("Streaming published duplicate GET_DISPLAY_LIST snapshots")
+                    } else {
+                        awaitingDisplayCatalogRawTail.set(true)
+                    }
                 }
 
                 is StreamingSessionEvent.DisplayCatalogRequestFailed -> {
                     recordFailure(
-                        "Host unexpectedly failed GET_DISPLAY_LIST during the application-catalog smoke gate",
+                        "GET_DISPLAY_LIST correlation ${event.correlationId} " +
+                            "failed with ${event.status}",
                     )
                 }
 
@@ -775,7 +562,8 @@ class PairStreamingSmokeInstrumentedTest {
                 is StreamingSessionEvent.AudioPcmBlock,
                 -> {
                     recordFailure(
-                        "Host unexpectedly completed a direct-session transaction during the application-catalog smoke gate",
+                        "Host unexpectedly completed a direct-session transaction " +
+                            "during the screen-picker smoke gate",
                     )
                 }
 
@@ -859,125 +647,27 @@ class PairStreamingSmokeInstrumentedTest {
         }
 
         /**
-         * Await one exact typed catalog result without parsing or retaining the raw frame.
+         * Await the typed Display Catalog and its following raw Control callback tail.
          *
          * @param expectedCorrelationId Correlation allocated by the typed request boundary.
-         * @return Strict immutable successful page.
+         * @return Strict immutable Display Catalog snapshot.
          */
-        fun awaitAppListPage(expectedCorrelationId: Long): AppListPage {
-            val observation =
-                catalogObservations.poll(
-                    APP_LIST_TIMEOUT_SECONDS,
-                    TimeUnit.SECONDS,
-                )
-            failure.get()?.let { throw AssertionError(it) }
-            return when (observation) {
-                is CatalogObservation.Page -> {
-                    assertEquals(
-                        "GET_APP_LIST response correlation mismatch",
-                        expectedCorrelationId,
-                        observation.page.correlationId,
-                    )
-                    observation.page
-                }
-
-                is CatalogObservation.Failed -> {
-                    throw AssertionError(
-                        "GET_APP_LIST correlation ${observation.correlationId} " +
-                            "failed with ${observation.status}",
-                    )
-                }
-
-                is CatalogObservation.Terminal -> {
-                    throw AssertionError(observation.description)
-                }
-
-                null -> {
-                    throw AssertionError("Timed out waiting for typed GET_APP_LIST response")
-                }
-            }
-        }
-
-        /**
-         * Await the raw Control callback tail published after one typed catalog page.
-         *
-         * <p>This ordering fence prevents the raw GET_APP_LIST frame from being mistaken for the
-         * PING response when the final typed page wakes the instrumentation thread first.
-         *
-         * @param expectedCorrelationId Correlation of the typed page already consumed.
-         */
-        fun awaitAppListRawTail(expectedCorrelationId: Long) {
-            val observedCorrelationId =
-                appListRawTails.poll(
-                    APP_LIST_TIMEOUT_SECONDS,
-                    TimeUnit.SECONDS,
-                )
-            failure.get()?.let { throw AssertionError(it) }
-            assertNotNull(
-                "Timed out waiting for GET_APP_LIST raw callback tail",
-                observedCorrelationId,
+        fun awaitDisplayCatalog(expectedCorrelationId: Long): DisplayCatalogSnapshot {
+            assertTrue(
+                "Timed out waiting for authenticated GET_DISPLAY_LIST response",
+                displayCatalogDelivered.await(DISPLAY_CATALOG_TIMEOUT_SECONDS, TimeUnit.SECONDS),
             )
+            failure.get()?.let { throw AssertionError(it) }
+            val snapshot =
+                requireNotNull(displayCatalog.get()) {
+                    "GET_DISPLAY_LIST latch completed without a typed snapshot"
+                }
             assertEquals(
-                "GET_APP_LIST raw callback tail correlation mismatch",
+                "GET_DISPLAY_LIST response correlation mismatch",
                 expectedCorrelationId,
-                observedCorrelationId,
+                snapshot.correlationId,
             )
-        }
-
-        /**
-         * Permit the next Control bytes only after the test is ready to submit PING.
-         */
-        fun armPing() {
-            assertTrue(
-                "PING was already armed",
-                pingArmed.compareAndSet(false, true),
-            )
-        }
-
-        /**
-         * Await and validate one exact empty PING success response.
-         *
-         * @param expectedCorrelationId Correlation allocated by the production actor.
-         */
-        fun awaitCanonicalPing(expectedCorrelationId: Long) {
-            assertTrue(
-                "Timed out waiting for canonical PING response",
-                pingDelivered.await(PING_TIMEOUT_SECONDS, TimeUnit.SECONDS),
-            )
-            failure.get()?.let { throw AssertionError(it) }
-            val response =
-                synchronized(this) {
-                    pingResponse.copyOf(pingResponseSize)
-                }
-            try {
-                assertEquals(
-                    "PING response was not exactly one empty Control envelope",
-                    CONTROL_ENVELOPE_BYTES,
-                    response.size,
-                )
-                val input = ByteBuffer.wrap(response).order(ByteOrder.BIG_ENDIAN)
-                assertEquals("PING response magic was not canonical", CONTROL_MAGIC, input.int)
-                assertEquals(
-                    "PING response type mismatch",
-                    ProtocolV1Bridge.MESSAGE_PING,
-                    input.short.toInt() and 0xffff,
-                )
-                assertEquals(
-                    "PING response flags were not canonical success flags",
-                    RESPONSE_FLAG,
-                    input.short.toInt() and 0xffff,
-                )
-                assertEquals("PING response unexpectedly carried a payload", 0, input.int)
-                assertEquals("PING response status was not OK", STATUS_OK, input.int)
-                assertEquals(
-                    "PING response correlation mismatch",
-                    expectedCorrelationId,
-                    input.long,
-                )
-                assertFalse("PING response parser left trailing bytes", input.hasRemaining())
-            } finally {
-                Arrays.fill(response, 0.toByte())
-            }
+            return snapshot
         }
 
         /**
@@ -1007,29 +697,8 @@ class PairStreamingSmokeInstrumentedTest {
                     if (awaitingHostInfoRawTail.compareAndSet(true, false)) {
                         hostInfoDelivered.countDown()
                     }
-                    val appListCorrelation =
-                        awaitingAppListRawTail.getAndSet(NO_CORRELATION)
-                    if (appListCorrelation != NO_CORRELATION &&
-                        !appListRawTails.offer(appListCorrelation)
-                    ) {
-                        recordFailure("GET_APP_LIST raw-tail queue exceeded its page limit")
-                        return
-                    }
-                    if (pingArmed.get()) {
-                        if (data.size > pingResponse.size - pingResponseSize) {
-                            recordFailure("PING response exceeded one canonical envelope")
-                            return
-                        }
-                        data.copyInto(
-                            pingResponse,
-                            pingResponseSize,
-                            0,
-                            data.size,
-                        )
-                        pingResponseSize += data.size
-                        if (pingResponseSize == pingResponse.size) {
-                            pingDelivered.countDown()
-                        }
+                    if (awaitingDisplayCatalogRawTail.compareAndSet(true, false)) {
+                        displayCatalogDelivered.countDown()
                     }
                 }
             } finally {
@@ -1044,11 +713,9 @@ class PairStreamingSmokeInstrumentedTest {
          */
         private fun recordFailure(description: String) {
             failure.compareAndSet(null, description)
-            catalogObservations.offer(CatalogObservation.Terminal(description))
-            appListRawTails.offer(NO_CORRELATION)
             ready.countDown()
             hostInfoDelivered.countDown()
-            pingDelivered.countDown()
+            displayCatalogDelivered.countDown()
         }
     }
 
@@ -1085,23 +752,13 @@ class PairStreamingSmokeInstrumentedTest {
         const val ARGUMENT_EXPLICIT_ROUTE = "explicit_route"
         const val CLIENT_NAME = "Artemis QUIC smoke"
         const val SOFTWARE_VERSION = "Artemis/instrumentation"
-        const val TEST_HOST_ID = "01020304-0506-0708-090a-0b0c0d0e0f10"
         const val HOST_ID_BYTES = 16
-        const val CONTROL_MAGIC = 0x53514d31
-        const val CONTROL_ENVELOPE_BYTES = 24
         const val STREAMING_ADMISSION_RESPONSE_BYTES = 122
-        const val RESPONSE_FLAG = 0x0001
-        const val STATUS_OK = 0
-        const val NO_CORRELATION = 0L
         const val FIRST_POST_READY_CORRELATION_ID = 3L
         const val PAIRING_TIMEOUT_SECONDS = 20L
         const val STREAMING_TIMEOUT_SECONDS = 20L
         const val HOST_INFO_TIMEOUT_SECONDS = 10L
-        const val APP_LIST_TIMEOUT_SECONDS = 10L
-        const val PING_TIMEOUT_SECONDS = 10L
-        const val APP_LIST_PAGE_SIZE = AppListPage.DEFAULT_MAXIMUM_ENTRIES
-        const val MAXIMUM_APP_LIST_PAGES = 64
-        const val MAXIMUM_APP_LIST_APPLICATIONS = 4_096
+        const val DISPLAY_CATALOG_TIMEOUT_SECONDS = 10L
         const val MAXIMUM_BASE64_INVITATION_CHARACTERS =
             4 * ((PairingInvitation.MAX_URI_SIZE + 2) / 3)
     }

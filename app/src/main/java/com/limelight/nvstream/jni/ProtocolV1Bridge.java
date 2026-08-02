@@ -1,6 +1,5 @@
 package com.limelight.nvstream.jni;
 
-import com.limelight.nvstream.quic.AppListPage;
 import com.limelight.nvstream.quic.CredentialScheme;
 import com.limelight.nvstream.quic.DisplayCatalogSnapshot;
 import com.limelight.nvstream.quic.HostInfoResponse;
@@ -50,39 +49,9 @@ public final class ProtocolV1Bridge {
     public static final int MESSAGE_GET_HOST_INFO = 0x0200;
 
     /**
-     * Protocol-v1 GET_APP_LIST request/response message type.
-     */
-    public static final int MESSAGE_GET_APP_LIST = 0x0201;
-
-    /**
-     * Protocol-v1 LIST_APPLICATION_INSTANCES request/response message type.
-     */
-    public static final int MESSAGE_LIST_APPLICATION_INSTANCES = 0x0202;
-
-    /**
      * Protocol-v1 GET_DISPLAY_LIST request/response message type.
      */
     public static final int MESSAGE_GET_DISPLAY_LIST = 0x0203;
-
-    /**
-     * Protocol-v1 START_APPLICATION request/response message type.
-     */
-    public static final int MESSAGE_START_APPLICATION = 0x0300;
-
-    /**
-     * Protocol-v1 STOP_APPLICATION request/response message type.
-     */
-    public static final int MESSAGE_STOP_APPLICATION = 0x0301;
-
-    /**
-     * Protocol-v1 ATTACH_APPLICATION request/response message type.
-     */
-    public static final int MESSAGE_ATTACH_APPLICATION = 0x0310;
-
-    /**
-     * Protocol-v1 DETACH_APPLICATION request/response message type.
-     */
-    public static final int MESSAGE_DETACH_APPLICATION = 0x0311;
 
     /**
      * Protocol-v1 START_SESSION request/response message type.
@@ -93,16 +62,6 @@ public final class ProtocolV1Bridge {
      * Protocol-v1 SESSION_READY request/response message type.
      */
     public static final int MESSAGE_SESSION_READY = 0x0321;
-
-    /**
-     * Protocol-v1 STOP_SESSION request/response message type.
-     */
-    public static final int MESSAGE_STOP_SESSION = 0x0322;
-
-    /**
-     * Protocol-v1 MEDIA_EPOCH_READY request/response message type.
-     */
-    public static final int MESSAGE_MEDIA_EPOCH_READY = 0x0331;
 
     /**
      * Protocol-v1 REQUEST_IDR request/response message type.
@@ -351,6 +310,26 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode one strict empty post-READY GET_HOST_INFO request.
+     *
+     * <p>The message type and empty payload are fixed by this method so callers cannot use Host
+     * metadata discovery as a generic Control-message escape hatch.
+     *
+     * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
+     * @return One complete preface-free canonical GET_HOST_INFO request frame.
+     * @throws IllegalArgumentException If the correlation is invalid.
+     * @throws OutOfMemoryError If native storage for the owned frame cannot be allocated.
+     */
+    public static byte[] encodePostReadyGetHostInfoRequest(long correlationId) {
+        byte[] encoded = nativeEncodePostReadyGetHostInfoRequest(correlationId);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 GET_HOST_INFO encoder returned no result");
+        }
+        return encoded;
+    }
+
+    /**
      * Decode one complete successful post-READY GET_HOST_INFO response.
      *
      * <p>The shared native codec requires one preface-free frame with the exact GET_HOST_INFO
@@ -373,59 +352,6 @@ public final class ProtocolV1Bridge {
     }
 
     /**
-     * Encode one strict post-READY GET_APP_LIST request.
-     *
-     * <p>The shared native codec constructs both the canonical request payload and the complete
-     * preface-free Control envelope. An absent cursor selects the first page. A zero
-     * {@code maximumEntries} omits that field and selects the protocol default of 64; explicit
-     * values must be from 1 through 128.
-     *
-     * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
-     * @param cursor Optional exact 16-byte opaque cursor returned by the preceding response.
-     * @param maximumEntries Zero for the protocol default, or an explicit value from 1 through 128.
-     * @return One complete preface-free canonical GET_APP_LIST request frame.
-     * @throws IllegalArgumentException If correlation, cursor, or maximum entries is invalid.
-     * @throws OutOfMemoryError If native storage for the owned frame cannot be allocated.
-     */
-    public static byte[] encodePostReadyGetAppListRequest(
-            long correlationId,
-            byte[] cursor,
-            int maximumEntries) {
-        byte[] encoded =
-                nativeEncodePostReadyGetAppListRequest(
-                        correlationId,
-                        cursor,
-                        maximumEntries);
-        if (encoded == null) {
-            throw new IllegalStateException(
-                    "Native protocol-v1 GET_APP_LIST encoder returned no result");
-        }
-        return encoded;
-    }
-
-    /**
-     * Decode one complete successful post-READY GET_APP_LIST response.
-     *
-     * <p>The shared native codec requires the exact message type, successful response flags and
-     * status, a positive post-admission correlation, strict nested application records in raw
-     * application-ID byte order, an optional exact cursor, and no trailing bytes.
-     *
-     * @param responseBytes Complete message envelope and payload without a Control Lane preface.
-     * @return Immutable validated application page including the echoed request correlation.
-     * @throws IllegalArgumentException If the frame, envelope, payload, or any record is invalid.
-     * @throws OutOfMemoryError If native decode storage cannot be allocated.
-     */
-    public static AppListPage decodePostReadyGetAppListResponse(
-            byte[] responseBytes) {
-        AppListPage decoded = nativeDecodePostReadyGetAppListResponse(responseBytes);
-        if (decoded == null) {
-            throw new IllegalStateException(
-                    "Native protocol-v1 GET_APP_LIST decoder returned no result");
-        }
-        return decoded;
-    }
-
-    /**
      * Encode one strict empty post-READY GET_DISPLAY_LIST request.
      *
      * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
@@ -433,10 +359,12 @@ public final class ProtocolV1Bridge {
      * @throws IllegalArgumentException If the correlation is invalid.
      */
     public static byte[] encodePostReadyGetDisplayListRequest(long correlationId) {
-        return encodePostReadyControlRequest(
-                MESSAGE_GET_DISPLAY_LIST,
-                correlationId,
-                new byte[0]);
+        byte[] encoded = nativeEncodePostReadyGetDisplayListRequest(correlationId);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 GET_DISPLAY_LIST encoder returned no result");
+        }
+        return encoded;
     }
 
     /**
@@ -620,44 +548,6 @@ public final class ProtocolV1Bridge {
                     "Native protocol-v1 REQUEST_IDR decoder returned no result");
         }
         return decoded;
-    }
-
-    /**
-     * Encode one canonical post-admission Client request on the Streaming Control Lane.
-     *
-     * <p>The native shared codec validates the exact post-READY Client request allowlist,
-     * correlation namespace, Control payload ceiling, and canonical top-level TLV structure.
-     * GET_APP_LIST is deliberately excluded and must use
-     * {@link #encodePostReadyGetAppListRequest(long, byte[], int)}. START_SESSION and
-     * SESSION_READY are also excluded and must use their typed methods. STOP_SESSION is excluded
-     * until its stateful typed API is implemented. Other payload field semantics remain the
-     * responsibility of the message-specific coordinator until strict schemas are exposed. A PING
-     * payload is additionally required to be empty or contain exactly one canonical 1-32 byte
-     * token field.
-     *
-     * <p>The result contains one 24-byte message envelope followed by an owned copy of
-     * {@code payload}. It deliberately excludes the Control Lane preface.
-     *
-     * @param messageType One of the post-READY Client request message constants in this class.
-     * @param correlationId Positive request correlation ID greater than the reserved admission
-     *     IDs 1 and 2.
-     * @param payload Complete canonical top-level TLV payload, which may be empty.
-     * @return One complete preface-free canonical Control request frame.
-     * @throws IllegalArgumentException If any input is null, reserved, malformed, unsupported,
-     *     or exceeds the 65536-byte Control payload ceiling.
-     * @throws OutOfMemoryError If native storage for the owned frame cannot be allocated.
-     */
-    public static byte[] encodePostReadyControlRequest(
-            int messageType,
-            long correlationId,
-            byte[] payload) {
-        byte[] encoded =
-                nativeEncodePostReadyControlRequest(messageType, correlationId, payload);
-        if (encoded == null) {
-            throw new IllegalStateException(
-                    "Native protocol-v1 request encoder returned no result");
-        }
-        return encoded;
     }
 
     /**
@@ -870,13 +760,11 @@ public final class ProtocolV1Bridge {
     private static native HostInfoResponse nativeDecodePostReadyHostInfoResponse(
             byte[] responseBytes);
 
-    private static native byte[] nativeEncodePostReadyGetAppListRequest(
-            long correlationId,
-            byte[] cursor,
-            int maximumEntries);
+    private static native byte[] nativeEncodePostReadyGetHostInfoRequest(
+            long correlationId);
 
-    private static native AppListPage nativeDecodePostReadyGetAppListResponse(
-            byte[] responseBytes);
+    private static native byte[] nativeEncodePostReadyGetDisplayListRequest(
+            long correlationId);
 
     private static native DisplayCatalogSnapshot nativeDecodePostReadyGetDisplayListResponse(
             byte[] responseBytes);
@@ -914,11 +802,6 @@ public final class ProtocolV1Bridge {
 
     private static native RequestIdrResponse nativeDecodePostReadyRequestIdrResponse(
             byte[] responseBytes);
-
-    private static native byte[] nativeEncodePostReadyControlRequest(
-            int messageType,
-            long correlationId,
-            byte[] payload);
 
     private static native byte[] nativeEncodePostReadyPingResponse(
             long correlationId,

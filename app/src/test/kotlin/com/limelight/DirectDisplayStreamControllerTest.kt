@@ -1837,15 +1837,7 @@ class DirectDisplayStreamControllerTest {
         var confirmedRecoveryFrameId = 0L
         var touchSubmitResult = DirectDisplayInputSubmitResult.ACCEPTED
 
-        override fun sendControlRequest(
-            messageType: Int,
-            payload: ByteArray,
-        ): Long? = null
-
-        override fun sendGetAppListRequest(
-            cursor: ByteArray?,
-            maximumEntries: Int,
-        ): Long? = null
+        override fun sendGetHostInfoRequest(): Long? = null
 
         override fun sendGetDisplayListRequest(): Long? {
             displayRequests.incrementAndGet()
