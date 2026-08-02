@@ -2,23 +2,18 @@ package com.limelight;
 
 import android.content.SharedPreferences;
 import android.os.Bundle;
-import android.view.LayoutInflater;
 import android.view.Menu;
 import android.view.MenuItem;
-import android.view.View;
-import android.view.ViewGroup;
 import android.widget.Toast;
 
-import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.Toolbar;
 import androidx.preference.Preference;
+import androidx.preference.PreferenceFragmentCompat;
 import androidx.preference.PreferenceGroup;
 import androidx.preference.PreferenceManager;
 
-import com.limelight.preferences.PreferenceConfiguration;
-import com.limelight.preferences.StreamSettings;
 import com.limelight.profiles.ProfilesManager;
 import com.limelight.profiles.SettingsProfile;
 import com.limelight.utils.UiHelper;
@@ -192,7 +187,7 @@ public class EditProfileActivity extends AppCompatActivity {
         return inMemoryPrefs;
     }
 
-    public static class ProfilePreferenceFragment extends StreamSettings.SettingsFragment {
+    public static class ProfilePreferenceFragment extends PreferenceFragmentCompat {
         private static class InMemoryPreferenceDataStore extends androidx.preference.PreferenceDataStore {
             private final SharedPreferences prefs;
             InMemoryPreferenceDataStore(SharedPreferences prefs) {
@@ -247,19 +242,14 @@ public class EditProfileActivity extends AppCompatActivity {
             return patch;
         }
 
-        @Override
         protected SharedPreferences getPrefs() {
             return ((InMemoryPreferenceDataStore)getPreferenceManager().getPreferenceDataStore()).getPrefs();
         }
 
-        public ProfilePreferenceFragment(EditProfileActivity context, SharedPreferences prefs) {
-            super(PreferenceConfiguration.readPreferences(context, prefs));
+        public ProfilePreferenceFragment() {
         }
 
-        @NonNull
-        @Override
-        public View onCreateView(@NonNull LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
-            return super.onCreateView(inflater, container, savedInstanceState, true);
+        public ProfilePreferenceFragment(EditProfileActivity context, SharedPreferences prefs) {
         }
 
         @Override
@@ -269,7 +259,7 @@ public class EditProfileActivity extends AppCompatActivity {
             // Route preference storage to in-memory prefs
             getPreferenceManager().setPreferenceDataStore(new InMemoryPreferenceDataStore(memPrefs));
 
-            super.onCreatePreferences(savedInstanceState, rootKey);
+            setPreferencesFromResource(R.xml.preferences, rootKey);
 
             Preference prefScreen = getPreferenceScreen();
 
@@ -304,11 +294,6 @@ public class EditProfileActivity extends AppCompatActivity {
                     memPrefs.getAll()
             );
             highlightPreferences(prefScreen, patch.keySet());
-        }
-
-        @Override
-        protected void reloadSettings() {
-            ((EditProfileActivity)requireActivity()).reloadSettings();
         }
 
         private void highlightPreferences(Preference pref, java.util.Set<String> changedKeys) {

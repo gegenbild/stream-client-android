@@ -1,9 +1,7 @@
 package com.limelight
 
 import android.app.Application
-import android.widget.Toast
 import com.limelight.nvstream.quic.QuicSecurityRuntime
-import com.limelight.profiles.ProfilesManager
 
 /**
  * Process owner for Artemis application services.
@@ -41,13 +39,5 @@ class ArtemisApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         quicSecurityRuntime
-        val profilesManager = ProfilesManager.getInstance()
-        if (!profilesManager.load(this)) {
-            Toast.makeText(
-                this,
-                R.string.profile_manager_failed_to_load,
-                Toast.LENGTH_LONG,
-            ).show()
-        }
     }
 }

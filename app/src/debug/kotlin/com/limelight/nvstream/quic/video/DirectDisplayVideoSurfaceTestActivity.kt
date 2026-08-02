@@ -5,7 +5,6 @@ import android.os.Bundle
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
@@ -16,9 +15,8 @@ import java.util.concurrent.TimeUnit
  * presentation.
  */
 class DirectDisplayVideoSurfaceTestActivity : Activity(), SurfaceHolder.Callback {
-    private val surfaceCreated = CountDownLatch(1)
+    private val surfaceMonitor = Object()
 
-    @Volatile
     private var renderSurface: Surface? = null
 
     /**
@@ -42,8 +40,10 @@ class DirectDisplayVideoSurfaceTestActivity : Activity(), SurfaceHolder.Callback
      * @param holder SurfaceView holder whose Surface was created.
      */
     override fun surfaceCreated(holder: SurfaceHolder) {
-        renderSurface = holder.surface
-        surfaceCreated.countDown()
+        synchronized(surfaceMonitor) {
+            renderSurface = holder.surface
+            surfaceMonitor.notifyAll()
+        }
     }
 
     /**
@@ -67,7 +67,10 @@ class DirectDisplayVideoSurfaceTestActivity : Activity(), SurfaceHolder.Callback
      * @param holder SurfaceView holder whose Surface was destroyed.
      */
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        renderSurface = null
+        synchronized(surfaceMonitor) {
+            renderSurface = null
+            surfaceMonitor.notifyAll()
+        }
     }
 
     /**
@@ -81,12 +84,21 @@ class DirectDisplayVideoSurfaceTestActivity : Activity(), SurfaceHolder.Callback
         timeout: Long,
         unit: TimeUnit,
     ): Surface {
-        check(surfaceCreated.await(timeout, unit)) {
-            "visible SurfaceView was not created"
+        require(timeout >= 0L) {
+            "timeout must be nonnegative"
         }
-        return checkNotNull(renderSurface).also {
-            check(it.isValid) {
-                "visible SurfaceView created an invalid Surface"
+        val deadline = System.nanoTime() + unit.toNanos(timeout)
+        synchronized(surfaceMonitor) {
+            while (true) {
+                val surface = renderSurface
+                if (surface != null && surface.isValid) {
+                    return surface
+                }
+                val remaining = deadline - System.nanoTime()
+                check(remaining > 0L) {
+                    "visible SurfaceView was not created"
+                }
+                TimeUnit.NANOSECONDS.timedWait(surfaceMonitor, remaining)
             }
         }
     }

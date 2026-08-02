@@ -12,6 +12,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import com.limelight.nvstream.quic.QuicDisplayTarget
+import com.limelight.preferences.DirectDisplaySettings
 import com.limelight.ui.StreamView
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -31,6 +32,27 @@ import org.robolectric.shadows.ShadowToast
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
 class DirectDisplayStreamActivityTest {
+    /** The typed store snapshot maps every media field without changing bitrate units. */
+    @Test
+    fun typedSettingsMapExactlyToActivityMediaPreferences() {
+        val selected =
+            DirectDisplaySettings(
+                2560,
+                1440,
+                90,
+                1,
+                19_999,
+                true,
+            ).toDirectDisplayMediaPreferences()
+
+        assertEquals(2560, selected.video.width)
+        assertEquals(1440, selected.video.height)
+        assertEquals(90L, selected.video.frameRateNumerator)
+        assertEquals(1L, selected.video.frameRateDenominator)
+        assertEquals(19_999L, selected.video.bitrateKbps)
+        assertTrue(selected.enableAudioFx)
+    }
+
     /**
      * Verifies the explicit Intent carries exactly Host ID, Display ID, and catalog revision.
      */

@@ -32,9 +32,38 @@ import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderFailure
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderLimits
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderListener
 import com.limelight.nvstream.quic.video.DirectDisplayVideoSubmitResult
-import com.limelight.preferences.PreferenceConfiguration
+import com.limelight.preferences.DirectDisplayPreferenceStore
+import com.limelight.preferences.DirectDisplaySettings
 import com.limelight.ui.StreamView
 import java.io.Closeable
+
+/**
+ * Exact media preferences prepared for one Direct Display Activity instance.
+ *
+ * @property video Validated protocol-facing Video preferences.
+ * @property enableAudioFx Whether the effect-capable AudioTrack path is required.
+ */
+internal data class DirectDisplayMediaPreferences(
+    val video: DirectDisplayVideoPreferences,
+    val enableAudioFx: Boolean,
+)
+
+/**
+ * Map the typed persistent snapshot to the exact session media boundary.
+ *
+ * @return Video and Audio preferences with bitrate retained in kilobits per second.
+ */
+internal fun DirectDisplaySettings.toDirectDisplayMediaPreferences(): DirectDisplayMediaPreferences =
+    DirectDisplayMediaPreferences(
+        DirectDisplayVideoPreferences(
+            width,
+            height,
+            frameRateNumerator,
+            frameRateDenominator,
+            bitrateKbps.toLong(),
+        ),
+        enableAudioFx,
+    )
 
 /**
  * Owns one direct stream for the exact opaque screen selected in the paired-Host picker.
@@ -153,29 +182,20 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                 failCreation(R.string.direct_display_stream_unavailable)
                 return
             }
-        val selectedVideoPreferences =
+        val selectedMediaPreferences =
             try {
-                val preferences = PreferenceConfiguration.readPreferences(this)
-                val frameRate =
-                    DirectDisplayVideoPreferences.frameRateRational(
-                        preferences.fps,
-                    )
-                DirectDisplayVideoPreferences(
-                    preferences.width,
-                    preferences.height,
-                    frameRate.first,
-                    frameRate.second,
-                    preferences.bitrate.toLong(),
-                ).also {
-                    enableAudioFx = preferences.enableAudioFx
-                }
+                DirectDisplayPreferenceStore
+                    .from(this)
+                    .read()
+                    .toDirectDisplayMediaPreferences()
             } catch (_: RuntimeException) {
                 failCreation(R.string.direct_display_stream_invalid_preferences)
                 return
             }
         gateway = RuntimePairedQuicHostsGateway(runtime)
         launchTarget = target
-        videoPreferences = selectedVideoPreferences
+        videoPreferences = selectedMediaPreferences.video
+        enableAudioFx = selectedMediaPreferences.enableAudioFx
     }
 
     /**

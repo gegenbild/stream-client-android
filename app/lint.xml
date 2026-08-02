@@ -4,4 +4,23 @@
         <ignore path="**/bcpkix-jdk15on-*.jar"/>
     </issue>
     <issue id="MissingThemeAttr" severity="error" />
+    <!--
+        These Moonlight-shell classes remain in the transitional source set for now, but none is
+        registered or reachable from the Direct Display product manifest. Do not make their old
+        permissions part of the installed product merely to satisfy lint while they are retired.
+    -->
+    <issue id="MissingPermission">
+        <ignore path="src/main/java/com/limelight/DebugInfoActivity.java" />
+        <ignore path="src/main/java/com/limelight/Game.java" />
+        <ignore path="src/main/java/com/limelight/StartExternalDisplayControlReceiver.java" />
+        <ignore path="src/main/java/com/limelight/binding/input/ControllerHandler.java" />
+        <ignore path="src/main/java/com/limelight/binding/input/virtual_controller/VirtualController.java" />
+        <ignore path="src/main/java/com/limelight/binding/input/virtual_controller/keyboard/KeyBoardController.java" />
+        <ignore path="src/main/java/com/limelight/computers/ComputerManagerService.java" />
+        <ignore path="src/main/java/com/limelight/nvstream/NvConnection.java" />
+        <ignore path="src/main/java/com/limelight/utils/NetHelper.java" />
+    </issue>
+    <issue id="NotificationPermission">
+        <ignore path="src/main/java/com/limelight/utils/ExternalDisplayControlActivity.java" />
+    </issue>
 </lint>
