@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.util.Log
 import android.view.Surface
 import androidx.annotation.RequiresApi
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
@@ -16,6 +17,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.ceil
 
 /** Diagnostic name of the owned MediaCodec frame-render callback thread. */
 internal const val DIRECT_DISPLAY_CALLBACK_THREAD_NAME =
@@ -212,6 +214,19 @@ private class AndroidMediaCodecVideoBackendFactory(
 }
 
 /**
+ * Android codec object paired with its platform-independent ranking facts and capabilities.
+ *
+ * @property codecInfo Platform codec descriptor.
+ * @property capabilities H.264 capabilities, or `null` when a vendor query failed.
+ * @property policyCandidate Stable ranking facts.
+ */
+private data class AndroidMediaCodecVideoCandidate(
+    val codecInfo: MediaCodecInfo,
+    val capabilities: MediaCodecInfo.CodecCapabilities?,
+    val policyCandidate: DirectDisplayVideoCodecCandidate,
+)
+
+/**
  * Synchronous low-latency MediaCodec backend confined to the pipeline worker.
  *
  * @param surface Caller-owned render Surface.
@@ -392,108 +407,21 @@ private class AndroidMediaCodecVideoBackend(
     }
 
     /**
-     * Create, configure, and start the H.264 decoder.
+     * Discover, configure, and start the best usable H.264 decoder.
+     *
+     * <p>Android's first-match helper is intentionally not used. Several vendor builds place a
+     * software decoder first or publish a generic block-rate limit that contradicts a more exact
+     * hardware performance point. Each ranked hardware candidate is therefore attempted before a
+     * bounded software fallback.
      */
     private fun initialize() {
-        var createdCodec: MediaCodec? = null
         try {
-            val mediaFormat =
-                MediaFormat.createVideoFormat(
-                    MIME_TYPE_H264,
-                    format.width,
-                    format.height,
-                )
-            mediaFormat.setInteger(MediaFormat.KEY_PROFILE, androidProfile(format.profile))
-            mediaFormat.setInteger(
-                MediaFormat.KEY_MAX_INPUT_SIZE,
-                format.maximumAccessUnitBytes,
-            )
-            mediaFormat.setFloat(
-                MediaFormat.KEY_FRAME_RATE,
-                format.frameRateNumerator.toFloat() /
-                    format.frameRateDenominator.toFloat(),
-            )
-            val decoderName =
-                MediaCodecList(MediaCodecList.REGULAR_CODECS)
-                    .findDecoderForFormat(mediaFormat)
-                    ?: throw IllegalStateException(
-                        "no H.264 decoder supports the negotiated profile and dimensions",
-                    )
-            createdCodec = MediaCodec.createByCodecName(decoderName)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                mediaFormat.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                mediaFormat.setFloat(
-                    MediaFormat.KEY_OPERATING_RATE,
-                    format.frameRateNumerator.toFloat() /
-                        format.frameRateDenominator.toFloat(),
-                )
-            }
-            if (
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                createdCodec.codecInfo
-                    .getCapabilitiesForType(MIME_TYPE_H264)
-                    .isFeatureSupported(
-                        MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency,
-                    )
-            ) {
-                mediaFormat.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                mediaFormat.setFeatureEnabled(
-                    MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency,
-                    true,
-                )
-            }
-            createdCodec.configure(mediaFormat, surface, null, 0)
-            val callbackThread =
-                HandlerThread(DIRECT_DISPLAY_CALLBACK_THREAD_NAME).apply {
-                    start()
-                }
-            renderCallbackThread = callbackThread
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-                throw DirectDisplayVideoBackendException(
-                    DirectDisplayVideoDecoderFailureReason.UNSUPPORTED_PLATFORM,
-                )
-            }
-            registerFrameRenderedListener(createdCodec, callbackThread)
-            createdCodec.start()
-            codec = createdCodec
-            started = true
+            initializeRankedDecoder()
         } catch (failure: Throwable) {
             closed.set(true)
-            var releaseFatalFailure: Throwable? = null
-            try {
-                createdCodec?.release()
-            } catch (releaseFailure: Throwable) {
-                if (
-                    releaseFailure is VirtualMachineError ||
-                    releaseFailure is ThreadDeath
-                ) {
-                    releaseFatalFailure = releaseFailure
-                }
-            }
-            val callbackFailure = stopRenderCallbackThread()
-            if (callbackFailure != null) {
-                val current = releaseFatalFailure
-                if (current == null) {
-                    releaseFatalFailure = callbackFailure
-                } else if (current !== callbackFailure) {
-                    try {
-                        current.addSuppressed(callbackFailure)
-                    } catch (_: Throwable) {
-                        // Preserve the codec-release failure through best-effort cleanup.
-                    }
-                }
-            }
             if (failure is VirtualMachineError || failure is ThreadDeath) {
-                if (releaseFatalFailure != null && releaseFatalFailure !== failure) {
-                    try {
-                        failure.addSuppressed(releaseFatalFailure)
-                    } catch (_: Throwable) {
-                        // Preserve the initiating fatal failure.
-                    }
-                }
                 throw failure
             }
-            releaseFatalFailure?.let { throw it }
             throw DirectDisplayVideoBackendException(
                 DirectDisplayVideoDecoderFailureReason.BACKEND_INITIALIZATION,
                 failure,
@@ -502,13 +430,380 @@ private class AndroidMediaCodecVideoBackend(
     }
 
     /**
-     * Stop and briefly join the frame-render callback thread.
+     * Attempt ranked decoders until one owns a running codec and callback thread.
+     */
+    private fun initializeRankedDecoder() {
+        val candidates = discoverDecoderCandidates()
+        val allowSoftware =
+            DirectDisplayVideoCodecPolicy.allowsSoftwareFallback(
+                format.width,
+                format.height,
+                format.frameRateNumerator,
+                format.frameRateDenominator,
+            )
+        val eligible =
+            candidates.filter {
+                allowSoftware ||
+                    (
+                        it.policyCandidate.hardwareAccelerated &&
+                            !it.policyCandidate.softwareOnly
+                    )
+            }
+        if (eligible.isEmpty()) {
+            throw IllegalStateException(
+                "no hardware H.264 decoder supports the negotiated real-time format",
+            )
+        }
+
+        var firstFailure: Throwable? = null
+        for (candidate in eligible) {
+            val failure = tryStartCandidate(candidate) ?: return
+            val currentFirst = firstFailure
+            if (currentFirst == null) {
+                firstFailure = failure
+            } else if (currentFirst !== failure) {
+                try {
+                    currentFirst.addSuppressed(failure)
+                } catch (_: Throwable) {
+                    // Preserve the first candidate failure if suppression itself is unavailable.
+                }
+            }
+        }
+        throw IllegalStateException(
+            "all eligible H.264 decoders rejected the negotiated real-time format",
+            firstFailure,
+        )
+    }
+
+    /**
+     * Create and start one candidate without leaking partial platform resources on rejection.
      *
+     * @param candidate Ranked decoder candidate.
+     * @return `null` after success, or the ordinary failure after complete cleanup.
+     */
+    private fun tryStartCandidate(
+        candidate: AndroidMediaCodecVideoCandidate,
+    ): Throwable? {
+        var candidateCodec: MediaCodec? = null
+        var candidateStarted = false
+        var callbackThread: HandlerThread? = null
+        try {
+            val mediaFormat = createConfiguredMediaFormat(candidate)
+            candidateCodec = MediaCodec.createByCodecName(candidate.codecInfo.name)
+            candidateCodec.configure(mediaFormat, surface, null, 0)
+            callbackThread =
+                HandlerThread(DIRECT_DISPLAY_CALLBACK_THREAD_NAME).apply {
+                    start()
+                }
+            registerFrameRenderedListener(candidateCodec, callbackThread)
+            candidateCodec.start()
+            candidateStarted = true
+
+            codec = candidateCodec
+            renderCallbackThread = callbackThread
+            started = true
+            Log.i(
+                LOG_TAG,
+                "Selected H.264 decoder ${candidate.codecInfo.name}; " +
+                    "hardware=${candidate.policyCandidate.hardwareAccelerated}, " +
+                    "support=${candidate.policyCandidate.support}, " +
+                    "format=${format.width}x${format.height}@${frameRate()}",
+            )
+            return null
+        } catch (failure: Throwable) {
+            val cleanupFailure =
+                cleanupRejectedCandidate(
+                    candidateCodec,
+                    candidateStarted,
+                    callbackThread,
+                )
+            if (failure is VirtualMachineError || failure is ThreadDeath) {
+                cleanupFailure?.let {
+                    if (it !== failure) {
+                        try {
+                            failure.addSuppressed(it)
+                        } catch (_: Throwable) {
+                            // Preserve the initiating fatal failure.
+                        }
+                    }
+                }
+                throw failure
+            }
+            cleanupFailure?.let { throw it }
+            Log.w(
+                LOG_TAG,
+                "H.264 decoder ${candidate.codecInfo.name} rejected " +
+                    "${format.width}x${format.height}@${frameRate()}; trying fallback",
+                failure,
+            )
+            return failure
+        }
+    }
+
+    /**
+     * Release all resources created by one rejected candidate.
+     *
+     * @param candidateCodec Partially initialized codec, when one exists.
+     * @param candidateStarted Whether codec start completed.
+     * @param callbackThread Partially initialized render-callback thread, when one exists.
      * @return A fatal cleanup failure, or `null` after ordinary best-effort cleanup.
      */
-    private fun stopRenderCallbackThread(): Throwable? {
-        val callbackThread = renderCallbackThread ?: return null
-        renderCallbackThread = null
+    private fun cleanupRejectedCandidate(
+        candidateCodec: MediaCodec?,
+        candidateStarted: Boolean,
+        callbackThread: HandlerThread?,
+    ): Throwable? {
+        var fatalFailure = stopCallbackThread(callbackThread)
+        if (candidateCodec != null) {
+            if (candidateStarted) {
+                try {
+                    candidateCodec.stop()
+                } catch (failure: Throwable) {
+                    if (
+                        failure is VirtualMachineError ||
+                        failure is ThreadDeath
+                    ) {
+                        fatalFailure = combineFatalFailures(fatalFailure, failure)
+                    }
+                }
+            }
+            try {
+                candidateCodec.release()
+            } catch (failure: Throwable) {
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    fatalFailure = combineFatalFailures(fatalFailure, failure)
+                }
+            }
+        }
+        return fatalFailure
+    }
+
+    /**
+     * Discover H.264 decoders and order them through the Android-independent policy.
+     *
+     * @return Ranked candidate list, including a bounded software fallback when present.
+     */
+    private fun discoverDecoderCandidates(): List<AndroidMediaCodecVideoCandidate> {
+        val queryFormat = createSelectionMediaFormat()
+        val discovered =
+            MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                .codecInfos
+                .mapIndexedNotNull { index, codecInfo ->
+                    discoverDecoderCandidate(codecInfo, index, queryFormat)
+                }
+        val byOrder = discovered.associateBy { it.policyCandidate.discoveryOrder }
+        return DirectDisplayVideoCodecPolicy
+            .orderCandidates(discovered.map { it.policyCandidate })
+            .map { ordered -> checkNotNull(byOrder[ordered.discoveryOrder]) }
+    }
+
+    /**
+     * Read one matching decoder's capabilities without trusting contradictory aggregate limits.
+     *
+     * @param codecInfo Platform codec descriptor.
+     * @param discoveryOrder Stable MediaCodecList position.
+     * @param queryFormat Untuned negotiated H.264 format.
+     * @return Candidate facts, or `null` for an encoder or unrelated codec.
+     */
+    private fun discoverDecoderCandidate(
+        codecInfo: MediaCodecInfo,
+        discoveryOrder: Int,
+        queryFormat: MediaFormat,
+    ): AndroidMediaCodecVideoCandidate? {
+        if (codecInfo.isEncoder || !supportsH264(codecInfo)) {
+            return null
+        }
+        val softwareOnly =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                codecInfo.isSoftwareOnly
+            } else {
+                DirectDisplayVideoCodecPolicy.isKnownSoftwareCodec(codecInfo.name)
+            }
+        val hardwareAccelerated =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                codecInfo.isHardwareAccelerated
+            } else {
+                !softwareOnly
+            }
+        val alias =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && codecInfo.isAlias
+        val capabilities =
+            try {
+                codecInfo.getCapabilitiesForType(MIME_TYPE_H264)
+            } catch (_: RuntimeException) {
+                null
+            }
+        val lowLatency =
+            capabilities != null &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                try {
+                    capabilities.isFeatureSupported(
+                        MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency,
+                    )
+                } catch (_: RuntimeException) {
+                    false
+                }
+        val facts =
+            DirectDisplayVideoCodecCandidate(
+                codecInfo.name,
+                hardwareAccelerated,
+                softwareOnly,
+                alias,
+                lowLatency,
+                advertisedSupport(capabilities, queryFormat),
+                discoveryOrder,
+            )
+        return AndroidMediaCodecVideoCandidate(codecInfo, capabilities, facts)
+    }
+
+    /**
+     * Resolve exact, performance-point, and width/height-swapped capability evidence.
+     */
+    private fun advertisedSupport(
+        capabilities: MediaCodecInfo.CodecCapabilities?,
+        queryFormat: MediaFormat,
+    ): DirectDisplayVideoCodecSupport {
+        capabilities ?: return DirectDisplayVideoCodecSupport.UNVERIFIED
+        val exact =
+            try {
+                capabilities.isFormatSupported(queryFormat)
+            } catch (_: RuntimeException) {
+                false
+            }
+        if (exact) {
+            return DirectDisplayVideoCodecSupport.EXACT
+        }
+        val requiredProfile = androidProfile(format.profile)
+        val profileLevels = capabilities.profileLevels
+        if (
+            profileLevels.isNotEmpty() &&
+            profileLevels.none { it.profile == requiredProfile }
+        ) {
+            return DirectDisplayVideoCodecSupport.UNSUPPORTED
+        }
+        if (performancePointCovers(capabilities)) {
+            return DirectDisplayVideoCodecSupport.PERFORMANCE_POINT
+        }
+        val videoCapabilities = capabilities.videoCapabilities
+            ?: return DirectDisplayVideoCodecSupport.UNSUPPORTED
+        val rotated =
+            try {
+                format.width != format.height &&
+                    videoCapabilities.areSizeAndRateSupported(
+                        format.height,
+                        format.width,
+                        frameRate(),
+                    )
+            } catch (_: RuntimeException) {
+                false
+            }
+        return if (rotated) {
+            DirectDisplayVideoCodecSupport.ROTATED
+        } else {
+            DirectDisplayVideoCodecSupport.UNSUPPORTED
+        }
+    }
+
+    /**
+     * Trust an API 29+ performance point when it covers either encoded orientation.
+     */
+    private fun performancePointCovers(
+        capabilities: MediaCodecInfo.CodecCapabilities,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return false
+        }
+        val videoCapabilities = capabilities.videoCapabilities ?: return false
+        val requestedFrameRate = ceil(frameRate()).toInt()
+        val exact =
+            MediaCodecInfo.VideoCapabilities.PerformancePoint(
+                format.width,
+                format.height,
+                requestedFrameRate,
+            )
+        val rotated =
+            MediaCodecInfo.VideoCapabilities.PerformancePoint(
+                format.height,
+                format.width,
+                requestedFrameRate,
+            )
+        return try {
+            videoCapabilities.supportedPerformancePoints
+                ?.any { it.covers(exact) || it.covers(rotated) } == true
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
+
+    /**
+     * Build the minimal format used only for capability discovery.
+     */
+    private fun createSelectionMediaFormat(): MediaFormat =
+        MediaFormat.createVideoFormat(
+            MIME_TYPE_H264,
+            format.width,
+            format.height,
+        ).apply {
+            setInteger(MediaFormat.KEY_PROFILE, androidProfile(format.profile))
+            setFloat(MediaFormat.KEY_FRAME_RATE, frameRate().toFloat())
+        }
+
+    /**
+     * Build the exact decoder configuration with standard and proven vendor latency hints.
+     *
+     * @param candidate Candidate receiving the configuration.
+     * @return Fresh mutable MediaFormat for the sole configure attempt.
+     */
+    private fun createConfiguredMediaFormat(
+        candidate: AndroidMediaCodecVideoCandidate,
+    ): MediaFormat =
+        createSelectionMediaFormat().apply {
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, format.maximumAccessUnitBytes)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setFloat(MediaFormat.KEY_OPERATING_RATE, frameRate().toFloat())
+            if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                candidate.policyCandidate.lowLatency
+            ) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setFeatureEnabled(
+                    MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency,
+                    true,
+                )
+            }
+            if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                DirectDisplayVideoCodecPolicy.isHiSiliconCodec(
+                    candidate.codecInfo.name,
+                )
+            ) {
+                setInteger(HISILICON_LOW_LATENCY_REQUEST_KEY, 1)
+                setInteger(HISILICON_LOW_LATENCY_READY_KEY, -1)
+            }
+        }
+
+    /**
+     * Return whether one decoder descriptor exposes the H.264 MIME type.
+     */
+    private fun supportsH264(codecInfo: MediaCodecInfo): Boolean =
+        try {
+            codecInfo.supportedTypes.any { it.equals(MIME_TYPE_H264, ignoreCase = true) }
+        } catch (_: RuntimeException) {
+            false
+        }
+
+    /**
+     * Return the negotiated frame rate as a positive finite value.
+     */
+    private fun frameRate(): Double =
+        format.frameRateNumerator.toDouble() /
+            format.frameRateDenominator.toDouble()
+
+    /**
+     * Stop one candidate-local callback thread without mutating the active backend field.
+     */
+    private fun stopCallbackThread(callbackThread: HandlerThread?): Throwable? {
+        callbackThread ?: return null
         return try {
             DirectDisplayBoundedThreadShutdown.requestAndJoin(
                 callbackThread,
@@ -522,6 +817,37 @@ private class AndroidMediaCodecVideoBackend(
                 it is VirtualMachineError || it is ThreadDeath
             }
         }
+    }
+
+    /**
+     * Preserve both fatal cleanup failures without losing the first one.
+     */
+    private fun combineFatalFailures(
+        first: Throwable?,
+        next: Throwable,
+    ): Throwable {
+        if (first == null) {
+            return next
+        }
+        if (first !== next) {
+            try {
+                first.addSuppressed(next)
+            } catch (_: Throwable) {
+                // Preserve the first fatal cleanup failure.
+            }
+        }
+        return first
+    }
+
+    /**
+     * Stop and briefly join the frame-render callback thread.
+     *
+     * @return A fatal cleanup failure, or `null` after ordinary best-effort cleanup.
+     */
+    private fun stopRenderCallbackThread(): Throwable? {
+        val callbackThread = renderCallbackThread ?: return null
+        renderCallbackThread = null
+        return stopCallbackThread(callbackThread)
     }
 
     /**
@@ -698,6 +1024,7 @@ private class AndroidMediaCodecVideoBackend(
 
     companion object {
         private const val MIME_TYPE_H264 = "video/avc"
+        private const val LOG_TAG = "Artemis-DirectVideo"
         private const val LEGACY_INFO_OUTPUT_BUFFERS_CHANGED = -3
         private const val H264_MACROBLOCK_PIXELS = 16
         private const val CALLBACK_THREAD_CLOSE_WAIT_MILLIS = 100L
@@ -705,6 +1032,10 @@ private class AndroidMediaCodecVideoBackend(
         private const val CROP_RIGHT_KEY = "crop-right"
         private const val CROP_TOP_KEY = "crop-top"
         private const val CROP_BOTTOM_KEY = "crop-bottom"
+        private const val HISILICON_LOW_LATENCY_REQUEST_KEY =
+            "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req"
+        private const val HISILICON_LOW_LATENCY_READY_KEY =
+            "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy"
 
         /**
          * Return the smallest complete H.264 macroblock dimension containing [pixels].
