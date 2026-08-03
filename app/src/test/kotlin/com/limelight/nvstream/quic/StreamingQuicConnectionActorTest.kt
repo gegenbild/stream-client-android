@@ -1442,8 +1442,10 @@ class StreamingQuicConnectionActorTest {
 
             assertTrue(waitUntil { fixture.transport.closeCalls.get() == 1 })
             assertTrue(
-                fixture.transport.emittedAudioPcmReferences.all { pcm ->
-                    pcm.all { it == 0.toShort() }
+                waitUntil {
+                    fixture.transport.emittedAudioPcmReferences.all { pcm ->
+                        pcm.all { it == 0.toShort() }
+                    }
                 },
             )
             assertTrue(fixture.audioPcmBlocks.isEmpty())
