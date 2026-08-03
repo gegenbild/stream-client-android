@@ -117,7 +117,11 @@ class PairedQuicHostsControllerTest {
             assertTrue(controller.loadScreensForHost(HOST_ID_TEXT))
             assertEquals(
                 PairedQuicHostConnectionState.STARTING,
-                models.last().hosts.single().connectionState,
+                models
+                    .last()
+                    .hosts
+                    .single()
+                    .connectionState,
             )
             assertArrayEquals(HOST_ID, gateway.capturedHostId)
             assertTrue(gateway.retainedHostIdArgument.all { it == 0.toByte() })
@@ -340,7 +344,9 @@ class PairedQuicHostsControllerTest {
             )
             assertEquals(
                 PairedQuicHostConnectionState.READY,
-                controller.model.hosts.single().connectionState,
+                controller.model.hosts
+                    .single()
+                    .connectionState,
             )
         } finally {
             controller.close()
@@ -473,13 +479,21 @@ class PairedQuicHostsControllerTest {
             assertEquals(1, handle.closeCalls.get())
             assertEquals(
                 PairedQuicHostConnectionState.IDLE,
-                models.last().hosts.single().connectionState,
+                models
+                    .last()
+                    .hosts
+                    .single()
+                    .connectionState,
             )
             gateway.emit(StreamingSessionState.READY)
             assertEquals(0, handle.hostInfoRequestCalls.get())
             assertEquals(
                 PairedQuicHostConnectionState.IDLE,
-                models.last().hosts.single().connectionState,
+                models
+                    .last()
+                    .hosts
+                    .single()
+                    .connectionState,
             )
         } finally {
             controller.close()
@@ -512,12 +526,16 @@ class PairedQuicHostsControllerTest {
             gateway.emit(StreamingSessionState.FAILED, StreamingConnectionFailure.TRANSPORT_CLOSED)
             assertEquals(
                 PairedQuicHostConnectionState.IDLE,
-                controller.model.hosts.single().connectionState,
+                controller.model.hosts
+                    .single()
+                    .connectionState,
             )
             controller.refresh()
             assertEquals(
                 "Sunshine test",
-                controller.model.hosts.single().lastAuthenticatedDisplayName,
+                controller.model.hosts
+                    .single()
+                    .lastAuthenticatedDisplayName,
             )
             assertFalse(
                 controller.releaseScreensForHost(
@@ -541,7 +559,10 @@ class PairedQuicHostsControllerTest {
         val gateway = FakeGateway(startResult = StreamingSessionStartResult.Started(handle))
         gateway.listResult = { call ->
             when (call) {
-                1 -> listOf(PairedHostEndpoint(HOST_ID, "initial.example", 47989))
+                1 -> {
+                    listOf(PairedHostEndpoint(HOST_ID, "initial.example", 47989))
+                }
+
                 2 -> {
                     directoryReadStarted.countDown()
                     check(releaseDirectoryRead.await(5, TimeUnit.SECONDS)) {
@@ -549,7 +570,10 @@ class PairedQuicHostsControllerTest {
                     }
                     listOf(PairedHostEndpoint(HOST_ID, "refreshed.example", 47989))
                 }
-                else -> error("Unexpected directory read $call")
+
+                else -> {
+                    error("Unexpected directory read $call")
+                }
             }
         }
         val models = ArrayList<PairedQuicHostsModel>()
@@ -608,7 +632,10 @@ class PairedQuicHostsControllerTest {
         val gateway = FakeGateway()
         gateway.listResult = { call ->
             when (call) {
-                1 -> listOf(PairedHostEndpoint(HOST_ID, "initial.example", 47989))
+                1 -> {
+                    listOf(PairedHostEndpoint(HOST_ID, "initial.example", 47989))
+                }
+
                 2 -> {
                     staleReadStarted.countDown()
                     check(releaseStaleRead.await(5, TimeUnit.SECONDS)) {
@@ -616,8 +643,14 @@ class PairedQuicHostsControllerTest {
                     }
                     listOf(PairedHostEndpoint(HOST_ID, "stale.example", 47989))
                 }
-                3 -> listOf(PairedHostEndpoint(HOST_ID, "fresh.example", 47989))
-                else -> error("Unexpected directory read $call")
+
+                3 -> {
+                    listOf(PairedHostEndpoint(HOST_ID, "fresh.example", 47989))
+                }
+
+                else -> {
+                    error("Unexpected directory read $call")
+                }
             }
         }
         val models = ArrayList<PairedQuicHostsModel>()
@@ -643,7 +676,12 @@ class PairedQuicHostsControllerTest {
                     staleReadStarted.await(5, TimeUnit.SECONDS),
                 )
                 controller.refresh()
-                assertEquals("fresh.example", controller.model.hosts.single().routeHost)
+                assertEquals(
+                    "fresh.example",
+                    controller.model.hosts
+                        .single()
+                        .routeHost,
+                )
             } finally {
                 releaseStaleRead.countDown()
                 staleThread.join(5_000)
@@ -654,8 +692,20 @@ class PairedQuicHostsControllerTest {
                 throw AssertionError("Older concurrent refresh failed", it)
             }
             assertEquals(3, gateway.listCalls.get())
-            assertEquals("fresh.example", controller.model.hosts.single().routeHost)
-            assertEquals("fresh.example", models.last().hosts.single().routeHost)
+            assertEquals(
+                "fresh.example",
+                controller.model.hosts
+                    .single()
+                    .routeHost,
+            )
+            assertEquals(
+                "fresh.example",
+                models
+                    .last()
+                    .hosts
+                    .single()
+                    .routeHost,
+            )
         } finally {
             releaseStaleRead.countDown()
             controller.close()
@@ -847,15 +897,20 @@ class PairedQuicHostsControllerTest {
 
         override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = null
 
+        override fun prepareSessionReplacement(successor: StartSessionRequest): Long? = null
+
+        override fun commitSessionReplacement(successor: SessionReadyRequest): Long? = null
+
+        override fun cancelSessionReplacement(): Long? = null
+
         override fun requestIdr(): Long? = null
 
         override fun requestFreshIdr(): Long? = null
 
         override fun confirmVideoRecovery(frameId: Long): Boolean = false
 
-        override fun sendDirectDisplayTouch(
-            update: DirectDisplayTouchUpdate,
-        ): DirectDisplayInputSubmitResult = DirectDisplayInputSubmitResult.NOT_READY
+        override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
+            DirectDisplayInputSubmitResult.NOT_READY
 
         override fun sendPingResponse(
             correlationId: Long,

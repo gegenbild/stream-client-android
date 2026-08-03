@@ -8,6 +8,7 @@ import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.input.NativeDirectDisplayInputCodec
 import com.limelight.nvstream.quic.transport.DirectInputSendConfig
+import com.limelight.nvstream.quic.transport.DirectInputSenderTransition
 import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
 import com.limelight.nvstream.quic.transport.MediaReceiveGenerationConfig
 import com.limelight.nvstream.quic.transport.NativeQuicTransport
@@ -426,9 +427,7 @@ interface StreamingControlCodec {
      * @param responseFrame Exact preface-free response envelope and payload.
      * @return Immutable prepared replacement and dormant successor proposal.
      */
-    fun decodePrepareSessionReplacementResponse(
-        responseFrame: ByteArray,
-    ): PrepareSessionReplacementResponse =
+    fun decodePrepareSessionReplacementResponse(responseFrame: ByteArray): PrepareSessionReplacementResponse =
         ProtocolV1Bridge.decodePostReadyPrepareSessionReplacementResponse(responseFrame)
 
     /**
@@ -560,9 +559,7 @@ class NativeStreamingControlCodec : StreamingControlCodec {
             request,
         )
 
-    override fun decodePrepareSessionReplacementResponse(
-        responseFrame: ByteArray,
-    ): PrepareSessionReplacementResponse =
+    override fun decodePrepareSessionReplacementResponse(responseFrame: ByteArray): PrepareSessionReplacementResponse =
         ProtocolV1Bridge.decodePostReadyPrepareSessionReplacementResponse(responseFrame)
 
     override fun encodeCommitSessionReplacementRequest(
@@ -644,6 +641,27 @@ enum class StreamingConnectionFailure {
 
     /** Complete Video access units exceeded a bounded actor or runtime ownership budget. */
     MEDIA_PIPELINE_OVERFLOW,
+}
+
+/** Client-visible stage of one in-connection Stream Session replacement. */
+enum class SessionReplacementStage {
+    /** The Host is validating and reserving a dormant successor. */
+    PREPARE,
+
+    /** The prepared successor is crossing the irreversible Host commit point. */
+    COMMIT,
+
+    /** A dormant successor is being destroyed without changing its predecessor. */
+    CANCEL,
+}
+
+/** Local pre-commit outcome that leaves the active predecessor usable. */
+enum class SessionReplacementLocalFailureReason {
+    /** The bounded Control sender rejected a not-yet-submitted replacement request. */
+    CONTROL_SEND_REJECTED,
+
+    /** The Client could not install the dormant successor receive generation. */
+    MEDIA_RECEIVER_REJECTED,
 }
 
 /**
@@ -797,6 +815,141 @@ sealed class StreamingConnectionEvent {
         val request: SessionReadyRequest,
         val correlationId: Long,
         val status: ProtocolV1FailureStatus,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * The Host prepared one dormant successor while the predecessor continues streaming.
+     *
+     * @property generation Process-local transport generation.
+     * @property request Exact explicit successor Display and Video request.
+     * @property response Strict prepared transaction and successor proposal.
+     */
+    class SessionReplacementPrepared(
+        val generation: Long,
+        val request: StartSessionRequest,
+        val response: PrepareSessionReplacementResponse,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * The Host rejected replacement preparation without changing the predecessor.
+     *
+     * @property generation Process-local transport generation.
+     * @property request Exact explicit successor request.
+     * @property correlationId Exact failed preparation correlation.
+     * @property status Defined status legal for replacement preparation.
+     */
+    class SessionReplacementPrepareRequestFailed(
+        val generation: Long,
+        val request: StartSessionRequest,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * The Host committed the successor and the predecessor can never be resumed.
+     *
+     * @property generation Process-local transport generation.
+     * @property predecessor Exact retired predecessor proposal.
+     * @property preparation Exact prepared transaction promoted by this commit.
+     * @property request Exact successor receive limits accepted by the Host.
+     * @property correlationId Exact successful commit correlation.
+     * @property directInputReady Whether successor input became ready synchronously. False also
+     * means input was not negotiated; [SessionReplacementInputReady] is published only for an
+     * asynchronously retiring negotiated sender.
+     */
+    class SessionReplacementCommitted(
+        val generation: Long,
+        val predecessor: StartSessionResponse,
+        val preparation: PrepareSessionReplacementResponse,
+        val request: SessionReadyRequest,
+        val correlationId: Long,
+        val directInputReady: Boolean,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * The Host rejected commit before its irreversible point; the predecessor remains active.
+     *
+     * @property generation Process-local transport generation.
+     * @property preparation Exact still-dormant successor transaction.
+     * @property request Exact successor receive selection that was rejected.
+     * @property correlationId Exact failed commit correlation.
+     * @property status Defined status legal for replacement commit.
+     */
+    class SessionReplacementCommitRequestFailed(
+        val generation: Long,
+        val preparation: PrepareSessionReplacementResponse,
+        val request: SessionReadyRequest,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * One dormant successor was cancelled without changing its predecessor.
+     *
+     * @property generation Process-local transport generation.
+     * @property preparation Exact destroyed transaction.
+     * @property correlationId Exact successful cancellation correlation.
+     */
+    class SessionReplacementCancelled(
+        val generation: Long,
+        val preparation: PrepareSessionReplacementResponse,
+        val correlationId: Long,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * The Host rejected cancellation; the predecessor remains active and the successor expires.
+     *
+     * @property generation Process-local transport generation.
+     * @property preparation Exact cancellation target.
+     * @property correlationId Exact failed cancellation correlation.
+     * @property status Defined status legal for replacement cancellation.
+     */
+    class SessionReplacementCancelRequestFailed(
+        val generation: Long,
+        val preparation: PrepareSessionReplacementResponse,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * A local fallible step rejected before Host commit, so the predecessor remains usable.
+     *
+     * @property generation Process-local transport generation.
+     * @property stage Exact replacement stage that could not be submitted.
+     * @property request Explicit successor request retained by the transaction.
+     * @property correlationId Reserved correlation that never reached native Control submission.
+     * @property reason Stable local rejection reason.
+     */
+    class SessionReplacementFailedLocally(
+        val generation: Long,
+        val stage: SessionReplacementStage,
+        val request: StartSessionRequest,
+        val correlationId: Long,
+        val reason: SessionReplacementLocalFailureReason,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * The Client-side commit upper bound elapsed before commit submission.
+     *
+     * @property generation Process-local transport generation.
+     * @property request Explicit successor request whose transaction expired.
+     * @property preparation Exact expired Host preparation.
+     */
+    class SessionReplacementExpired(
+        val generation: Long,
+        val request: StartSessionRequest,
+        val preparation: PrepareSessionReplacementResponse,
+    ) : StreamingConnectionEvent()
+
+    /**
+     * Asynchronous Reliable Input Lane retirement exposed the committed successor sender.
+     *
+     * @property generation Process-local transport generation.
+     * @property sessionWireId Exact active successor Stream Session wire identifier.
+     */
+    class SessionReplacementInputReady(
+        val generation: Long,
+        val sessionWireId: Long,
     ) : StreamingConnectionEvent()
 
     /**
@@ -1033,6 +1186,7 @@ fun interface StreamingConnectionListener {
  * @param actorQueueCapacity Maximum queued actor tasks.
  * @param connectionTimeoutMillis Deadline from start until a TLS handshake event is accepted.
  * @param admissionTimeoutMillis Deadline after TLS completion.
+ * @param monotonicNanos Monotonic clock used to enforce prepared replacement lifetimes.
  */
 internal class StreamingQuicConnectionActor
     @JvmOverloads
@@ -1058,6 +1212,7 @@ internal class StreamingQuicConnectionActor
         private val admissionTimeoutMillis: Long = DEFAULT_ADMISSION_TIMEOUT_MILLIS,
         threadFactory: ThreadFactory = ActorThreadFactory(),
         private val scheduler: ScheduledExecutorService = deadlineScheduler,
+        private val monotonicNanos: () -> Long = { System.nanoTime() },
     ) : Closeable {
         private enum class State {
             NEW,
@@ -1088,6 +1243,59 @@ internal class StreamingQuicConnectionActor
             /** SESSION_READY succeeded and media may flow. */
             STREAMING,
         }
+
+        /**
+         * Connection-local ownership of one optional dormant successor transaction.
+         */
+        private enum class ReplacementState {
+            /** No replacement request, prepared successor, or input transition exists. */
+            IDLE,
+
+            /** PREPARE_SESSION_REPLACEMENT has one outstanding response. */
+            PREPARE_PENDING,
+
+            /** The Host retains a dormant successor within its bounded commit lifetime. */
+            PREPARED,
+
+            /** COMMIT_SESSION_REPLACEMENT crossed the Client submission boundary. */
+            COMMIT_PENDING,
+
+            /** CANCEL_SESSION_REPLACEMENT has one outstanding response. */
+            CANCEL_PENDING,
+
+            /** Commit succeeded while the predecessor Reliable Input Lane retires. */
+            COMMITTED_INPUT_RETIRING,
+        }
+
+        /** Actor interpretation of one native media callback's session wire identity. */
+        private enum class MediaGenerationRole {
+            /** Callback belongs to the currently visible predecessor or committed successor. */
+            ACTIVE,
+
+            /** Callback belongs to the dormant successor while commit is outstanding. */
+            PREPARED,
+
+            /** Callback was already queued when its native generation was retired or cancelled. */
+            RETIRED,
+
+            /** Callback names no generation ever owned by this actor. */
+            UNKNOWN,
+        }
+
+        /**
+         * Exact prepared transaction retained until commit, cancellation, or expiry.
+         *
+         * @property request Explicit successor request accepted by the Host.
+         * @property response Exact Host transaction and dormant successor proposal.
+         * @property preparedAtNanos Monotonic instant at successful response validation.
+         * @property commitLifetimeNanos Host-provided relative commit lifetime.
+         */
+        private class PreparedReplacement(
+            val request: StartSessionRequest,
+            val response: PrepareSessionReplacementResponse,
+            val preparedAtNanos: Long,
+            val commitLifetimeNanos: Long,
+        )
 
         /**
          * Coalesced decoder-repair transaction state.
@@ -1279,6 +1487,9 @@ internal class StreamingQuicConnectionActor
         private inner class AudioTransferTask(
             initialEvent: OwnedTransportEvent.AudioPcmBlock,
         ) : Runnable {
+            /** Exact media generation charged for this task's lifetime. */
+            val sessionWireId = initialEvent.sessionWireId
+
             @Volatile
             var executionStarted = false
             var retainedEvent: OwnedTransportEvent.AudioPcmBlock? = initialEvent
@@ -1359,6 +1570,37 @@ internal class StreamingQuicConnectionActor
             ) : PendingResponse(ProtocolV1Bridge.MESSAGE_SESSION_READY)
 
             /**
+             * Strict PREPARE_SESSION_REPLACEMENT response expected for this correlation.
+             *
+             * @property request Exact predecessor and explicit successor request.
+             */
+            class PrepareReplacement(
+                val request: PrepareSessionReplacementRequest,
+            ) : PendingResponse(ProtocolV1Bridge.MESSAGE_PREPARE_SESSION_REPLACEMENT)
+
+            /**
+             * Strict empty COMMIT_SESSION_REPLACEMENT response expected for this correlation.
+             *
+             * @property predecessor Exact predecessor at request submission.
+             * @property preparation Exact prepared Host transaction.
+             * @property request Exact successor receive selection installed before submission.
+             */
+            class CommitReplacement(
+                val predecessor: StartSessionResponse,
+                val preparation: PrepareSessionReplacementResponse,
+                val request: SessionReadyRequest,
+            ) : PendingResponse(ProtocolV1Bridge.MESSAGE_COMMIT_SESSION_REPLACEMENT)
+
+            /**
+             * Strict empty CANCEL_SESSION_REPLACEMENT response expected for this correlation.
+             *
+             * @property preparation Exact dormant successor destroyed by this request.
+             */
+            class CancelReplacement(
+                val preparation: PrepareSessionReplacementResponse,
+            ) : PendingResponse(ProtocolV1Bridge.MESSAGE_CANCEL_SESSION_REPLACEMENT)
+
+            /**
              * Strict REQUEST_IDR response expected for this correlation.
              *
              * @property request Exact coalesced repair request.
@@ -1380,6 +1622,7 @@ internal class StreamingQuicConnectionActor
         private val pendingAudioTransferTasks = ArrayDeque<AudioTransferTask>()
         private val maximumPendingOwnedVideoBytes = AtomicLong(0)
         private val maximumAcceptedVideoAccessUnitBytes = AtomicLong(0)
+        private val maximumPendingOwnedAudioBytes = AtomicLong(0)
         private val terminalPublicationLock = Any()
         private val transport: QuicTransport
         private var state = State.NEW
@@ -1425,6 +1668,16 @@ internal class StreamingQuicConnectionActor
         private var configuredSessionReadyRequest: SessionReadyRequest? = null
         private var directInputSenderReady = false
         private var nextInputSequence = FIRST_INPUT_SEQUENCE
+        private var replacementState = ReplacementState.IDLE
+        private var preparedReplacement: PreparedReplacement? = null
+        private var preparedSessionReadyRequest: SessionReadyRequest? = null
+        private var preparedMediaReceiveGenerationInstalled = false
+        private var replacementDeadline: ScheduledFuture<*>? = null
+        private var preparedVideoRecoveryRequired = false
+        private val retiredSessionWireIds = ArrayDeque<Long>()
+        private var activeMaximumVideoAccessUnitBytes = 0
+        private var activeVideoPipelineBytes = 0
+        private var preparedVideoPipelineBytes = 0
         private var videoRecoveryState = VideoRecoveryState.IDLE
         private var videoRecoveryCorrelationId: Long? = null
         private var videoRecoveryReissueRequested = false
@@ -1741,6 +1994,279 @@ internal class StreamingQuicConnectionActor
         }
 
         /**
+         * Prepare one explicit dormant successor while the active session keeps streaming.
+         *
+         * <p>The actor derives the predecessor identifiers from its accepted active proposal. The
+         * caller therefore cannot accidentally prepare against a stale or foreign session.
+         *
+         * @param successor Immutable explicit Display and Video request for the successor.
+         * @return Newly allocated correlation ID, or `null` on state, lifecycle, codec, or budget
+         * rejection.
+         */
+        fun prepareSessionReplacement(successor: StartSessionRequest): Long? {
+            var encoded: ByteArray? = null
+            var correlationId: Long? = null
+            try {
+                synchronized(terminalPublicationLock) {
+                    val predecessor = acceptedStartSession
+                    if (outboundApiCallInProgress ||
+                        !canAcceptOutboundLocked() ||
+                        directSessionState != DirectSessionState.STREAMING ||
+                        replacementState != ReplacementState.IDLE ||
+                        predecessor == null
+                    ) {
+                        return null
+                    }
+                    outboundApiCallInProgress = true
+                    try {
+                        val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
+                        val predecessorId = predecessor.copySessionId()
+                        val request =
+                            try {
+                                PrepareSessionReplacementRequest(
+                                    predecessorId,
+                                    predecessor.sessionWireId,
+                                    successor,
+                                )
+                            } finally {
+                                Arrays.fill(predecessorId, 0.toByte())
+                            }
+                        val frame =
+                            try {
+                                controlCodec.encodePrepareSessionReplacementRequest(
+                                    allocatedCorrelationId,
+                                    request,
+                                )
+                            } catch (_: IllegalArgumentException) {
+                                return null
+                            } catch (_: IllegalStateException) {
+                                return null
+                            }
+                        encoded = frame
+                        if (!canAcceptOutboundLocked() ||
+                            !reserveOutboundLocked(
+                                frame,
+                                allocatedCorrelationId,
+                                PendingResponse.PrepareReplacement(request),
+                                fin = false,
+                            )
+                        ) {
+                            return null
+                        }
+                        replacementState = ReplacementState.PREPARE_PENDING
+                        correlationId = allocatedCorrelationId
+                        val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
+                        if (!submitActor { submitOutboundOnActor(tag) }) {
+                            discardOutboundLocked(tag)
+                            replacementState = ReplacementState.IDLE
+                            correlationId = null
+                        } else {
+                            encoded = null
+                        }
+                    } finally {
+                        outboundApiCallInProgress = false
+                    }
+                }
+            } finally {
+                encoded?.let { Arrays.fill(it, 0.toByte()) }
+            }
+            return correlationId
+        }
+
+        /**
+         * Submit the exact successor receive selection at the irreversible Host commit boundary.
+         *
+         * <p>The actor derives every transaction and predecessor identifier. It installs a dormant
+         * native receive generation before the Control write and fences predecessor input from this
+         * submission until the Host response resolves the transaction.
+         *
+         * @param successor Immutable readiness selection matching the prepared Host proposal.
+         * @return Newly allocated correlation ID, or `null` on mismatch, expiry, state, codec, or
+         * bounded-send rejection.
+         */
+        fun commitSessionReplacement(successor: SessionReadyRequest): Long? {
+            var encoded: ByteArray? = null
+            var correlationId: Long? = null
+            try {
+                synchronized(terminalPublicationLock) {
+                    val predecessor = acceptedStartSession
+                    val prepared = preparedReplacement
+                    if (outboundApiCallInProgress ||
+                        !canAcceptOutboundLocked() ||
+                        directSessionState != DirectSessionState.STREAMING ||
+                        replacementState != ReplacementState.PREPARED ||
+                        predecessor == null ||
+                        prepared == null ||
+                        replacementRemainingNanosLocked(prepared) <= 0L ||
+                        !successor.matches(prepared.response.successor) ||
+                        preparedSessionReadyRequest?.let {
+                            !it.hasSameWireSelection(successor)
+                        } == true ||
+                        (
+                            videoRecoveryState == VideoRecoveryState.REQUEST_PENDING ||
+                                videoRecoveryState ==
+                                VideoRecoveryState.REQUEST_PENDING_IDR_ACCEPTED
+                        )
+                    ) {
+                        return null
+                    }
+                    outboundApiCallInProgress = true
+                    try {
+                        val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
+                        val replacementId = prepared.response.copyReplacementId()
+                        val predecessorId = predecessor.copySessionId()
+                        val request =
+                            try {
+                                CommitSessionReplacementRequest(
+                                    replacementId,
+                                    predecessorId,
+                                    successor,
+                                )
+                            } finally {
+                                Arrays.fill(replacementId, 0.toByte())
+                                Arrays.fill(predecessorId, 0.toByte())
+                            }
+                        check(request.matches(predecessor, prepared.response)) {
+                            "Derived replacement commit identities do not match actor ownership"
+                        }
+                        val frame =
+                            try {
+                                controlCodec.encodeCommitSessionReplacementRequest(
+                                    allocatedCorrelationId,
+                                    request,
+                                )
+                            } catch (_: IllegalArgumentException) {
+                                return null
+                            } catch (_: IllegalStateException) {
+                                return null
+                            }
+                        encoded = frame
+                        if (!canAcceptOutboundLocked() ||
+                            !reserveOutboundLocked(
+                                frame,
+                                allocatedCorrelationId,
+                                PendingResponse.CommitReplacement(
+                                    predecessor,
+                                    prepared.response,
+                                    successor,
+                                ),
+                                fin = false,
+                            )
+                        ) {
+                            return null
+                        }
+                        preparedSessionReadyRequest = successor
+                        replacementState = ReplacementState.COMMIT_PENDING
+                        cancelReplacementDeadlineLocked()
+                        correlationId = allocatedCorrelationId
+                        val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
+                        if (!submitActor { submitOutboundOnActor(tag) }) {
+                            discardOutboundLocked(tag)
+                            replacementState = ReplacementState.PREPARED
+                            rearmReplacementDeadlineLocked(prepared)
+                            correlationId = null
+                        } else {
+                            encoded = null
+                        }
+                    } finally {
+                        outboundApiCallInProgress = false
+                    }
+                }
+            } finally {
+                encoded?.let { Arrays.fill(it, 0.toByte()) }
+            }
+            return correlationId
+        }
+
+        /**
+         * Destroy the current dormant successor without exposing its opaque identifiers.
+         *
+         * @return Newly allocated cancellation correlation ID, or `null` when no live prepared
+         * transaction can be cancelled.
+         */
+        fun cancelSessionReplacement(): Long? {
+            var encoded: ByteArray? = null
+            var correlationId: Long? = null
+            try {
+                synchronized(terminalPublicationLock) {
+                    val predecessor = acceptedStartSession
+                    val prepared = preparedReplacement
+                    if (outboundApiCallInProgress ||
+                        !canAcceptOutboundLocked() ||
+                        directSessionState != DirectSessionState.STREAMING ||
+                        replacementState != ReplacementState.PREPARED ||
+                        predecessor == null ||
+                        prepared == null ||
+                        replacementRemainingNanosLocked(prepared) <= 0L
+                    ) {
+                        return null
+                    }
+                    outboundApiCallInProgress = true
+                    try {
+                        val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
+                        val replacementId = prepared.response.copyReplacementId()
+                        val predecessorId = predecessor.copySessionId()
+                        val successorId = prepared.response.successor.copySessionId()
+                        val request =
+                            try {
+                                CancelSessionReplacementRequest(
+                                    replacementId,
+                                    predecessorId,
+                                    successorId,
+                                )
+                            } finally {
+                                Arrays.fill(replacementId, 0.toByte())
+                                Arrays.fill(predecessorId, 0.toByte())
+                                Arrays.fill(successorId, 0.toByte())
+                            }
+                        check(request.matches(predecessor, prepared.response)) {
+                            "Derived replacement cancellation identities do not match actor ownership"
+                        }
+                        val frame =
+                            try {
+                                controlCodec.encodeCancelSessionReplacementRequest(
+                                    allocatedCorrelationId,
+                                    request,
+                                )
+                            } catch (_: IllegalArgumentException) {
+                                return null
+                            } catch (_: IllegalStateException) {
+                                return null
+                            }
+                        encoded = frame
+                        if (!canAcceptOutboundLocked() ||
+                            !reserveOutboundLocked(
+                                frame,
+                                allocatedCorrelationId,
+                                PendingResponse.CancelReplacement(prepared.response),
+                                fin = false,
+                            )
+                        ) {
+                            return null
+                        }
+                        replacementState = ReplacementState.CANCEL_PENDING
+                        cancelReplacementDeadlineLocked()
+                        correlationId = allocatedCorrelationId
+                        val tag = requireNotNull(outboundSends.values.lastOrNull()).tag
+                        if (!submitActor { submitOutboundOnActor(tag) }) {
+                            discardOutboundLocked(tag)
+                            replacementState = ReplacementState.PREPARED
+                            rearmReplacementDeadlineLocked(prepared)
+                            correlationId = null
+                        } else {
+                            encoded = null
+                        }
+                    } finally {
+                        outboundApiCallInProgress = false
+                    }
+                }
+            } finally {
+                encoded?.let { Arrays.fill(it, 0.toByte()) }
+            }
+            return correlationId
+        }
+
+        /**
          * Submit one touch update through the exact active direct-display input sender.
          *
          * <p>Reliable lifecycle edges are never silently dropped. A native rejection of DOWN, UP, or
@@ -1760,6 +2286,7 @@ internal class StreamingQuicConnectionActor
                         closeRequested.get() ||
                         state != State.READY ||
                         directSessionState != DirectSessionState.STREAMING ||
+                        replacementState == ReplacementState.COMMIT_PENDING ||
                         !directInputSenderReady ||
                         proposal == null
                     ) {
@@ -1872,6 +2399,7 @@ internal class StreamingQuicConnectionActor
                     val proposal = acceptedStartSession
                     if (outboundApiCallInProgress ||
                         !canAcceptOutboundLocked() ||
+                        replacementState == ReplacementState.COMMIT_PENDING ||
                         (
                             directSessionState != DirectSessionState.READY_PENDING &&
                                 directSessionState != DirectSessionState.STREAMING
@@ -2368,9 +2896,16 @@ internal class StreamingQuicConnectionActor
                 )
             val discarded = ArrayList<OwnedTransportEvent.AudioPcmBlock>(2)
             synchronized(audioTransferLock) {
+                val generationSlotCount =
+                    pendingAudioTransferTasks.count {
+                        it.sessionWireId == owned.sessionWireId
+                    }
                 if (closeRequested.get()) {
                     discarded.add(owned)
-                } else if (tryReserveOwnedAudioBytes(byteCount)) {
+                } else if (
+                    generationSlotCount < OpusAudioReceiveLimits.MAXIMUM_IN_FLIGHT_BLOCKS &&
+                    tryReserveOwnedAudioBytes(byteCount)
+                ) {
                     val task = AudioTransferTask(owned)
                     pendingAudioTransferTasks.addLast(task)
                     try {
@@ -2384,7 +2919,9 @@ internal class StreamingQuicConnectionActor
                 } else {
                     val replaceable =
                         pendingAudioTransferTasks.lastOrNull { task ->
-                            !task.executionStarted && task.retainedEvent != null
+                            task.sessionWireId == owned.sessionWireId &&
+                                !task.executionStarted &&
+                                task.retainedEvent != null
                         }
                     if (replaceable == null || !executor.remove(replaceable)) {
                         discarded.add(owned)
@@ -2435,7 +2972,7 @@ internal class StreamingQuicConnectionActor
                 }
 
                 is OwnedTransportEvent.DirectInputSenderReady -> {
-                    fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+                    handleDirectInputSenderReady(event)
                 }
 
                 is OwnedTransportEvent.SendComplete -> {
@@ -2449,6 +2986,75 @@ internal class StreamingQuicConnectionActor
         }
 
         /**
+         * Expose a successor input sender only after native predecessor-lane retirement completes.
+         *
+         * @param event Exact successor wire identity emitted by the transport.
+         */
+        private fun handleDirectInputSenderReady(event: OwnedTransportEvent.DirectInputSenderReady) {
+            val readyEvent =
+                synchronized(terminalPublicationLock) {
+                    val successor = acceptedStartSession
+                    check(
+                        state == State.READY &&
+                            directSessionState == DirectSessionState.STREAMING &&
+                            replacementState == ReplacementState.COMMITTED_INPUT_RETIRING &&
+                            !directInputSenderReady &&
+                            successor?.sessionWireId == event.sessionWireId,
+                    ) {
+                        "Reliable Input Lane readiness does not match the committed successor"
+                    }
+                    directInputSenderReady = true
+                    replacementState = ReplacementState.IDLE
+                    StreamingConnectionEvent.SessionReplacementInputReady(
+                        transport.generation,
+                        event.sessionWireId,
+                    )
+                }
+            check(publishIfOpen(readyEvent)) {
+                "Replacement input readiness lost its open actor"
+            }
+        }
+
+        /**
+         * Classify one callback identity against active, dormant, and recently retired generations.
+         *
+         * @param sessionWireId Nonzero callback Stream Session wire identifier.
+         * @return Exact actor-owned generation role.
+         */
+        private fun classifyMediaGenerationLocked(sessionWireId: Long): MediaGenerationRole =
+            when {
+                acceptedStartSession?.sessionWireId == sessionWireId -> {
+                    MediaGenerationRole.ACTIVE
+                }
+
+                preparedMediaReceiveGenerationInstalled &&
+                    preparedReplacement?.response?.successor?.sessionWireId == sessionWireId -> {
+                    MediaGenerationRole.PREPARED
+                }
+
+                retiredSessionWireIds.contains(sessionWireId) -> {
+                    MediaGenerationRole.RETIRED
+                }
+
+                else -> {
+                    MediaGenerationRole.UNKNOWN
+                }
+            }
+
+        /**
+         * Retain a bounded identity tombstone for callbacks already queued at native retirement.
+         *
+         * @param sessionWireId Exact retired or cancelled generation wire identifier.
+         */
+        private fun rememberRetiredSessionWireIdLocked(sessionWireId: Long) {
+            retiredSessionWireIds.remove(sessionWireId)
+            retiredSessionWireIds.addLast(sessionWireId)
+            while (retiredSessionWireIds.size > MAXIMUM_RETIRED_SESSION_WIRE_IDS) {
+                retiredSessionWireIds.removeFirst()
+            }
+        }
+
+        /**
          * Handle one native bounded-reassembly recovery notification on the actor thread.
          *
          * <p>Native notifications and application pipeline recovery share the same coalescing state.
@@ -2456,12 +3062,36 @@ internal class StreamingQuicConnectionActor
          * fails closed.
          */
         private fun handleVideoRecoveryRequired(event: OwnedTransportEvent.VideoRecoveryRequired) {
-            if (event.sessionWireId != acceptedStartSession?.sessionWireId) {
-                fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
-                return
-            }
-            if (requestFreshIdr() == null) {
-                fail(StreamingConnectionFailure.MEDIA_PIPELINE_OVERFLOW, null)
+            val role =
+                synchronized(terminalPublicationLock) {
+                    classifyMediaGenerationLocked(event.sessionWireId)
+                }
+            when (role) {
+                MediaGenerationRole.ACTIVE -> {
+                    if (requestFreshIdr() == null) {
+                        fail(StreamingConnectionFailure.MEDIA_PIPELINE_OVERFLOW, null)
+                    }
+                }
+
+                MediaGenerationRole.PREPARED -> {
+                    synchronized(terminalPublicationLock) {
+                        check(
+                            replacementState == ReplacementState.COMMIT_PENDING &&
+                                preparedMediaReceiveGenerationInstalled,
+                        ) {
+                            "Dormant Video recovery arrived outside replacement commit"
+                        }
+                        preparedVideoRecoveryRequired = true
+                    }
+                }
+
+                MediaGenerationRole.RETIRED -> {
+                    Unit
+                }
+
+                MediaGenerationRole.UNKNOWN -> {
+                    fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+                }
             }
         }
 
@@ -2513,7 +3143,7 @@ internal class StreamingQuicConnectionActor
          * @return Whether the fixed two-block transfer budget accepted the block.
          */
         private fun tryReserveOwnedAudioBytes(byteCount: Int): Boolean {
-            val maximumBytes = OpusAudioReceiveLimits.PIPELINE_BYTES.toLong()
+            val maximumBytes = maximumPendingOwnedAudioBytes.get()
             if (byteCount != AUDIO_PCM_BLOCK_BYTES) {
                 return false
             }
@@ -2573,18 +3203,46 @@ internal class StreamingQuicConnectionActor
          * @param event Actor-owned complete access unit.
          */
         private fun handleVideoAccessUnit(event: OwnedTransportEvent.VideoAccessUnit) {
-            val proposal = acceptedStartSession
-            if (
-                state != State.READY ||
-                proposal == null ||
-                event.sessionWireId != proposal.sessionWireId ||
-                event.codecConfigurationGeneration !=
-                proposal.video.codecConfigurationGeneration ||
-                (
-                    directSessionState != DirectSessionState.READY_PENDING &&
-                        directSessionState != DirectSessionState.STREAMING
-                )
-            ) {
+            var deferUntilSuccess = false
+            val generationAccepted =
+                synchronized(terminalPublicationLock) {
+                    if (state != State.READY) {
+                        return@synchronized false
+                    }
+                    when (classifyMediaGenerationLocked(event.sessionWireId)) {
+                        MediaGenerationRole.ACTIVE -> {
+                            val active = acceptedStartSession ?: return@synchronized false
+                            deferUntilSuccess =
+                                directSessionState == DirectSessionState.READY_PENDING
+                            (
+                                directSessionState == DirectSessionState.READY_PENDING ||
+                                    directSessionState == DirectSessionState.STREAMING
+                            ) &&
+                                event.codecConfigurationGeneration ==
+                                active.video.codecConfigurationGeneration
+                        }
+
+                        MediaGenerationRole.PREPARED -> {
+                            val successor =
+                                preparedReplacement?.response?.successor
+                                    ?: return@synchronized false
+                            deferUntilSuccess = true
+                            directSessionState == DirectSessionState.STREAMING &&
+                                replacementState == ReplacementState.COMMIT_PENDING &&
+                                event.codecConfigurationGeneration ==
+                                successor.video.codecConfigurationGeneration
+                        }
+
+                        MediaGenerationRole.RETIRED -> {
+                            return
+                        }
+
+                        MediaGenerationRole.UNKNOWN -> {
+                            false
+                        }
+                    }
+                }
+            if (!generationAccepted) {
                 fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
                 return
             }
@@ -2596,7 +3254,7 @@ internal class StreamingQuicConnectionActor
                     event.frameId,
                     event.codecConfigurationGeneration,
                 )
-            if (directSessionState == DirectSessionState.READY_PENDING) {
+            if (deferUntilSuccess) {
                 val publishedBytes = published.size
                 if (
                     maximumDeferredVideoBytes <= 0 ||
@@ -2679,17 +3337,44 @@ internal class StreamingQuicConnectionActor
         private fun handleAudioPcmBlock(event: OwnedTransportEvent.AudioPcmBlock) {
             val audioNegotiated =
                 isCapabilityNegotiated(StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM)
-            if (
-                state != State.READY ||
-                !audioNegotiated ||
-                configuredSessionReadyRequest == null ||
-                event.sessionWireId != acceptedStartSession?.sessionWireId ||
-                event.firstPcmSampleIndex % OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL != 0L ||
-                (
-                    directSessionState != DirectSessionState.READY_PENDING &&
-                        directSessionState != DirectSessionState.STREAMING
-                )
-            ) {
+            var deferUntilSuccess = false
+            val generationAccepted =
+                synchronized(terminalPublicationLock) {
+                    if (state != State.READY ||
+                        !audioNegotiated ||
+                        event.firstPcmSampleIndex %
+                        OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL != 0L
+                    ) {
+                        return@synchronized false
+                    }
+                    when (classifyMediaGenerationLocked(event.sessionWireId)) {
+                        MediaGenerationRole.ACTIVE -> {
+                            deferUntilSuccess =
+                                directSessionState == DirectSessionState.READY_PENDING
+                            configuredSessionReadyRequest != null &&
+                                (
+                                    directSessionState == DirectSessionState.READY_PENDING ||
+                                        directSessionState == DirectSessionState.STREAMING
+                                )
+                        }
+
+                        MediaGenerationRole.PREPARED -> {
+                            deferUntilSuccess = true
+                            preparedSessionReadyRequest != null &&
+                                directSessionState == DirectSessionState.STREAMING &&
+                                replacementState == ReplacementState.COMMIT_PENDING
+                        }
+
+                        MediaGenerationRole.RETIRED -> {
+                            return
+                        }
+
+                        MediaGenerationRole.UNKNOWN -> {
+                            false
+                        }
+                    }
+                }
+            if (!generationAccepted) {
                 fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
                 return
             }
@@ -2701,7 +3386,7 @@ internal class StreamingQuicConnectionActor
                     event.recoveredPacketCount,
                     event.concealedPacketCount,
                 )
-            if (directSessionState == DirectSessionState.READY_PENDING) {
+            if (deferUntilSuccess) {
                 if (
                     deferredAudioPcmBlocks.size >=
                     OpusAudioReceiveLimits.MAXIMUM_IN_FLIGHT_BLOCKS
@@ -2741,6 +3426,175 @@ internal class StreamingQuicConnectionActor
             while (deferredAudioPcmBlocks.isNotEmpty()) {
                 deferredAudioPcmBlocks.removeFirst().clearForDiscard()
             }
+        }
+
+        /**
+         * Require fresh successor and replacement identifiers for one Host preparation.
+         *
+         * @param predecessor Exact active session proposal.
+         * @param preparation Candidate dormant successor transaction.
+         * @return Whether wire and UUID identities are pairwise distinct.
+         */
+        private fun hasFreshReplacementIdentities(
+            predecessor: StartSessionResponse,
+            preparation: PrepareSessionReplacementResponse,
+        ): Boolean {
+            if (predecessor.sessionWireId == preparation.successor.sessionWireId) {
+                return false
+            }
+            val predecessorId = predecessor.copySessionId()
+            val successorId = preparation.successor.copySessionId()
+            val replacementId = preparation.copyReplacementId()
+            return try {
+                !MessageDigest.isEqual(predecessorId, successorId) &&
+                    !MessageDigest.isEqual(predecessorId, replacementId) &&
+                    !MessageDigest.isEqual(successorId, replacementId)
+            } finally {
+                Arrays.fill(predecessorId, 0.toByte())
+                Arrays.fill(successorId, 0.toByte())
+                Arrays.fill(replacementId, 0.toByte())
+            }
+        }
+
+        /**
+         * Compute the remaining Client commit-submission lifetime from a monotonic clock.
+         *
+         * @param prepared Exact transaction whose lifetime is measured.
+         * @return Positive remaining nanoseconds, zero at the boundary, or a negative elapsed
+         * overrun.
+         */
+        private fun replacementRemainingNanosLocked(prepared: PreparedReplacement): Long =
+            prepared.commitLifetimeNanos -
+                (monotonicNanos() - prepared.preparedAtNanos)
+
+        /** Cancel and release the sole scheduled replacement deadline. */
+        private fun cancelReplacementDeadlineLocked() {
+            replacementDeadline?.cancel(false)
+            replacementDeadline = null
+        }
+
+        /**
+         * Arm the exact remaining lifetime for one still-prepared Host transaction.
+         *
+         * @param prepared Exact transaction retained by [preparedReplacement].
+         */
+        private fun rearmReplacementDeadlineLocked(prepared: PreparedReplacement) {
+            check(
+                replacementState == ReplacementState.PREPARED &&
+                    preparedReplacement === prepared,
+            ) {
+                "Only the retained prepared replacement may own a deadline"
+            }
+            cancelReplacementDeadlineLocked()
+            val delayNanos = replacementRemainingNanosLocked(prepared).coerceAtLeast(0L)
+            replacementDeadline =
+                scheduler.schedule(
+                    {
+                        submitDeadline {
+                            expirePreparedReplacementOnActor(prepared)
+                        }
+                    },
+                    delayNanos,
+                    TimeUnit.NANOSECONDS,
+                )
+        }
+
+        /**
+         * Expire one still-current dormant successor without changing its predecessor.
+         *
+         * <p>A scheduler may wake slightly early. In that case the actor rearms only the exact
+         * remaining monotonic interval instead of shortening the Host-provided lifetime.
+         *
+         * @param expected Identity of the transaction captured by the scheduled task.
+         */
+        private fun expirePreparedReplacementOnActor(expected: PreparedReplacement) {
+            var expired: StreamingConnectionEvent.SessionReplacementExpired? = null
+            synchronized(terminalPublicationLock) {
+                if (replacementState != ReplacementState.PREPARED ||
+                    preparedReplacement !== expected
+                ) {
+                    return
+                }
+                if (replacementRemainingNanosLocked(expected) > 0L) {
+                    rearmReplacementDeadlineLocked(expected)
+                    return
+                }
+                check(!preparedMediaReceiveGenerationInstalled) {
+                    "A prepared replacement deadline retained a native media generation"
+                }
+                clearDeferredAudioLocked()
+                clearDeferredVideoLocked()
+                clearPreparedReplacementLocked()
+                expired =
+                    StreamingConnectionEvent.SessionReplacementExpired(
+                        transport.generation,
+                        expected.request,
+                        expected.response,
+                    )
+            }
+            check(publishIfOpen(requireNotNull(expired))) {
+                "Replacement expiry lost its open actor"
+            }
+        }
+
+        /**
+         * Release all dormant-successor ownership while retaining the active predecessor.
+         */
+        private fun clearPreparedReplacementLocked() {
+            check(!preparedMediaReceiveGenerationInstalled) {
+                "Prepared native media generation must be cancelled before ownership is cleared"
+            }
+            cancelReplacementDeadlineLocked()
+            preparedReplacement = null
+            preparedSessionReadyRequest = null
+            preparedMediaReceiveGenerationInstalled = false
+            preparedVideoRecoveryRequired = false
+            preparedVideoPipelineBytes = 0
+            replacementState = ReplacementState.IDLE
+            restoreActiveMediaBudgetsLocked()
+        }
+
+        /**
+         * Cancel an installed dormant media generation and tolerate callbacks already queued for it.
+         *
+         * @return Whether no generation was installed or native cancelled the exact successor.
+         */
+        private fun cancelPreparedMediaReceiveGenerationLocked(): Boolean {
+            if (!preparedMediaReceiveGenerationInstalled) {
+                return true
+            }
+            val successorWireId =
+                preparedReplacement?.response?.successor?.sessionWireId ?: return false
+            if (!transport.cancelPreparedMediaReceiveGeneration(successorWireId)) {
+                return false
+            }
+            rememberRetiredSessionWireIdLocked(successorWireId)
+            preparedMediaReceiveGenerationInstalled = false
+            preparedVideoPipelineBytes = 0
+            clearDeferredAudioLocked()
+            clearDeferredVideoLocked()
+            restoreActiveMediaBudgetsLocked()
+            return true
+        }
+
+        /** Restore transfer admission to the sole active receive generation. */
+        private fun restoreActiveMediaBudgetsLocked() {
+            maximumAcceptedVideoAccessUnitBytes.set(
+                activeMaximumVideoAccessUnitBytes.toLong(),
+            )
+            maximumPendingOwnedVideoBytes.set(activeVideoPipelineBytes.toLong())
+            maximumPendingOwnedAudioBytes.set(
+                if (configuredSessionReadyRequest != null &&
+                    isCapabilityNegotiated(
+                        StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+                    )
+                ) {
+                    OpusAudioReceiveLimits.PIPELINE_BYTES.toLong()
+                } else {
+                    0L
+                },
+            )
+            maximumDeferredVideoBytes = activeVideoPipelineBytes
         }
 
         /**
@@ -3415,6 +4269,9 @@ internal class StreamingQuicConnectionActor
                     expectedResponse === PendingResponse.DisplayCatalog ||
                         expectedResponse is PendingResponse.StartSession ||
                         expectedResponse is PendingResponse.SessionReady ||
+                        expectedResponse is PendingResponse.PrepareReplacement ||
+                        expectedResponse is PendingResponse.CommitReplacement ||
+                        expectedResponse is PendingResponse.CancelReplacement ||
                         expectedResponse is PendingResponse.RequestIdr,
                 ) {
                     "Only typed requests expose non-success responses"
@@ -3446,6 +4303,32 @@ internal class StreamingQuicConnectionActor
                         "REQUEST_IDR response status is not legal for this request"
                     }
                 }
+                if (expectedResponse is PendingResponse.PrepareReplacement) {
+                    check(
+                        status == ProtocolV1FailureStatus.CONFLICT ||
+                            status == ProtocolV1FailureStatus.INVALID_MESSAGE ||
+                            status == ProtocolV1FailureStatus.PERMISSION_DENIED ||
+                            status == ProtocolV1FailureStatus.INVALID_STATE ||
+                            status == ProtocolV1FailureStatus.NOT_FOUND ||
+                            status == ProtocolV1FailureStatus.RESOURCE_EXHAUSTED ||
+                            status == ProtocolV1FailureStatus.UNSUPPORTED_CONFIG ||
+                            status == ProtocolV1FailureStatus.INTERNAL,
+                    ) {
+                        "Replacement preparation status is not legal for this request"
+                    }
+                }
+                if (expectedResponse is PendingResponse.CommitReplacement ||
+                    expectedResponse is PendingResponse.CancelReplacement
+                ) {
+                    check(
+                        status == ProtocolV1FailureStatus.CONFLICT ||
+                            status == ProtocolV1FailureStatus.INVALID_MESSAGE ||
+                            status == ProtocolV1FailureStatus.PERMISSION_DENIED ||
+                            status == ProtocolV1FailureStatus.INTERNAL,
+                    ) {
+                        "Replacement completion status is not legal for this request"
+                    }
+                }
                 val resetAudioReceiver =
                     expectedResponse is PendingResponse.SessionReady &&
                         isCapabilityNegotiated(
@@ -3473,6 +4356,61 @@ internal class StreamingQuicConnectionActor
                             clearDeferredAudioLocked()
                             clearDeferredVideoLocked()
                             directSessionState = DirectSessionState.STARTING
+                        }
+
+                        is PendingResponse.PrepareReplacement -> {
+                            check(
+                                replacementState == ReplacementState.PREPARE_PENDING &&
+                                    preparedReplacement == null,
+                            ) {
+                                "Replacement preparation error arrived outside its pending state"
+                            }
+                            replacementState = ReplacementState.IDLE
+                        }
+
+                        is PendingResponse.CommitReplacement -> {
+                            val prepared =
+                                checkNotNull(preparedReplacement) {
+                                    "Replacement commit error lost its prepared transaction"
+                                }
+                            check(
+                                replacementState == ReplacementState.COMMIT_PENDING &&
+                                    prepared.response === expectedResponse.preparation &&
+                                    acceptedStartSession === expectedResponse.predecessor &&
+                                    preparedSessionReadyRequest?.hasSameWireSelection(
+                                        expectedResponse.request,
+                                    ) == true,
+                            ) {
+                                "Replacement commit error arrived outside its pending state"
+                            }
+                            check(cancelPreparedMediaReceiveGenerationLocked()) {
+                                "Native media generation rejected replacement error rollback"
+                            }
+                            if (status == ProtocolV1FailureStatus.CONFLICT) {
+                                clearPreparedReplacementLocked()
+                            } else {
+                                replacementState = ReplacementState.PREPARED
+                                rearmReplacementDeadlineLocked(prepared)
+                            }
+                        }
+
+                        is PendingResponse.CancelReplacement -> {
+                            val prepared =
+                                checkNotNull(preparedReplacement) {
+                                    "Replacement cancellation error lost its transaction"
+                                }
+                            check(
+                                replacementState == ReplacementState.CANCEL_PENDING &&
+                                    prepared.response === expectedResponse.preparation,
+                            ) {
+                                "Replacement cancellation error arrived outside its pending state"
+                            }
+                            check(cancelPreparedMediaReceiveGenerationLocked()) {
+                                "Native media generation rejected replacement cancellation cleanup"
+                            }
+                            clearDeferredAudioLocked()
+                            clearDeferredVideoLocked()
+                            clearPreparedReplacementLocked()
                         }
 
                         is PendingResponse.RequestIdr -> {
@@ -3537,6 +4475,34 @@ internal class StreamingQuicConnectionActor
                             )
                         }
 
+                        is PendingResponse.PrepareReplacement -> {
+                            StreamingConnectionEvent.SessionReplacementPrepareRequestFailed(
+                                transport.generation,
+                                expectedResponse.request.successor,
+                                envelope.correlationId,
+                                status,
+                            )
+                        }
+
+                        is PendingResponse.CommitReplacement -> {
+                            StreamingConnectionEvent.SessionReplacementCommitRequestFailed(
+                                transport.generation,
+                                expectedResponse.preparation,
+                                expectedResponse.request,
+                                envelope.correlationId,
+                                status,
+                            )
+                        }
+
+                        is PendingResponse.CancelReplacement -> {
+                            StreamingConnectionEvent.SessionReplacementCancelRequestFailed(
+                                transport.generation,
+                                expectedResponse.preparation,
+                                envelope.correlationId,
+                                status,
+                            )
+                        }
+
                         is PendingResponse.RequestIdr -> {
                             StreamingConnectionEvent.RequestIdrRequestFailed(
                                 transport.generation,
@@ -3593,6 +4559,62 @@ internal class StreamingQuicConnectionActor
                 return
             }
 
+            if (expectedResponse is PendingResponse.PrepareReplacement) {
+                val response = controlCodec.decodePrepareSessionReplacementResponse(frame)
+                check(
+                    response.correlationId == envelope.correlationId &&
+                        response.successor.correlationId == envelope.correlationId,
+                ) {
+                    "Replacement preparation decoders disagree about correlation"
+                }
+                val predecessor =
+                    checkNotNull(acceptedStartSession) {
+                        "Replacement preparation lost its active predecessor"
+                    }
+                check(
+                    expectedResponse.request.matchesPredecessor(predecessor) &&
+                        expectedResponse.request.successor.accepts(response.successor) &&
+                        hasFreshReplacementIdentities(predecessor, response),
+                ) {
+                    "Replacement preparation violates its originating transaction"
+                }
+                val prepared =
+                    PreparedReplacement(
+                        expectedResponse.request.successor,
+                        response,
+                        monotonicNanos(),
+                        TimeUnit.MILLISECONDS.toNanos(response.commitLifetimeMillis),
+                    )
+                synchronized(terminalPublicationLock) {
+                    check(
+                        replacementState == ReplacementState.PREPARE_PENDING &&
+                            preparedReplacement == null,
+                    ) {
+                        "Replacement preparation success arrived outside its pending state"
+                    }
+                    check(
+                        pendingResponses.remove(envelope.correlationId) === expectedResponse,
+                    ) {
+                        "Replacement preparation correlation ownership changed"
+                    }
+                    preparedReplacement = prepared
+                    replacementState = ReplacementState.PREPARED
+                    rearmReplacementDeadlineLocked(prepared)
+                }
+                check(
+                    publishIfOpen(
+                        StreamingConnectionEvent.SessionReplacementPrepared(
+                            transport.generation,
+                            prepared.request,
+                            response,
+                        ),
+                    ),
+                ) {
+                    "Replacement preparation success lost its open actor"
+                }
+                return
+            }
+
             if (expectedResponse is PendingResponse.SessionReady) {
                 check(envelope.payloadLength == 0) {
                     "SESSION_READY success payload must be empty"
@@ -3644,6 +4666,155 @@ internal class StreamingQuicConnectionActor
                     !publishDeferredVideoAccessUnits()
                 ) {
                     fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+                }
+                return
+            }
+
+            if (expectedResponse is PendingResponse.CommitReplacement) {
+                check(envelope.payloadLength == 0) {
+                    "Replacement commit success payload must be empty"
+                }
+                val inputNegotiated =
+                    isCapabilityNegotiated(
+                        StreamingAdmissionResponse.CAPABILITY_REALTIME_INPUT_DATAGRAM,
+                    ) &&
+                        binding.observedAcl and
+                        HostSecurityBinding.ACL_PERMISSION_SEND_INPUT != 0L
+                var successorRecoveryRequired = false
+                val committedEvent =
+                    synchronized(terminalPublicationLock) {
+                        val prepared =
+                            checkNotNull(preparedReplacement) {
+                                "Replacement commit success lost its transaction"
+                            }
+                        check(
+                            replacementState == ReplacementState.COMMIT_PENDING &&
+                                prepared.response === expectedResponse.preparation &&
+                                acceptedStartSession === expectedResponse.predecessor &&
+                                preparedSessionReadyRequest?.hasSameWireSelection(
+                                    expectedResponse.request,
+                                ) == true &&
+                                preparedMediaReceiveGenerationInstalled,
+                        ) {
+                            "Replacement commit success arrived outside its pending state"
+                        }
+                        check(
+                            pendingResponses.remove(envelope.correlationId) === expectedResponse,
+                        ) {
+                            "Replacement commit correlation ownership changed"
+                        }
+                        check(
+                            transport.promotePreparedMediaReceiveGeneration(
+                                expectedResponse.request.sessionWireId,
+                            ),
+                        ) {
+                            "Native media generation rejected irreversible replacement promotion"
+                        }
+                        val inputTransition =
+                            if (inputNegotiated) {
+                                transport.replaceDirectInputSender(
+                                    expectedResponse.predecessor.sessionWireId,
+                                    DirectInputSendConfig(
+                                        expectedResponse.request.sessionWireId,
+                                        realtimeInputEnabled = true,
+                                    ),
+                                )
+                            } else {
+                                DirectInputSenderTransition.READY
+                            }
+                        check(inputTransition != DirectInputSenderTransition.REJECTED) {
+                            "Native input generation rejected irreversible replacement promotion"
+                        }
+
+                        rememberRetiredSessionWireIdLocked(
+                            expectedResponse.predecessor.sessionWireId,
+                        )
+                        acceptedStartSession = expectedResponse.preparation.successor
+                        configuredSessionReadyRequest = expectedResponse.request
+                        activeMaximumVideoAccessUnitBytes =
+                            expectedResponse.request.maximumVideoAccessUnitBytes
+                        activeVideoPipelineBytes = preparedVideoPipelineBytes
+                        preparedVideoPipelineBytes = 0
+                        preparedMediaReceiveGenerationInstalled = false
+                        directInputSenderReady =
+                            inputNegotiated &&
+                            inputTransition == DirectInputSenderTransition.READY
+                        nextInputSequence = FIRST_INPUT_SEQUENCE
+                        videoRecoveryState = VideoRecoveryState.IDLE
+                        videoRecoveryCorrelationId = null
+                        videoRecoveryReissueRequested = false
+                        successorRecoveryRequired = preparedVideoRecoveryRequired
+                        preparedVideoRecoveryRequired = false
+                        preparedReplacement = null
+                        preparedSessionReadyRequest = null
+                        replacementState =
+                            if (inputNegotiated &&
+                                inputTransition == DirectInputSenderTransition.RETIRING
+                            ) {
+                                ReplacementState.COMMITTED_INPUT_RETIRING
+                            } else {
+                                ReplacementState.IDLE
+                            }
+                        restoreActiveMediaBudgetsLocked()
+                        StreamingConnectionEvent.SessionReplacementCommitted(
+                            transport.generation,
+                            expectedResponse.predecessor,
+                            expectedResponse.preparation,
+                            expectedResponse.request,
+                            envelope.correlationId,
+                            directInputSenderReady,
+                        )
+                    }
+                check(publishIfOpen(committedEvent)) {
+                    "Replacement commit success lost its open actor"
+                }
+                if (!publishDeferredAudioPcmBlocks() ||
+                    !publishDeferredVideoAccessUnits()
+                ) {
+                    fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+                    return
+                }
+                if (successorRecoveryRequired && requestFreshIdr() == null) {
+                    fail(StreamingConnectionFailure.MEDIA_PIPELINE_OVERFLOW, null)
+                }
+                return
+            }
+
+            if (expectedResponse is PendingResponse.CancelReplacement) {
+                check(envelope.payloadLength == 0) {
+                    "Replacement cancellation success payload must be empty"
+                }
+                val cancelledEvent =
+                    synchronized(terminalPublicationLock) {
+                        val prepared =
+                            checkNotNull(preparedReplacement) {
+                                "Replacement cancellation success lost its transaction"
+                            }
+                        check(
+                            replacementState == ReplacementState.CANCEL_PENDING &&
+                                prepared.response === expectedResponse.preparation,
+                        ) {
+                            "Replacement cancellation success arrived outside its pending state"
+                        }
+                        check(
+                            pendingResponses.remove(envelope.correlationId) === expectedResponse,
+                        ) {
+                            "Replacement cancellation correlation ownership changed"
+                        }
+                        check(cancelPreparedMediaReceiveGenerationLocked()) {
+                            "Native media generation rejected replacement cancellation"
+                        }
+                        clearDeferredAudioLocked()
+                        clearDeferredVideoLocked()
+                        clearPreparedReplacementLocked()
+                        StreamingConnectionEvent.SessionReplacementCancelled(
+                            transport.generation,
+                            expectedResponse.preparation,
+                            envelope.correlationId,
+                        )
+                    }
+                check(publishIfOpen(cancelledEvent)) {
+                    "Replacement cancellation success lost its open actor"
                 }
                 return
             }
@@ -3992,6 +5163,8 @@ internal class StreamingQuicConnectionActor
             var rejected = false
             var shouldClose = false
             var submissionFailure: Throwable? = null
+            var localReplacementFailure:
+                StreamingConnectionEvent.SessionReplacementFailedLocally? = null
             synchronized(terminalPublicationLock) {
                 val pending = outboundSends[tag]
                 if (pending == null) {
@@ -4043,12 +5216,44 @@ internal class StreamingQuicConnectionActor
                         }
                     } else {
                         discardOutboundLocked(tag)
-                        rejected = true
+                        val replacementOwner = pending.expectedResponse
+                        if (submissionFailure == null &&
+                            (
+                                replacementOwner is PendingResponse.PrepareReplacement ||
+                                    replacementOwner is PendingResponse.CommitReplacement ||
+                                    replacementOwner is PendingResponse.CancelReplacement
+                            )
+                        ) {
+                            try {
+                                localReplacementFailure =
+                                    rollbackRejectedReplacementSubmissionLocked(
+                                        replacementOwner,
+                                        requireNotNull(pending.correlationId),
+                                        if (!receiverAccepted &&
+                                            replacementOwner is
+                                                PendingResponse.CommitReplacement
+                                        ) {
+                                            SessionReplacementLocalFailureReason.MEDIA_RECEIVER_REJECTED
+                                        } else {
+                                            SessionReplacementLocalFailureReason.CONTROL_SEND_REJECTED
+                                        },
+                                    )
+                            } catch (failure: Throwable) {
+                                submissionFailure = failure
+                                rejected = true
+                            }
+                        } else {
+                            rejected = true
+                        }
                     }
                 }
             }
             if (shouldClose) {
                 closeOnActor()
+            } else if (localReplacementFailure != null) {
+                check(publishIfOpen(requireNotNull(localReplacementFailure))) {
+                    "Local replacement rejection lost its open actor"
+                }
             } else if ((rejected || submissionFailure != null) &&
                 state != State.FAILED &&
                 state != State.CLOSED
@@ -4076,6 +5281,84 @@ internal class StreamingQuicConnectionActor
         }
 
         /**
+         * Roll back one normal pre-commit native rejection without interrupting the predecessor.
+         *
+         * @param response Exact replacement response owner removed from the send ledger.
+         * @param correlationId Reserved correlation whose frame was not accepted by native Control.
+         * @param reason Stable local rejection boundary.
+         * @return Client-visible nonterminal replacement failure.
+         */
+        private fun rollbackRejectedReplacementSubmissionLocked(
+            response: PendingResponse,
+            correlationId: Long,
+            reason: SessionReplacementLocalFailureReason,
+        ): StreamingConnectionEvent.SessionReplacementFailedLocally {
+            val stage: SessionReplacementStage
+            val request: StartSessionRequest
+            when (response) {
+                is PendingResponse.PrepareReplacement -> {
+                    check(
+                        replacementState == ReplacementState.PREPARE_PENDING &&
+                            preparedReplacement == null,
+                    ) {
+                        "Rejected replacement preparation lost its pending state"
+                    }
+                    stage = SessionReplacementStage.PREPARE
+                    request = response.request.successor
+                    replacementState = ReplacementState.IDLE
+                }
+
+                is PendingResponse.CommitReplacement -> {
+                    val prepared =
+                        checkNotNull(preparedReplacement) {
+                            "Rejected replacement commit lost its prepared transaction"
+                        }
+                    check(
+                        replacementState == ReplacementState.COMMIT_PENDING &&
+                            prepared.response === response.preparation,
+                    ) {
+                        "Rejected replacement commit lost its pending state"
+                    }
+                    check(cancelPreparedMediaReceiveGenerationLocked()) {
+                        "Native media generation rejected local commit rollback"
+                    }
+                    stage = SessionReplacementStage.COMMIT
+                    request = prepared.request
+                    replacementState = ReplacementState.PREPARED
+                    rearmReplacementDeadlineLocked(prepared)
+                }
+
+                is PendingResponse.CancelReplacement -> {
+                    val prepared =
+                        checkNotNull(preparedReplacement) {
+                            "Rejected replacement cancellation lost its prepared transaction"
+                        }
+                    check(
+                        replacementState == ReplacementState.CANCEL_PENDING &&
+                            prepared.response === response.preparation,
+                    ) {
+                        "Rejected replacement cancellation lost its pending state"
+                    }
+                    stage = SessionReplacementStage.CANCEL
+                    request = prepared.request
+                    replacementState = ReplacementState.PREPARED
+                    rearmReplacementDeadlineLocked(prepared)
+                }
+
+                else -> {
+                    error("Only replacement response owners may roll back locally")
+                }
+            }
+            return StreamingConnectionEvent.SessionReplacementFailedLocally(
+                transport.generation,
+                stage,
+                request,
+                correlationId,
+                reason,
+            )
+        }
+
+        /**
          * Install the exact negotiated media receive contexts before the first SESSION_READY write.
          *
          * <p>A legal retry may use a new immutable request object, but every wire-selected identifier
@@ -4085,8 +5368,28 @@ internal class StreamingQuicConnectionActor
          * @param pending Actor-owned outbound write.
          * @return Whether no receiver was needed or the exact receiver is active.
          */
-        private fun configureMediaReceiversIfRequiredLocked(pending: PendingOutboundSend): Boolean {
-            val ready = pending.expectedResponse as? PendingResponse.SessionReady ?: return true
+        private fun configureMediaReceiversIfRequiredLocked(pending: PendingOutboundSend): Boolean =
+            when (val response = pending.expectedResponse) {
+                is PendingResponse.SessionReady -> {
+                    configureInitialMediaReceiversLocked(response)
+                }
+
+                is PendingResponse.CommitReplacement -> {
+                    configurePreparedMediaReceiversLocked(response)
+                }
+
+                else -> {
+                    true
+                }
+            }
+
+        /**
+         * Install the first active receive generation before initial SESSION_READY submission.
+         *
+         * @param ready Exact readiness response owner.
+         * @return Whether the same selection was already installed or native accepted it.
+         */
+        private fun configureInitialMediaReceiversLocked(ready: PendingResponse.SessionReady): Boolean {
             val alreadyConfigured = configuredSessionReadyRequest
             if (alreadyConfigured != null) {
                 return alreadyConfigured.hasSameWireSelection(ready.request)
@@ -4099,16 +5402,118 @@ internal class StreamingQuicConnectionActor
             ) {
                 return false
             }
+            val config = createMediaReceiveGenerationConfig(proposal, ready.request)
+            val maximumPipelineBytes =
+                VideoReceiveLimits.requiredPipelineBytes(
+                    ready.request.maximumVideoAccessUnitBytes,
+                )
+            activeMaximumVideoAccessUnitBytes = ready.request.maximumVideoAccessUnitBytes
+            activeVideoPipelineBytes = maximumPipelineBytes
+            maximumAcceptedVideoAccessUnitBytes.set(
+                ready.request.maximumVideoAccessUnitBytes.toLong(),
+            )
+            maximumPendingOwnedVideoBytes.set(maximumPipelineBytes.toLong())
+            maximumPendingOwnedAudioBytes.set(
+                if (config.audio == null) {
+                    0L
+                } else {
+                    OpusAudioReceiveLimits.PIPELINE_BYTES.toLong()
+                },
+            )
+            maximumDeferredVideoBytes = maximumPipelineBytes
+            if (!transport.installInitialMediaReceiveGeneration(config)) {
+                activeMaximumVideoAccessUnitBytes = 0
+                activeVideoPipelineBytes = 0
+                maximumAcceptedVideoAccessUnitBytes.set(0)
+                maximumPendingOwnedVideoBytes.set(0)
+                maximumPendingOwnedAudioBytes.set(0)
+                maximumDeferredVideoBytes = 0
+                return false
+            }
+            configuredSessionReadyRequest = ready.request
+            return true
+        }
+
+        /**
+         * Install one dormant successor generation before replacement commit submission.
+         *
+         * @param commit Exact commit response owner and successor selection.
+         * @return Whether native atomically retained the prepared generation.
+         */
+        private fun configurePreparedMediaReceiversLocked(commit: PendingResponse.CommitReplacement): Boolean {
+            val prepared = preparedReplacement ?: return false
+            if (preparedMediaReceiveGenerationInstalled) {
+                return prepared.response === commit.preparation &&
+                    preparedSessionReadyRequest?.hasSameWireSelection(commit.request) == true
+            }
+            if (replacementState != ReplacementState.COMMIT_PENDING ||
+                prepared.response !== commit.preparation ||
+                acceptedStartSession !== commit.predecessor ||
+                preparedSessionReadyRequest?.hasSameWireSelection(commit.request) != true ||
+                !commit.request.matches(commit.preparation.successor) ||
+                commit.preparation.successor.video.codec != QuicVideoCodec.H264
+            ) {
+                return false
+            }
+            val config =
+                createMediaReceiveGenerationConfig(
+                    commit.preparation.successor,
+                    commit.request,
+                )
+            val successorPipelineBytes =
+                VideoReceiveLimits.requiredPipelineBytes(
+                    commit.request.maximumVideoAccessUnitBytes,
+                )
+            preparedVideoPipelineBytes = successorPipelineBytes
+            maximumAcceptedVideoAccessUnitBytes.set(
+                maxOf(
+                    activeMaximumVideoAccessUnitBytes,
+                    commit.request.maximumVideoAccessUnitBytes,
+                ).toLong(),
+            )
+            maximumPendingOwnedVideoBytes.set(
+                activeVideoPipelineBytes.toLong() + successorPipelineBytes.toLong(),
+            )
+            maximumPendingOwnedAudioBytes.set(
+                if (config.audio == null) {
+                    0L
+                } else {
+                    OpusAudioReceiveLimits.PIPELINE_BYTES.toLong() * 2L
+                },
+            )
+            maximumDeferredVideoBytes = successorPipelineBytes
+            if (!transport.prepareMediaReceiveGeneration(config)) {
+                preparedVideoPipelineBytes = 0
+                restoreActiveMediaBudgetsLocked()
+                return false
+            }
+            preparedMediaReceiveGenerationInstalled = true
+            return true
+        }
+
+        /**
+         * Build one exact atomic Video and optional Audio receive-generation configuration.
+         *
+         * @param proposal Host-accepted H.264 proposal for this generation.
+         * @param ready Client-selected packet and complete-access-unit limits.
+         * @return Immutable generation configuration for the native boundary.
+         */
+        private fun createMediaReceiveGenerationConfig(
+            proposal: StartSessionResponse,
+            ready: SessionReadyRequest,
+        ): MediaReceiveGenerationConfig {
+            require(proposal.video.codec == QuicVideoCodec.H264 && ready.matches(proposal)) {
+                "Media receive generation requires its exact accepted H.264 proposal"
+            }
             val videoConfig =
                 H264VideoReceiveConfig(
-                    sessionWireId = ready.request.sessionWireId,
-                    mediaEpoch = ready.request.mediaEpoch,
-                    completeDatagram = ready.request.completeDatagram,
-                    videoShard = ready.request.videoShard,
+                    sessionWireId = ready.sessionWireId,
+                    mediaEpoch = ready.mediaEpoch,
+                    completeDatagram = ready.completeDatagram,
+                    videoShard = ready.videoShard,
                     codecConfigurationGeneration =
                         proposal.video.codecConfigurationGeneration,
-                    maximumVideoAccessUnitBytes =
-                        ready.request.maximumVideoAccessUnitBytes,
+                    maximumVideoAccessUnitBytes = ready.maximumVideoAccessUnitBytes,
                 )
             val audioConfig =
                 if (
@@ -4117,30 +5522,13 @@ internal class StreamingQuicConnectionActor
                     )
                 ) {
                     OpusAudioReceiveConfig(
-                        ready.request.sessionWireId,
-                        ready.request.completeDatagram,
+                        ready.sessionWireId,
+                        ready.completeDatagram,
                     )
                 } else {
                     null
                 }
-            val config = MediaReceiveGenerationConfig(videoConfig, audioConfig)
-            val maximumPipelineBytes =
-                VideoReceiveLimits.requiredPipelineBytes(
-                    ready.request.maximumVideoAccessUnitBytes,
-                )
-            maximumAcceptedVideoAccessUnitBytes.set(
-                ready.request.maximumVideoAccessUnitBytes.toLong(),
-            )
-            maximumPendingOwnedVideoBytes.set(maximumPipelineBytes.toLong())
-            maximumDeferredVideoBytes = maximumPipelineBytes
-            if (!transport.installInitialMediaReceiveGeneration(config)) {
-                maximumAcceptedVideoAccessUnitBytes.set(0)
-                maximumPendingOwnedVideoBytes.set(0)
-                maximumDeferredVideoBytes = 0
-                return false
-            }
-            configuredSessionReadyRequest = ready.request
-            return true
+            return MediaReceiveGenerationConfig(videoConfig, audioConfig)
         }
 
         /**
@@ -4187,12 +5575,25 @@ internal class StreamingQuicConnectionActor
             negotiatedMaximumControlPayload = 0
             clearDeferredAudioLocked()
             clearDeferredVideoLocked()
+            cancelReplacementDeadlineLocked()
+            preparedReplacement = null
+            preparedSessionReadyRequest = null
+            preparedMediaReceiveGenerationInstalled = false
+            preparedVideoRecoveryRequired = false
+            replacementState = ReplacementState.IDLE
+            retiredSessionWireIds.clear()
             configuredSessionReadyRequest = null
+            activeMaximumVideoAccessUnitBytes = 0
+            activeVideoPipelineBytes = 0
+            preparedVideoPipelineBytes = 0
             maximumAcceptedVideoAccessUnitBytes.set(0)
             maximumPendingOwnedVideoBytes.set(0)
+            maximumPendingOwnedAudioBytes.set(0)
             maximumDeferredVideoBytes = 0
             acceptedStartSession = null
             directSessionState = DirectSessionState.IDLE
+            directInputSenderReady = false
+            nextInputSequence = FIRST_INPUT_SEQUENCE
             videoRecoveryState = VideoRecoveryState.IDLE
             videoRecoveryCorrelationId = null
             videoRecoveryReissueRequested = false
@@ -4757,6 +6158,7 @@ internal class StreamingQuicConnectionActor
             const val MAX_PENDING_HOST_PINGS = 8
             const val MAX_PENDING_OUTBOUND_BYTES = 256 * 1024
             const val MAXIMUM_DEFERRED_VIDEO_EVENTS = 4
+            const val MAXIMUM_RETIRED_SESSION_WIRE_IDS = 4
             const val CONTROL_MESSAGE_ENVELOPE_BYTES = 24
             const val CONTROL_TLV_HEADER_BYTES = 8
             const val PING_TOKEN_FIELD_ID = 1

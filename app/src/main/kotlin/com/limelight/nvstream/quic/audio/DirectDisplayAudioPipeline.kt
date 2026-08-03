@@ -81,6 +81,23 @@ enum class DirectDisplayAudioSubmitResult {
 }
 
 /**
+ * Outcome of discarding predecessor audio and reserving a fresh playback timeline.
+ */
+enum class DirectDisplayAudioReplacementResult {
+    /** Waiting predecessor PCM was cleared and the next successor block will reanchor playback. */
+    RESET,
+
+    /** Playback initialization has not been requested. */
+    NOT_STARTED,
+
+    /** Playback has already failed terminally. */
+    PLAYBACK_FAILED,
+
+    /** The renderer was already closed. */
+    CLOSED,
+}
+
+/**
  * Stable terminal direct-display audio failure categories.
  */
 enum class DirectDisplayAudioFailureReason {
@@ -151,6 +168,16 @@ interface DirectDisplayAudioSink : Closeable {
         pcm: ShortArray,
         firstPcmSampleIndex: Long,
     ): DirectDisplayAudioSubmitResult
+
+    /**
+     * Discard waiting predecessor PCM and force a platform reanchor before successor playback.
+     *
+     * <p>An in-progress AudioTrack write remains solely worker-owned until it returns. The next
+     * successor block then pauses, flushes, and resumes the platform buffer before being written.
+     *
+     * @return Exact timeline-reset outcome.
+     */
+    fun resetForSessionReplacement(): DirectDisplayAudioReplacementResult
 
     /** Return whether worker shutdown and AudioTrack release have completed. */
     val isShutdownComplete: Boolean
@@ -249,9 +276,18 @@ internal class DirectDisplayAudioPipeline(
     override fun start(): DirectDisplayAudioStartResult =
         synchronized(lock) {
             when {
-                closed -> DirectDisplayAudioStartResult.CLOSED
-                terminalFailure != null -> DirectDisplayAudioStartResult.PLAYBACK_FAILED
-                startRequested -> DirectDisplayAudioStartResult.UNCHANGED
+                closed -> {
+                    DirectDisplayAudioStartResult.CLOSED
+                }
+
+                terminalFailure != null -> {
+                    DirectDisplayAudioStartResult.PLAYBACK_FAILED
+                }
+
+                startRequested -> {
+                    DirectDisplayAudioStartResult.UNCHANGED
+                }
+
                 else -> {
                     startRequested = true
                     lock.notifyAll()
@@ -267,15 +303,26 @@ internal class DirectDisplayAudioPipeline(
         val result =
             synchronized(lock) {
                 when {
-                    closed -> DirectDisplayAudioSubmitResult.CLOSED
-                    terminalFailure != null -> DirectDisplayAudioSubmitResult.PLAYBACK_FAILED
-                    !startRequested -> DirectDisplayAudioSubmitResult.NOT_STARTED
+                    closed -> {
+                        DirectDisplayAudioSubmitResult.CLOSED
+                    }
+
+                    terminalFailure != null -> {
+                        DirectDisplayAudioSubmitResult.PLAYBACK_FAILED
+                    }
+
+                    !startRequested -> {
+                        DirectDisplayAudioSubmitResult.NOT_STARTED
+                    }
+
                     pcm.size != DirectDisplayAudioProfile.SAMPLES_PER_BLOCK ||
                         !isValidPcmSampleIndex(firstPcmSampleIndex) -> {
                         DirectDisplayAudioSubmitResult.INVALID_BLOCK
                     }
 
-                    else -> admitBlockLocked(OwnedPcmBlock(pcm, firstPcmSampleIndex))
+                    else -> {
+                        admitBlockLocked(OwnedPcmBlock(pcm, firstPcmSampleIndex))
+                    }
                 }
             }
         if (
@@ -286,6 +333,30 @@ internal class DirectDisplayAudioPipeline(
         }
         return result
     }
+
+    override fun resetForSessionReplacement(): DirectDisplayAudioReplacementResult =
+        synchronized(lock) {
+            when {
+                closed -> {
+                    DirectDisplayAudioReplacementResult.CLOSED
+                }
+
+                terminalFailure != null -> {
+                    DirectDisplayAudioReplacementResult.PLAYBACK_FAILED
+                }
+
+                !startRequested -> {
+                    DirectDisplayAudioReplacementResult.NOT_STARTED
+                }
+
+                else -> {
+                    discardQueuedLocked()
+                    reanchorBeforeNextWrite = true
+                    lock.notifyAll()
+                    DirectDisplayAudioReplacementResult.RESET
+                }
+            }
+        }
 
     /**
      * Request shutdown and wait for bounded worker cleanup.

@@ -3,6 +3,7 @@ package com.limelight
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
 import com.limelight.nvstream.quic.DisplayCatalogSnapshot
 import com.limelight.nvstream.quic.PairedHostEndpoint
+import com.limelight.nvstream.quic.PrepareSessionReplacementResponse
 import com.limelight.nvstream.quic.ProtocolV1FailureStatus
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.nvstream.quic.QuicVideoChroma
@@ -12,6 +13,8 @@ import com.limelight.nvstream.quic.QuicVideoRepair
 import com.limelight.nvstream.quic.RequestIdrRequest
 import com.limelight.nvstream.quic.RequestIdrResponse
 import com.limelight.nvstream.quic.SessionReadyRequest
+import com.limelight.nvstream.quic.SessionReplacementLocalFailureReason
+import com.limelight.nvstream.quic.SessionReplacementStage
 import com.limelight.nvstream.quic.StartSessionRequest
 import com.limelight.nvstream.quic.StartSessionResponse
 import com.limelight.nvstream.quic.StreamingAdmissionResponse
@@ -24,6 +27,7 @@ import com.limelight.nvstream.quic.StreamingSessionSnapshot
 import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioProfile
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioReplacementResult
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioSink
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioStartResult
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioSubmitResult
@@ -33,6 +37,8 @@ import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderLimits
+import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementCommitResult
+import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementPrepareResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoSubmitResult
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -120,6 +126,317 @@ class DirectDisplayStreamControllerTest {
             controller.close()
         }
         assertEquals(1, handle.closeCalls.get())
+    }
+
+    @Test
+    fun committedScreenReplacementColdHandoffsMediaWithoutClosingConnection() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer()
+        val audioConsumer = FakeAudioConsumer()
+        val controller =
+            controller(
+                gateway,
+                videoConsumer = videoConsumer,
+                audioConsumer = audioConsumer,
+            )
+        val replacementDisplayId = displayId(2)
+        try {
+            val predecessor =
+                negotiateAudioThroughSessionReady(gateway, handle, controller)
+            controller.onFirstFrameReleasedToSurface(1)
+            assertEquals(DirectDisplayStreamState.STREAMING, controller.model.state)
+
+            assertTrue(controller.loadReplacementScreens())
+            assertEquals(2, handle.displayRequests.get())
+            gateway.emitCatalog(
+                DisplayCatalogSnapshot(
+                    handle.displayCorrelation,
+                    CATALOG_REVISION + 1,
+                    listOf(
+                        display(DISPLAY_ID, "Current", primary = true),
+                        display(replacementDisplayId, "Studio monitor", primary = false),
+                    ),
+                ),
+            )
+            assertEquals(
+                DirectDisplayReplacementState.CHOOSING_SCREEN,
+                controller.model.replacementState,
+            )
+            assertEquals(2, controller.model.replacementScreens.size)
+
+            assertTrue(controller.replaceScreen(replacementDisplayId))
+            val successorRequest = requireNotNull(handle.replacementStartRequest)
+            assertArrayEquals(replacementDisplayId, successorRequest.copyDisplayId())
+            assertEquals(CATALOG_REVISION + 1, successorRequest.catalogRevision)
+            val successor =
+                response(
+                    handle.replacementPrepareCorrelation,
+                    sessionSeed = 9,
+                    sessionWireId = 4,
+                    mediaEpoch = 1,
+                    codecConfigurationGeneration = 2,
+                )
+            val preparation =
+                PrepareSessionReplacementResponse(
+                    handle.replacementPrepareCorrelation,
+                    ByteArray(16).also { it[0] = 10 },
+                    successor,
+                    15_000,
+                )
+            gateway.emitReplacementPrepared(successorRequest, preparation)
+            assertEquals(1, videoConsumer.replacementPrepareCalls.get())
+            assertEquals(1, handle.replacementCommitCalls.get())
+            assertEquals(
+                DirectDisplayReplacementState.COMMITTING_SESSION,
+                controller.model.replacementState,
+            )
+            val successorReady = requireNotNull(handle.replacementReadyRequest)
+            assertTrue(successorReady.matches(successor))
+
+            gateway.emitReplacementCommitted(
+                predecessor,
+                preparation,
+                successorReady,
+                handle.replacementCommitCorrelation,
+            )
+            assertEquals(1, videoConsumer.replacementCommitCalls.get())
+            assertEquals(1, audioConsumer.replacementResetCalls.get())
+            assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
+            assertEquals("Studio monitor", controller.model.screenLabel)
+            assertTrue(controller.model.acceptedVideo === successor.video)
+            assertTrue(controller.model.sessionReady === successorReady)
+            assertEquals(0, handle.closeCalls.get())
+
+            controller.onVideoConfigurationReady(successor.video)
+            gateway.emitVideoAccessUnit(
+                byteArrayOf(0, 0, 0, 1, 0x65),
+                frameId = 1,
+                keyFrame = true,
+                codecConfigurationGeneration = 2,
+            )
+            assertEquals(1L, videoConsumer.submittedFrameId)
+            assertEquals(2L, videoConsumer.submittedCodecConfigurationGeneration)
+            controller.onFirstFrameReleasedToSurface(1)
+            assertEquals(DirectDisplayStreamState.STREAMING, controller.model.state)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun unsupportedPreparedScreenIsCancelledWhilePredecessorKeepsStreaming() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer()
+        val controller = controller(gateway, videoConsumer = videoConsumer)
+        val replacementDisplayId = displayId(3)
+        try {
+            val predecessor = negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            controller.onFirstFrameReleasedToSurface(1)
+            videoConsumer.replacementPrepareResult =
+                DirectDisplayVideoReplacementPrepareResult.UNSUPPORTED
+
+            assertTrue(controller.loadReplacementScreens())
+            gateway.emitCatalog(
+                DisplayCatalogSnapshot(
+                    handle.displayCorrelation,
+                    CATALOG_REVISION + 1,
+                    listOf(display(replacementDisplayId, "Unsupported", primary = false)),
+                ),
+            )
+            assertTrue(controller.replaceScreen(replacementDisplayId))
+            val successorRequest = requireNotNull(handle.replacementStartRequest)
+            val successor =
+                response(
+                    handle.replacementPrepareCorrelation,
+                    sessionSeed = 11,
+                    sessionWireId = 5,
+                    mediaEpoch = 1,
+                    codecConfigurationGeneration = 2,
+                )
+            val preparation =
+                PrepareSessionReplacementResponse(
+                    handle.replacementPrepareCorrelation,
+                    ByteArray(16).also { it[0] = 12 },
+                    successor,
+                    15_000,
+                )
+            gateway.emitReplacementPrepared(successorRequest, preparation)
+            assertEquals(1, handle.replacementCancelCalls.get())
+            assertEquals(
+                DirectDisplayReplacementState.CANCELLING_SESSION,
+                controller.model.replacementState,
+            )
+
+            gateway.emitReplacementCancelled(
+                preparation,
+                handle.replacementCancelCorrelation,
+            )
+            assertEquals(DirectDisplayStreamState.STREAMING, controller.model.state)
+            assertEquals(
+                DirectDisplayReplacementFailure.VIDEO_UNSUPPORTED,
+                controller.model.replacementFailure,
+            )
+            assertTrue(controller.model.acceptedVideo === predecessor.video)
+            assertEquals(0, videoConsumer.replacementCommitCalls.get())
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun inlineLocalCommitFailureCancelsPreparedSuccessorBeforeReturningToIdle() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer()
+        val controller = controller(gateway, videoConsumer = videoConsumer)
+        try {
+            val predecessor = negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            controller.onFirstFrameReleasedToSurface(1)
+            handle.onReplacementCommitRequest = {
+                gateway.emitReplacementFailedLocally(
+                    SessionReplacementStage.COMMIT,
+                    requireNotNull(handle.replacementStartRequest),
+                    handle.replacementCommitCorrelation,
+                    SessionReplacementLocalFailureReason.MEDIA_RECEIVER_REJECTED,
+                )
+            }
+
+            val preparation =
+                prepareReplacementSuccessor(
+                    gateway,
+                    handle,
+                    controller,
+                    displayId(4),
+                )
+
+            assertEquals(1, handle.replacementCancelCalls.get())
+            assertEquals(
+                DirectDisplayReplacementState.CANCELLING_SESSION,
+                controller.model.replacementState,
+            )
+            assertEquals(0, videoConsumer.replacementCancelCalls.get())
+            assertTrue(controller.model.acceptedVideo === predecessor.video)
+
+            gateway.emitReplacementCancelled(
+                preparation,
+                handle.replacementCancelCorrelation,
+            )
+            assertEquals(DirectDisplayReplacementState.IDLE, controller.model.replacementState)
+            assertEquals(
+                DirectDisplayReplacementFailure.LOCAL_TRANSACTION_REJECTED,
+                controller.model.replacementFailure,
+            )
+            assertEquals(1, videoConsumer.replacementCancelCalls.get())
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun localCancelFailureRetainsOwnershipUntilActorExpiry() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer()
+        val controller = controller(gateway, videoConsumer = videoConsumer)
+        try {
+            val predecessor = negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            controller.onFirstFrameReleasedToSurface(1)
+            handle.onReplacementCommitRequest = {
+                gateway.emitReplacementFailedLocally(
+                    SessionReplacementStage.COMMIT,
+                    requireNotNull(handle.replacementStartRequest),
+                    handle.replacementCommitCorrelation,
+                    SessionReplacementLocalFailureReason.CONTROL_SEND_REJECTED,
+                )
+            }
+            handle.onReplacementCancelRequest = {
+                gateway.emitReplacementFailedLocally(
+                    SessionReplacementStage.CANCEL,
+                    requireNotNull(handle.replacementStartRequest),
+                    handle.replacementCancelCorrelation,
+                    SessionReplacementLocalFailureReason.CONTROL_SEND_REJECTED,
+                )
+            }
+
+            val preparation =
+                prepareReplacementSuccessor(
+                    gateway,
+                    handle,
+                    controller,
+                    displayId(5),
+                )
+
+            assertEquals(
+                DirectDisplayReplacementState.CANCELLING_SESSION,
+                controller.model.replacementState,
+            )
+            assertEquals(0, videoConsumer.replacementCancelCalls.get())
+            assertTrue(controller.model.acceptedVideo === predecessor.video)
+
+            gateway.emitReplacementExpired(
+                requireNotNull(handle.replacementStartRequest),
+                preparation,
+            )
+            assertEquals(DirectDisplayReplacementState.IDLE, controller.model.replacementState)
+            assertEquals(
+                DirectDisplayReplacementFailure.LOCAL_TRANSACTION_REJECTED,
+                controller.model.replacementFailure,
+            )
+            assertEquals(1, videoConsumer.replacementCancelCalls.get())
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun conflictingCommitRejectionNeedsNoRedundantCancellation() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val videoConsumer = FakeVideoConsumer()
+        val controller = controller(gateway, videoConsumer = videoConsumer)
+        try {
+            val predecessor = negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            controller.onFirstFrameReleasedToSurface(1)
+            val preparation =
+                prepareReplacementSuccessor(
+                    gateway,
+                    handle,
+                    controller,
+                    displayId(6),
+                )
+
+            gateway.emitReplacementCommitFailed(
+                preparation,
+                requireNotNull(handle.replacementReadyRequest),
+                handle.replacementCommitCorrelation,
+                ProtocolV1FailureStatus.CONFLICT,
+            )
+
+            assertEquals(DirectDisplayReplacementState.IDLE, controller.model.replacementState)
+            assertEquals(
+                DirectDisplayReplacementFailure.COMMIT_REJECTED,
+                controller.model.replacementFailure,
+            )
+            assertEquals(
+                ProtocolV1FailureStatus.CONFLICT,
+                controller.model.replacementProtocolStatus,
+            )
+            assertEquals(0, handle.replacementCancelCalls.get())
+            assertEquals(1, videoConsumer.replacementCancelCalls.get())
+            assertTrue(controller.model.acceptedVideo === predecessor.video)
+            assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
     }
 
     /**
@@ -1499,13 +1816,55 @@ class DirectDisplayStreamControllerTest {
     }
 
     /**
+     * Prepare one fresh explicit successor through the point where commit is submitted.
+     *
+     * @param gateway Fake event source.
+     * @param handle Recording handle.
+     * @param controller Already-streaming controller.
+     * @param replacementDisplayId Fresh opaque Display ID.
+     * @return Exact prepared Host transaction.
+     */
+    private fun prepareReplacementSuccessor(
+        gateway: FakeGateway,
+        handle: FakeHandle,
+        controller: DirectDisplayStreamController,
+        replacementDisplayId: ByteArray,
+    ): PrepareSessionReplacementResponse {
+        assertTrue(controller.loadReplacementScreens())
+        gateway.emitCatalog(
+            DisplayCatalogSnapshot(
+                handle.displayCorrelation,
+                CATALOG_REVISION + 1,
+                listOf(display(replacementDisplayId, "Replacement", primary = false)),
+            ),
+        )
+        assertTrue(controller.replaceScreen(replacementDisplayId))
+        val request = requireNotNull(handle.replacementStartRequest)
+        val successor =
+            response(
+                handle.replacementPrepareCorrelation,
+                sessionSeed = replacementDisplayId[0].toInt() + 20,
+                sessionWireId = replacementDisplayId[0].toLong() + 20,
+                codecConfigurationGeneration = 2,
+            )
+        val preparation =
+            PrepareSessionReplacementResponse(
+                handle.replacementPrepareCorrelation,
+                ByteArray(16).also { it[0] = (replacementDisplayId[0] + 40).toByte() },
+                successor,
+                15_000,
+            )
+        gateway.emitReplacementPrepared(request, preparation)
+        return preparation
+    }
+
+    /**
      * Build one exact fixed-profile PCM block.
      *
      * @param value Sample value repeated through the block.
      * @return Independently owned interleaved stereo PCM values.
      */
-    private fun audioPcm(value: Int): ShortArray =
-        ShortArray(DirectDisplayAudioProfile.SAMPLES_PER_BLOCK) { value.toShort() }
+    private fun audioPcm(value: Int): ShortArray = ShortArray(DirectDisplayAudioProfile.SAMPLES_PER_BLOCK) { value.toShort() }
 
     /**
      * Construct one canonical touch update for controller-routing tests.
@@ -1723,6 +2082,110 @@ class DirectDisplayStreamControllerTest {
             )
         }
 
+        /** Emit successful dormant successor preparation. */
+        fun emitReplacementPrepared(
+            request: StartSessionRequest,
+            response: PrepareSessionReplacementResponse,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.SessionReplacementPrepared(
+                    HOST_ID_TEXT,
+                    GENERATION,
+                    request,
+                    response,
+                ),
+            )
+        }
+
+        /** Emit successful irreversible successor commit. */
+        fun emitReplacementCommitted(
+            predecessor: StartSessionResponse,
+            preparation: PrepareSessionReplacementResponse,
+            request: SessionReadyRequest,
+            correlationId: Long,
+            directInputReady: Boolean = false,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.SessionReplacementCommitted(
+                    HOST_ID_TEXT,
+                    GENERATION,
+                    predecessor,
+                    preparation,
+                    request,
+                    correlationId,
+                    directInputReady,
+                ),
+            )
+        }
+
+        /** Emit successful predecessor-preserving replacement cancellation. */
+        fun emitReplacementCancelled(
+            preparation: PrepareSessionReplacementResponse,
+            correlationId: Long,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.SessionReplacementCancelled(
+                    HOST_ID_TEXT,
+                    GENERATION,
+                    preparation,
+                    correlationId,
+                ),
+            )
+        }
+
+        /** Emit one Host commit rejection for the current prepared successor. */
+        fun emitReplacementCommitFailed(
+            preparation: PrepareSessionReplacementResponse,
+            request: SessionReadyRequest,
+            correlationId: Long,
+            status: ProtocolV1FailureStatus,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.SessionReplacementCommitRequestFailed(
+                    HOST_ID_TEXT,
+                    GENERATION,
+                    preparation,
+                    request,
+                    correlationId,
+                    status,
+                ),
+            )
+        }
+
+        /** Emit one actor-owned local replacement submission failure. */
+        fun emitReplacementFailedLocally(
+            stage: SessionReplacementStage,
+            request: StartSessionRequest,
+            correlationId: Long,
+            reason: SessionReplacementLocalFailureReason,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.SessionReplacementFailedLocally(
+                    HOST_ID_TEXT,
+                    GENERATION,
+                    stage,
+                    request,
+                    correlationId,
+                    reason,
+                ),
+            )
+        }
+
+        /** Emit actor-owned expiry of one still-prepared dormant successor. */
+        fun emitReplacementExpired(
+            request: StartSessionRequest,
+            preparation: PrepareSessionReplacementResponse,
+        ) {
+            listener?.onEvent(
+                StreamingSessionEvent.SessionReplacementExpired(
+                    HOST_ID_TEXT,
+                    GENERATION,
+                    request,
+                    preparation,
+                ),
+            )
+        }
+
         fun emitRequestIdrSucceeded(
             request: RequestIdrRequest,
             response: RequestIdrResponse,
@@ -1826,19 +2289,29 @@ class DirectDisplayStreamControllerTest {
         val displayCorrelation = 41L
         val startCorrelation = 42L
         val readyCorrelation = 43L
+        val replacementPrepareCorrelation = 45L
+        val replacementCommitCorrelation = 46L
+        val replacementCancelCorrelation = 47L
         val displayRequests = AtomicInteger()
         val startRequests = AtomicInteger()
         val readyRequests = AtomicInteger()
         val requestIdrCalls = AtomicInteger()
         val requestFreshIdrCalls = AtomicInteger()
         val confirmVideoRecoveryCalls = AtomicInteger()
+        val replacementPrepareCalls = AtomicInteger()
+        val replacementCommitCalls = AtomicInteger()
+        val replacementCancelCalls = AtomicInteger()
         val touchUpdates = ArrayList<DirectDisplayTouchUpdate>()
         val closeCalls = AtomicInteger()
         var startRequest: StartSessionRequest? = null
         var readyRequest: SessionReadyRequest? = null
+        var replacementStartRequest: StartSessionRequest? = null
+        var replacementReadyRequest: SessionReadyRequest? = null
         var onDisplayRequest: (() -> Unit)? = null
         var onStartRequest: ((StartSessionRequest) -> Unit)? = null
         var onReadyRequest: (() -> Unit)? = null
+        var onReplacementCommitRequest: (() -> Unit)? = null
+        var onReplacementCancelRequest: (() -> Unit)? = null
         var requestIdrCorrelation: Long? = 44L
         var requestFreshIdrFailure: RuntimeException? = null
         var confirmedRecoveryFrameId = 0L
@@ -1867,6 +2340,25 @@ class DirectDisplayStreamControllerTest {
             return readyCorrelation
         }
 
+        override fun prepareSessionReplacement(successor: StartSessionRequest): Long? {
+            replacementPrepareCalls.incrementAndGet()
+            replacementStartRequest = successor
+            return replacementPrepareCorrelation
+        }
+
+        override fun commitSessionReplacement(successor: SessionReadyRequest): Long? {
+            replacementCommitCalls.incrementAndGet()
+            replacementReadyRequest = successor
+            onReplacementCommitRequest?.invoke()
+            return replacementCommitCorrelation
+        }
+
+        override fun cancelSessionReplacement(): Long? {
+            replacementCancelCalls.incrementAndGet()
+            onReplacementCancelRequest?.invoke()
+            return replacementCancelCorrelation
+        }
+
         override fun requestIdr(): Long? {
             requestIdrCalls.incrementAndGet()
             return requestIdrCorrelation
@@ -1884,9 +2376,7 @@ class DirectDisplayStreamControllerTest {
             return false
         }
 
-        override fun sendDirectDisplayTouch(
-            update: DirectDisplayTouchUpdate,
-        ): DirectDisplayInputSubmitResult {
+        override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult {
             touchUpdates.add(update)
             return touchSubmitResult
         }
@@ -1920,6 +2410,7 @@ class DirectDisplayStreamControllerTest {
         val startCalls = AtomicInteger()
         val submitCalls = AtomicInteger()
         val closeCalls = AtomicInteger()
+        val replacementResetCalls = AtomicInteger()
         var onStart: (() -> Unit)? = null
         var startFailure: RuntimeException? = null
         var submitFailure: RuntimeException? = null
@@ -1949,6 +2440,11 @@ class DirectDisplayStreamControllerTest {
             return submitResult
         }
 
+        override fun resetForSessionReplacement(): DirectDisplayAudioReplacementResult =
+            DirectDisplayAudioReplacementResult.RESET.also {
+                replacementResetCalls.incrementAndGet()
+            }
+
         override val isShutdownComplete: Boolean
             get() = false
 
@@ -1975,6 +2471,13 @@ class DirectDisplayStreamControllerTest {
     ) : DirectDisplayVideoConsumer {
         val configureCalls = AtomicInteger()
         val submitCalls = AtomicInteger()
+        val replacementPrepareCalls = AtomicInteger()
+        val replacementCommitCalls = AtomicInteger()
+        val replacementCancelCalls = AtomicInteger()
+        var replacementPrepareResult =
+            DirectDisplayVideoReplacementPrepareResult.PREPARED
+        var replacementCommitResult =
+            DirectDisplayVideoReplacementCommitResult.COMMITTED
         var configuredVideo: AcceptedVideoConfiguration? = null
         var submittedAccessUnit = ByteArray(0)
         var submittedFrameId = 0L
@@ -1982,14 +2485,28 @@ class DirectDisplayStreamControllerTest {
         var submittedCodecConfigurationGeneration = 0L
         var onConfigure: ((AcceptedVideoConfiguration) -> Unit)? = null
 
-        override fun configure(
-            configuration: AcceptedVideoConfiguration,
-        ): DirectDisplayVideoConfigureResult {
+        override fun configure(configuration: AcceptedVideoConfiguration): DirectDisplayVideoConfigureResult {
             operations?.add("configure")
             configureCalls.incrementAndGet()
             configuredVideo = configuration
             onConfigure?.invoke(configuration)
             return configureResult
+        }
+
+        override fun prepareReplacement(configuration: AcceptedVideoConfiguration): DirectDisplayVideoReplacementPrepareResult {
+            replacementPrepareCalls.incrementAndGet()
+            configuredVideo = configuration
+            return replacementPrepareResult
+        }
+
+        override fun commitReplacement(): DirectDisplayVideoReplacementCommitResult {
+            replacementCommitCalls.incrementAndGet()
+            return replacementCommitResult
+        }
+
+        override fun cancelReplacement(): Boolean {
+            replacementCancelCalls.incrementAndGet()
+            return true
         }
 
         override fun submitAccessUnit(
@@ -2145,12 +2662,20 @@ class DirectDisplayStreamControllerTest {
          * @param correlationId Exact START_SESSION correlation.
          * @return Strict response.
          */
-        fun response(correlationId: Long): StartSessionResponse =
+        fun response(
+            correlationId: Long,
+            sessionSeed: Int = 8,
+            sessionWireId: Long = 3,
+            mediaEpoch: Long = 1,
+            codecConfigurationGeneration: Long = 1,
+            width: Int = 1920,
+            height: Int = 1080,
+        ): StartSessionResponse =
             StartSessionResponse(
                 correlationId,
-                ByteArray(16).also { it[0] = 8 },
-                3,
-                1,
+                ByteArray(16).also { it[0] = sessionSeed.toByte() },
+                sessionWireId,
+                mediaEpoch,
                 1_200,
                 1_024,
                 AcceptedVideoConfiguration(
@@ -2159,13 +2684,13 @@ class DirectDisplayStreamControllerTest {
                     8,
                     QuicVideoChroma.YUV420,
                     QuicVideoDynamicRange.SDR,
-                    1920,
-                    1080,
+                    width,
+                    height,
                     60,
                     1,
                     20_000,
                     0,
-                    1,
+                    codecConfigurationGeneration,
                     0,
                     0,
                 ),

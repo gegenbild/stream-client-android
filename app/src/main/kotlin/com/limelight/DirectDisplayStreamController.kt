@@ -1,6 +1,7 @@
 package com.limelight
 
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
+import com.limelight.nvstream.quic.PrepareSessionReplacementResponse
 import com.limelight.nvstream.quic.ProtocolV1FailureStatus
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.nvstream.quic.QuicVideoChroma
@@ -8,21 +9,26 @@ import com.limelight.nvstream.quic.QuicVideoCodec
 import com.limelight.nvstream.quic.QuicVideoDynamicRange
 import com.limelight.nvstream.quic.QuicVideoRepair
 import com.limelight.nvstream.quic.SessionReadyRequest
+import com.limelight.nvstream.quic.SessionReplacementLocalFailureReason
+import com.limelight.nvstream.quic.SessionReplacementStage
 import com.limelight.nvstream.quic.StartSessionRequest
 import com.limelight.nvstream.quic.StartSessionResponse
+import com.limelight.nvstream.quic.StreamingAdmissionResponse
 import com.limelight.nvstream.quic.StreamingConnectionFailure
 import com.limelight.nvstream.quic.StreamingSessionEvent
 import com.limelight.nvstream.quic.StreamingSessionHandle
 import com.limelight.nvstream.quic.StreamingSessionListener
 import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
-import com.limelight.nvstream.quic.StreamingAdmissionResponse
+import com.limelight.nvstream.quic.audio.DirectDisplayAudioReplacementResult
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioSink
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioStartResult
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
+import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementCommitResult
+import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementPrepareResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoSubmitResult
 import java.io.Closeable
 import java.security.MessageDigest
@@ -60,6 +66,61 @@ internal enum class DirectDisplayStreamState {
 
     /** The attempt failed closed and no runtime handle remains owned. */
     FAILED,
+}
+
+/**
+ * Nonterminal in-connection screen-replacement lifecycle.
+ */
+internal enum class DirectDisplayReplacementState {
+    /** No picker or replacement transaction is active. */
+    IDLE,
+
+    /** A fresh Display Catalog is being loaded on the streaming connection. */
+    LOADING_SCREENS,
+
+    /** Fresh screen choices are available for explicit user selection. */
+    CHOOSING_SCREEN,
+
+    /** The Host is preparing a dormant successor session. */
+    PREPARING_SESSION,
+
+    /** A dormant successor is being cancelled, or is awaiting actor-owned expiry. */
+    CANCELLING_SESSION,
+
+    /** The validated successor is crossing the irreversible Host commit boundary. */
+    COMMITTING_SESSION,
+}
+
+/**
+ * Stable nonterminal screen-replacement failure categories.
+ */
+internal enum class DirectDisplayReplacementFailure {
+    /** The fresh Display Catalog request was locally rejected. */
+    LOCAL_REQUEST_REJECTED,
+
+    /** The Host rejected the fresh Display Catalog request. */
+    DISPLAY_CATALOG_REJECTED,
+
+    /** The selected opaque Display ID was not in the retained fresh catalog. */
+    SCREEN_UNAVAILABLE,
+
+    /** The Host rejected dormant successor preparation. */
+    PREPARE_REJECTED,
+
+    /** The prepared successor Video configuration cannot be decoded locally. */
+    VIDEO_UNSUPPORTED,
+
+    /** The Host rejected the irreversible successor commit. */
+    COMMIT_REJECTED,
+
+    /** The prepared successor expired before commit completed. */
+    EXPIRED,
+
+    /** A local replacement receiver or control send rejected bounded ownership. */
+    LOCAL_TRANSACTION_REJECTED,
+
+    /** A replacement event contradicted current transaction ownership. */
+    PROTOCOL_FAILED,
 }
 
 /**
@@ -161,9 +222,29 @@ internal interface DirectDisplayVideoConsumer {
      * @param configuration Strict successful START_SESSION proposal.
      * @return Exact decoder configuration result.
      */
-    fun configure(
-        configuration: AcceptedVideoConfiguration,
-    ): DirectDisplayVideoConfigureResult
+    fun configure(configuration: AcceptedVideoConfiguration): DirectDisplayVideoConfigureResult
+
+    /**
+     * Validate and retain a dormant successor without disturbing active decoding.
+     *
+     * @param configuration Successful replacement preparation Video proposal.
+     * @return Exact preparation outcome.
+     */
+    fun prepareReplacement(configuration: AcceptedVideoConfiguration): DirectDisplayVideoReplacementPrepareResult
+
+    /**
+     * Queue the single-decoder cold handoff after the Host commits the successor.
+     *
+     * @return Exact local commit outcome.
+     */
+    fun commitReplacement(): DirectDisplayVideoReplacementCommitResult
+
+    /**
+     * Forget a dormant successor after replacement rollback.
+     *
+     * @return Whether a successor was prepared.
+     */
+    fun cancelReplacement(): Boolean
 
     /**
      * Transfer one complete H.264 Annex-B access unit.
@@ -192,6 +273,11 @@ internal interface DirectDisplayVideoConsumer {
  * @property transportFailure Sanitized runtime failure for a failed connection.
  * @property acceptedVideo Successful Host proposal retained after START_SESSION.
  * @property sessionReady Exact confirmed identifiers and packet limits after SESSION_READY.
+ * @property replacementState Current nonterminal in-connection replacement state.
+ * @property replacementScreens Fresh explicit screen choices retained only for this connection.
+ * @property replacementScreenLabel Presentation label of the selected successor, when any.
+ * @property replacementFailure Last nonterminal replacement failure, when one occurred.
+ * @property replacementProtocolStatus Defined Host status for a rejected replacement request.
  */
 internal data class DirectDisplayStreamModel(
     val state: DirectDisplayStreamState,
@@ -201,6 +287,12 @@ internal data class DirectDisplayStreamModel(
     val transportFailure: StreamingConnectionFailure? = null,
     val acceptedVideo: AcceptedVideoConfiguration? = null,
     val sessionReady: SessionReadyRequest? = null,
+    val replacementState: DirectDisplayReplacementState =
+        DirectDisplayReplacementState.IDLE,
+    val replacementScreens: List<QuicDisplayTarget> = emptyList(),
+    val replacementScreenLabel: String? = null,
+    val replacementFailure: DirectDisplayReplacementFailure? = null,
+    val replacementProtocolStatus: ProtocolV1FailureStatus? = null,
 )
 
 /**
@@ -320,6 +412,7 @@ internal class DirectDisplayStreamController(
 ) : Closeable {
     private val lock = Any()
     private val publicationLock = Any()
+    private var activeTarget = target
     private var closed = false
     private var attempt = 0L
     private var nextAttempt = 1L
@@ -344,6 +437,29 @@ internal class DirectDisplayStreamController(
     private var sessionReadyCorrelationId: Long? = null
     private var activeSessionReadyRequest: SessionReadyRequest? = null
     private var deferredSessionReadyEvent: StreamingSessionEvent? = null
+    private var replacementCatalogRequestPending = false
+    private var replacementCatalogCorrelationId: Long? = null
+    private var deferredReplacementCatalogEvent: StreamingSessionEvent? = null
+    private var replacementCatalogRevision: Long? = null
+    private var replacementPrepareRequestPending = false
+    private var replacementPrepareCorrelationId: Long? = null
+    private var replacementStartRequest: StartSessionRequest? = null
+    private var deferredReplacementPrepareEvent: StreamingSessionEvent? = null
+    private var replacementPreparation: PrepareSessionReplacementResponse? = null
+    private var replacementReadyRequest: SessionReadyRequest? = null
+    private var replacementCommitRequestPending = false
+    private var replacementCommitCorrelationId: Long? = null
+    private var deferredReplacementCommitEvent: StreamingSessionEvent? = null
+    private var replacementCancelRequestPending = false
+    private var replacementCancelCorrelationId: Long? = null
+    private var deferredReplacementCancelEvent: StreamingSessionEvent? = null
+    private var replacementVideoPrepared = false
+    private var replacementMediaCommitPending = false
+    private var deferredReplacementDecoderConfiguration: AcceptedVideoConfiguration? = null
+    private var replacementScreenLabel: String? = null
+    private var replacementTarget: DirectDisplayLaunchTarget? = null
+    private var replacementRollbackFailure: DirectDisplayReplacementFailure? = null
+    private var replacementRollbackStatus: ProtocolV1FailureStatus? = null
     private var firstFrameWatchdogToken = 0L
     private var nextFirstFrameWatchdogToken = 1L
     private var firstFrameWatchdogStage = FirstFrameWatchdogStage.NONE
@@ -354,8 +470,7 @@ internal class DirectDisplayStreamController(
     init {
         require(
             videoConsumer.maximumAccessUnitBytes in
-                SessionReadyRequest.MINIMUM_VIDEO_ACCESS_UNIT_BYTES..
-                SessionReadyRequest.MAXIMUM_VIDEO_ACCESS_UNIT_BYTES,
+                SessionReadyRequest.MINIMUM_VIDEO_ACCESS_UNIT_BYTES..SessionReadyRequest.MAXIMUM_VIDEO_ACCESS_UNIT_BYTES,
         ) {
             "videoConsumer maximumAccessUnitBytes is outside the protocol range"
         }
@@ -369,6 +484,165 @@ internal class DirectDisplayStreamController(
             synchronized(lock) {
                 currentModel
             }
+
+    /**
+     * Load a fresh Display Catalog without interrupting the active stream.
+     *
+     * <p>The predecessor remains fully active while the user chooses a screen. Repeated requests
+     * refresh an already visible picker only when no replacement transaction is in flight.
+     *
+     * @return Whether one bounded catalog request was reserved.
+     */
+    fun loadReplacementScreens(): Boolean {
+        val send: ReplacementCatalogSend
+        val published: DirectDisplayStreamModel
+        synchronized(lock) {
+            val currentHandle = handle
+            val generation = readyGeneration
+            if (
+                closed ||
+                currentModel.state != DirectDisplayStreamState.STREAMING ||
+                currentHandle == null ||
+                generation == null ||
+                currentModel.replacementState !in
+                setOf(
+                    DirectDisplayReplacementState.IDLE,
+                    DirectDisplayReplacementState.CHOOSING_SCREEN,
+                )
+            ) {
+                return false
+            }
+            clearReplacementTransactionLocked(clearCatalog = true)
+            replacementCatalogRequestPending = true
+            currentModel =
+                currentModel.copy(
+                    replacementState = DirectDisplayReplacementState.LOADING_SCREENS,
+                    replacementScreens = emptyList(),
+                    replacementScreenLabel = null,
+                    replacementFailure = null,
+                    replacementProtocolStatus = null,
+                )
+            published = currentModel
+            send = ReplacementCatalogSend(attempt, currentHandle, generation)
+        }
+        publishIfCurrent(published)
+        queueReplacementCatalogRequest(send)
+        return true
+    }
+
+    /**
+     * Close the in-stream picker without changing the active screen.
+     *
+     * @return Whether visible fresh choices were dismissed.
+     */
+    fun dismissReplacementScreens(): Boolean {
+        val published: DirectDisplayStreamModel
+        synchronized(lock) {
+            if (
+                closed ||
+                currentModel.state != DirectDisplayStreamState.STREAMING ||
+                currentModel.replacementState != DirectDisplayReplacementState.CHOOSING_SCREEN
+            ) {
+                return false
+            }
+            clearReplacementTransactionLocked(clearCatalog = true)
+            currentModel =
+                currentModel.copy(
+                    replacementState = DirectDisplayReplacementState.IDLE,
+                    replacementScreens = emptyList(),
+                    replacementScreenLabel = null,
+                )
+            published = currentModel
+        }
+        publishIfCurrent(published)
+        return true
+    }
+
+    /**
+     * Return whether one opaque Display ID identifies the currently streaming screen.
+     *
+     * @param displayId Candidate exact Display ID.
+     * @return Constant-time identity result while a direct session is active.
+     */
+    fun isActiveScreen(displayId: ByteArray): Boolean =
+        synchronized(lock) {
+            if (
+                closed ||
+                currentModel.state !in
+                setOf(
+                    DirectDisplayStreamState.WAITING_FOR_VIDEO,
+                    DirectDisplayStreamState.STREAMING,
+                )
+            ) {
+                false
+            } else {
+                val activeId = activeTarget.copyDisplayId()
+                try {
+                    MessageDigest.isEqual(activeId, displayId)
+                } finally {
+                    Arrays.fill(activeId, 0.toByte())
+                }
+            }
+        }
+
+    /**
+     * Prepare the exact screen selected from the most recent in-connection catalog.
+     *
+     * @param displayId Exact opaque ID copied from one [DirectDisplayStreamModel.replacementScreens]
+     * choice.
+     * @return Whether dormant successor preparation was reserved.
+     */
+    fun replaceScreen(displayId: ByteArray): Boolean {
+        val send: ReplacementPrepareSend
+        val published: DirectDisplayStreamModel
+        synchronized(lock) {
+            val currentHandle = handle
+            val generation = readyGeneration
+            val revision = replacementCatalogRevision
+            if (
+                closed ||
+                currentModel.state != DirectDisplayStreamState.STREAMING ||
+                currentModel.replacementState != DirectDisplayReplacementState.CHOOSING_SCREEN ||
+                currentHandle == null ||
+                generation == null ||
+                revision == null
+            ) {
+                return false
+            }
+            val selected =
+                currentModel.replacementScreens.firstOrNull { screen ->
+                    exactDisplayIdMatches(screen, displayId)
+                } ?: return false
+            if (exactDisplayMatches(activeTarget, selected)) {
+                return false
+            }
+            val selectedId = selected.copyDisplayId()
+            val successorTarget =
+                try {
+                    DirectDisplayLaunchTarget(target.hostId, selectedId, revision)
+                } finally {
+                    Arrays.fill(selectedId, 0.toByte())
+                }
+            val request = videoPreferences.createStartRequest(successorTarget)
+            replacementStartRequest = request
+            replacementTarget = successorTarget
+            replacementScreenLabel = selected.label
+            replacementPrepareRequestPending = true
+            currentModel =
+                currentModel.copy(
+                    replacementState = DirectDisplayReplacementState.PREPARING_SESSION,
+                    replacementScreens = emptyList(),
+                    replacementScreenLabel = selected.label,
+                    replacementFailure = null,
+                    replacementProtocolStatus = null,
+                )
+            published = currentModel
+            send = ReplacementPrepareSend(attempt, currentHandle, generation, request)
+        }
+        publishIfCurrent(published)
+        queueReplacementPreparation(send)
+        return true
+    }
 
     /**
      * Start a new exact-screen attempt.
@@ -394,6 +668,7 @@ internal class DirectDisplayStreamController(
             oldHandle = handle
             handle = null
             clearTransactionStateLocked()
+            activeTarget = target
             startAttempt = allocateAttemptLocked()
             attempt = startAttempt
             currentModel = DirectDisplayStreamModel(DirectDisplayStreamState.CONNECTING)
@@ -426,6 +701,7 @@ internal class DirectDisplayStreamController(
     fun stop() {
         val detached: StreamingSessionHandle?
         val stopped: DirectDisplayStreamModel
+        val cancelPreparedVideo: Boolean
         synchronized(lock) {
             if (closed || currentModel.state == DirectDisplayStreamState.STOPPED) {
                 return
@@ -433,9 +709,13 @@ internal class DirectDisplayStreamController(
             attempt = allocateAttemptLocked()
             detached = handle
             handle = null
+            cancelPreparedVideo = replacementVideoPrepared
             clearTransactionStateLocked()
             currentModel = DirectDisplayStreamModel(DirectDisplayStreamState.STOPPED)
             stopped = currentModel
+        }
+        if (cancelPreparedVideo) {
+            videoConsumer.cancelReplacement()
         }
         closeHandle(detached)
         publishIfCurrent(stopped)
@@ -446,6 +726,7 @@ internal class DirectDisplayStreamController(
      */
     override fun close() {
         val detached: StreamingSessionHandle?
+        val cancelPreparedVideo: Boolean
         synchronized(lock) {
             if (closed) {
                 return
@@ -454,8 +735,12 @@ internal class DirectDisplayStreamController(
             attempt = allocateAttemptLocked()
             detached = handle
             handle = null
+            cancelPreparedVideo = replacementVideoPrepared
             clearTransactionStateLocked()
             currentModel = DirectDisplayStreamModel(DirectDisplayStreamState.STOPPED)
+        }
+        if (cancelPreparedVideo) {
+            videoConsumer.cancelReplacement()
         }
         closeHandle(detached)
     }
@@ -547,19 +832,56 @@ internal class DirectDisplayStreamController(
 
             is StreamingSessionEvent.DisplayCatalogReceived,
             is StreamingSessionEvent.DisplayCatalogRequestFailed,
-            -> handleCatalogEvent(eventAttempt, event)
+            -> {
+                handleAnyCatalogEvent(eventAttempt, event)
+            }
 
             is StreamingSessionEvent.StartSessionSucceeded,
             is StreamingSessionEvent.StartSessionRequestFailed,
-            -> handleStartSessionEvent(eventAttempt, event)
+            -> {
+                handleStartSessionEvent(eventAttempt, event)
+            }
 
             is StreamingSessionEvent.SessionReadySucceeded,
             is StreamingSessionEvent.SessionReadyRequestFailed,
-            -> handleSessionReadyEvent(eventAttempt, event)
+            -> {
+                handleSessionReadyEvent(eventAttempt, event)
+            }
+
+            is StreamingSessionEvent.SessionReplacementPrepared,
+            is StreamingSessionEvent.SessionReplacementPrepareRequestFailed,
+            -> {
+                handleReplacementPreparationEvent(eventAttempt, event)
+            }
+
+            is StreamingSessionEvent.SessionReplacementCommitted,
+            is StreamingSessionEvent.SessionReplacementCommitRequestFailed,
+            -> {
+                handleReplacementCommitEvent(eventAttempt, event)
+            }
+
+            is StreamingSessionEvent.SessionReplacementCancelled,
+            is StreamingSessionEvent.SessionReplacementCancelRequestFailed,
+            -> {
+                handleReplacementCancelEvent(eventAttempt, event)
+            }
+
+            is StreamingSessionEvent.SessionReplacementFailedLocally,
+            is StreamingSessionEvent.SessionReplacementExpired,
+            -> {
+                handleReplacementRollbackEvent(eventAttempt, event)
+            }
+
+            is StreamingSessionEvent.SessionReplacementInputReady,
+            -> {
+                handleReplacementInputReady(eventAttempt, event)
+            }
 
             is StreamingSessionEvent.RequestIdrSucceeded,
             is StreamingSessionEvent.RequestIdrRequestFailed,
-            -> handleVideoRecoveryEvent(eventAttempt, event)
+            -> {
+                handleVideoRecoveryEvent(eventAttempt, event)
+            }
 
             is StreamingSessionEvent.HostPingRequest -> {
                 handleHostPing(eventAttempt, event)
@@ -575,8 +897,1011 @@ internal class DirectDisplayStreamController(
 
             is StreamingSessionEvent.HostInfoUpdated,
             is StreamingSessionEvent.ControlData,
-            -> Unit
+            -> {
+                Unit
+            }
         }
+    }
+
+    /** Route a Display Catalog result to initial launch or the in-stream picker owner. */
+    private fun handleAnyCatalogEvent(
+        eventAttempt: Long,
+        event: StreamingSessionEvent,
+    ) {
+        val replacementOwnsEvent =
+            synchronized(lock) {
+                isCurrentLocked(eventAttempt) &&
+                    currentModel.replacementState ==
+                    DirectDisplayReplacementState.LOADING_SCREENS &&
+                    (
+                        replacementCatalogRequestPending ||
+                            replacementCatalogCorrelationId != null
+                    )
+            }
+        if (replacementOwnsEvent) {
+            handleReplacementCatalogEvent(eventAttempt, event)
+        } else {
+            handleCatalogEvent(eventAttempt, event)
+        }
+    }
+
+    /** Send the in-stream GET_DISPLAY_LIST and reconcile a response racing the return. */
+    private fun queueReplacementCatalogRequest(send: ReplacementCatalogSend) {
+        val correlationId =
+            try {
+                send.handle.sendGetDisplayListRequest()
+            } catch (_: RuntimeException) {
+                null
+            }
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (!matchesLocked(send.attempt, send.handle, send.generation) ||
+                !replacementCatalogRequestPending ||
+                currentModel.replacementState !=
+                DirectDisplayReplacementState.LOADING_SCREENS
+            ) {
+                return
+            }
+            replacementCatalogRequestPending = false
+            if (correlationId == null) {
+                finishReplacementFailureLocked(
+                    DirectDisplayReplacementFailure.LOCAL_REQUEST_REJECTED,
+                )
+                published = currentModel
+            } else {
+                replacementCatalogCorrelationId = correlationId
+                val deferred = deferredReplacementCatalogEvent
+                deferredReplacementCatalogEvent = null
+                if (deferred != null) {
+                    handleToClose = processReplacementCatalogEventLocked(deferred)
+                    published = currentModel
+                }
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+    }
+
+    /** Defer or apply one correlated in-stream Display Catalog result. */
+    private fun handleReplacementCatalogEvent(
+        eventAttempt: Long,
+        event: StreamingSessionEvent,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (!isCurrentLocked(eventAttempt)) {
+                return
+            }
+            if (replacementCatalogRequestPending &&
+                replacementCatalogCorrelationId == null
+            ) {
+                if (deferredReplacementCatalogEvent == null) {
+                    deferredReplacementCatalogEvent = event
+                    return
+                }
+                handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                published = currentModel
+            } else {
+                handleToClose = processReplacementCatalogEventLocked(event)
+                published = currentModel
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+    }
+
+    /** Validate and retain one fresh in-stream Display Catalog. */
+    private fun processReplacementCatalogEventLocked(event: StreamingSessionEvent): StreamingSessionHandle? {
+        val generation = readyGeneration
+        val correlationId = replacementCatalogCorrelationId
+        if (
+            generation == null ||
+            correlationId == null ||
+            handle == null ||
+            currentModel.state != DirectDisplayStreamState.STREAMING ||
+            currentModel.replacementState != DirectDisplayReplacementState.LOADING_SCREENS
+        ) {
+            return failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+        }
+        return when (event) {
+            is StreamingSessionEvent.DisplayCatalogRequestFailed -> {
+                if (
+                    event.hostId != target.hostId ||
+                    event.generation != generation ||
+                    event.correlationId != correlationId
+                ) {
+                    failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                } else {
+                    finishReplacementFailureLocked(
+                        DirectDisplayReplacementFailure.DISPLAY_CATALOG_REJECTED,
+                        event.status,
+                    )
+                    null
+                }
+            }
+
+            is StreamingSessionEvent.DisplayCatalogReceived -> {
+                if (
+                    event.hostId != target.hostId ||
+                    event.generation != generation ||
+                    event.snapshot.correlationId != correlationId
+                ) {
+                    failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                } else {
+                    replacementCatalogRequestPending = false
+                    replacementCatalogCorrelationId = null
+                    replacementCatalogRevision = event.snapshot.catalogRevision
+                    currentModel =
+                        currentModel.copy(
+                            replacementState =
+                                DirectDisplayReplacementState.CHOOSING_SCREEN,
+                            replacementScreens = event.snapshot.displays,
+                            replacementFailure = null,
+                            replacementProtocolStatus = null,
+                        )
+                    null
+                }
+            }
+
+            else -> {
+                failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+            }
+        }
+    }
+
+    /** Submit PREPARE_SESSION_REPLACEMENT and reconcile an inline result. */
+    private fun queueReplacementPreparation(send: ReplacementPrepareSend) {
+        val correlationId =
+            try {
+                send.handle.prepareSessionReplacement(send.request)
+            } catch (_: RuntimeException) {
+                null
+            }
+        var deferred: StreamingSessionEvent? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (!matchesLocked(send.attempt, send.handle, send.generation) ||
+                !replacementPrepareRequestPending ||
+                replacementStartRequest !== send.request ||
+                currentModel.replacementState !=
+                DirectDisplayReplacementState.PREPARING_SESSION
+            ) {
+                return
+            }
+            replacementPrepareRequestPending = false
+            if (correlationId == null) {
+                finishReplacementFailureLocked(
+                    DirectDisplayReplacementFailure.LOCAL_REQUEST_REJECTED,
+                )
+                published = currentModel
+            } else {
+                replacementPrepareCorrelationId = correlationId
+                deferred = deferredReplacementPrepareEvent
+                deferredReplacementPrepareEvent = null
+            }
+        }
+        published?.let(::publishIfCurrent)
+        deferred?.let {
+            if (it is StreamingSessionEvent.SessionReplacementFailedLocally) {
+                handleReplacementRollbackEvent(send.attempt, it)
+            } else {
+                handleReplacementPreparationEvent(send.attempt, it)
+            }
+        }
+    }
+
+    /** Validate PREPARE_SESSION_REPLACEMENT and reserve local decoder preparation. */
+    private fun handleReplacementPreparationEvent(
+        eventAttempt: Long,
+        event: StreamingSessionEvent,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var reservation: ReplacementMediaPrepare? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (!isCurrentLocked(eventAttempt)) {
+                return
+            }
+            if (replacementPrepareRequestPending &&
+                replacementPrepareCorrelationId == null
+            ) {
+                if (deferredReplacementPrepareEvent == null) {
+                    deferredReplacementPrepareEvent = event
+                    return
+                }
+                handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                published = currentModel
+            } else {
+                val generation = readyGeneration
+                val correlationId = replacementPrepareCorrelationId
+                val request = replacementStartRequest
+                val currentHandle = handle
+                if (
+                    generation == null ||
+                    correlationId == null ||
+                    request == null ||
+                    currentHandle == null ||
+                    currentModel.state != DirectDisplayStreamState.STREAMING ||
+                    currentModel.replacementState !=
+                    DirectDisplayReplacementState.PREPARING_SESSION
+                ) {
+                    handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                    published = currentModel
+                } else {
+                    when (event) {
+                        is StreamingSessionEvent.SessionReplacementPrepareRequestFailed -> {
+                            if (
+                                event.hostId != target.hostId ||
+                                event.generation != generation ||
+                                event.request !== request ||
+                                event.correlationId != correlationId
+                            ) {
+                                handleToClose =
+                                    failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                            } else {
+                                finishReplacementFailureLocked(
+                                    DirectDisplayReplacementFailure.PREPARE_REJECTED,
+                                    event.status,
+                                )
+                            }
+                            published = currentModel
+                        }
+
+                        is StreamingSessionEvent.SessionReplacementPrepared -> {
+                            if (
+                                event.hostId != target.hostId ||
+                                event.generation != generation ||
+                                event.request !== request ||
+                                event.response.correlationId != correlationId ||
+                                !request.accepts(event.response.successor)
+                            ) {
+                                handleToClose =
+                                    failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                                published = currentModel
+                            } else {
+                                replacementPrepareCorrelationId = null
+                                replacementPreparation = event.response
+                                val ready = createReadyRequest(event.response.successor)
+                                replacementReadyRequest = ready
+                                reservation =
+                                    ReplacementMediaPrepare(
+                                        eventAttempt,
+                                        currentHandle,
+                                        generation,
+                                        event.response,
+                                        ready,
+                                    )
+                            }
+                        }
+
+                        else -> {
+                            handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                            published = currentModel
+                        }
+                    }
+                }
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+        reservation?.let(::prepareReplacementMedia)
+    }
+
+    /** Validate the prepared Video proposal locally before crossing the Host commit boundary. */
+    private fun prepareReplacementMedia(reservation: ReplacementMediaPrepare) {
+        val result =
+            try {
+                videoConsumer.prepareReplacement(reservation.preparation.successor.video)
+            } catch (failure: Throwable) {
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    throw failure
+                }
+                DirectDisplayVideoReplacementPrepareResult.CLOSED
+            }
+        var handleToClose: StreamingSessionHandle? = null
+        var commit: ReplacementCommitSend? = null
+        var cancel: ReplacementCancelSend? = null
+        var published: DirectDisplayStreamModel? = null
+        var cancelStalePreparation = false
+        var reservationCurrent = true
+        synchronized(lock) {
+            if (!matchesLocked(
+                    reservation.attempt,
+                    reservation.handle,
+                    reservation.generation,
+                ) ||
+                replacementPreparation !== reservation.preparation ||
+                replacementReadyRequest !== reservation.ready ||
+                currentModel.replacementState !=
+                DirectDisplayReplacementState.PREPARING_SESSION
+            ) {
+                cancelStalePreparation =
+                    result == DirectDisplayVideoReplacementPrepareResult.PREPARED ||
+                    result == DirectDisplayVideoReplacementPrepareResult.UNCHANGED
+                reservationCurrent = false
+            } else {
+                when (result) {
+                    DirectDisplayVideoReplacementPrepareResult.PREPARED,
+                    DirectDisplayVideoReplacementPrepareResult.UNCHANGED,
+                    -> {
+                        replacementVideoPrepared = true
+                        replacementCommitRequestPending = true
+                        currentModel =
+                            currentModel.copy(
+                                replacementState =
+                                    DirectDisplayReplacementState.COMMITTING_SESSION,
+                            )
+                        published = currentModel
+                        commit =
+                            ReplacementCommitSend(
+                                reservation.attempt,
+                                reservation.handle,
+                                reservation.generation,
+                                reservation.preparation,
+                                reservation.ready,
+                            )
+                    }
+
+                    DirectDisplayVideoReplacementPrepareResult.UNSUPPORTED -> {
+                        replacementRollbackFailure =
+                            DirectDisplayReplacementFailure.VIDEO_UNSUPPORTED
+                        replacementCancelRequestPending = true
+                        currentModel =
+                            currentModel.copy(
+                                replacementState =
+                                    DirectDisplayReplacementState.CANCELLING_SESSION,
+                            )
+                        published = currentModel
+                        cancel =
+                            ReplacementCancelSend(
+                                reservation.attempt,
+                                reservation.handle,
+                                reservation.generation,
+                                reservation.preparation,
+                            )
+                    }
+
+                    DirectDisplayVideoReplacementPrepareResult.CONFLICT,
+                    DirectDisplayVideoReplacementPrepareResult.CLOSED,
+                    -> {
+                        handleToClose =
+                            failLocked(DirectDisplayStreamFailure.VIDEO_DECODER_FAILED)
+                        published = currentModel
+                    }
+                }
+            }
+        }
+        if (cancelStalePreparation) {
+            videoConsumer.cancelReplacement()
+        }
+        if (!reservationCurrent) {
+            return
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+        commit?.let(::queueReplacementCommit)
+        cancel?.let(::queueReplacementCancellation)
+    }
+
+    /** Submit COMMIT_SESSION_REPLACEMENT after local decoder validation. */
+    private fun queueReplacementCommit(send: ReplacementCommitSend) {
+        val correlationId =
+            try {
+                send.handle.commitSessionReplacement(send.ready)
+            } catch (_: RuntimeException) {
+                null
+            }
+        var deferred: StreamingSessionEvent? = null
+        var cancel: ReplacementCancelSend? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (!matchesLocked(send.attempt, send.handle, send.generation) ||
+                !replacementCommitRequestPending ||
+                replacementPreparation !== send.preparation ||
+                replacementReadyRequest !== send.ready ||
+                currentModel.replacementState !=
+                DirectDisplayReplacementState.COMMITTING_SESSION
+            ) {
+                return
+            }
+            replacementCommitRequestPending = false
+            if (correlationId == null) {
+                replacementRollbackFailure =
+                    DirectDisplayReplacementFailure.LOCAL_REQUEST_REJECTED
+                replacementCancelRequestPending = true
+                currentModel =
+                    currentModel.copy(
+                        replacementState =
+                            DirectDisplayReplacementState.CANCELLING_SESSION,
+                    )
+                published = currentModel
+                cancel =
+                    ReplacementCancelSend(
+                        send.attempt,
+                        send.handle,
+                        send.generation,
+                        send.preparation,
+                    )
+            } else {
+                replacementCommitCorrelationId = correlationId
+                deferred = deferredReplacementCommitEvent
+                deferredReplacementCommitEvent = null
+            }
+        }
+        published?.let(::publishIfCurrent)
+        cancel?.let(::queueReplacementCancellation)
+        deferred?.let {
+            if (it is StreamingSessionEvent.SessionReplacementFailedLocally) {
+                handleReplacementRollbackEvent(send.attempt, it)
+            } else {
+                handleReplacementCommitEvent(send.attempt, it)
+            }
+        }
+    }
+
+    /** Validate the Host commit result or begin predecessor-preserving rollback. */
+    private fun handleReplacementCommitEvent(
+        eventAttempt: Long,
+        event: StreamingSessionEvent,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var localCommit: ReplacementMediaCommit? = null
+        var cancel: ReplacementCancelSend? = null
+        var cancelLocalVideo = false
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (!isCurrentLocked(eventAttempt)) {
+                return
+            }
+            if (replacementCommitRequestPending &&
+                replacementCommitCorrelationId == null
+            ) {
+                if (deferredReplacementCommitEvent == null) {
+                    deferredReplacementCommitEvent = event
+                    return
+                }
+                handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                published = currentModel
+            } else {
+                val generation = readyGeneration
+                val preparation = replacementPreparation
+                val ready = replacementReadyRequest
+                val correlationId = replacementCommitCorrelationId
+                val currentHandle = handle
+                if (
+                    generation == null ||
+                    preparation == null ||
+                    ready == null ||
+                    correlationId == null ||
+                    currentHandle == null ||
+                    !replacementVideoPrepared ||
+                    currentModel.state != DirectDisplayStreamState.STREAMING ||
+                    currentModel.replacementState !=
+                    DirectDisplayReplacementState.COMMITTING_SESSION
+                ) {
+                    handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                    published = currentModel
+                } else {
+                    when (event) {
+                        is StreamingSessionEvent.SessionReplacementCommitRequestFailed -> {
+                            if (
+                                event.hostId != target.hostId ||
+                                event.generation != generation ||
+                                event.preparation !== preparation ||
+                                event.request !== ready ||
+                                event.correlationId != correlationId
+                            ) {
+                                handleToClose =
+                                    failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                            } else {
+                                replacementCommitCorrelationId = null
+                                if (event.status == ProtocolV1FailureStatus.CONFLICT) {
+                                    cancelLocalVideo = replacementVideoPrepared
+                                    finishReplacementFailureLocked(
+                                        DirectDisplayReplacementFailure.COMMIT_REJECTED,
+                                        event.status,
+                                    )
+                                } else {
+                                    replacementRollbackFailure =
+                                        DirectDisplayReplacementFailure.COMMIT_REJECTED
+                                    replacementRollbackStatus = event.status
+                                    replacementCancelRequestPending = true
+                                    currentModel =
+                                        currentModel.copy(
+                                            replacementState =
+                                                DirectDisplayReplacementState.CANCELLING_SESSION,
+                                        )
+                                    cancel =
+                                        ReplacementCancelSend(
+                                            eventAttempt,
+                                            currentHandle,
+                                            generation,
+                                            preparation,
+                                        )
+                                }
+                            }
+                            published = currentModel
+                        }
+
+                        is StreamingSessionEvent.SessionReplacementCommitted -> {
+                            val activeReady = currentModel.sessionReady
+                            if (
+                                event.hostId != target.hostId ||
+                                event.generation != generation ||
+                                event.preparation !== preparation ||
+                                event.request !== ready ||
+                                event.correlationId != correlationId ||
+                                activeReady == null ||
+                                !activeReady.matches(event.predecessor) ||
+                                currentModel.acceptedVideo !== event.predecessor.video
+                            ) {
+                                handleToClose =
+                                    failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                                published = currentModel
+                            } else {
+                                replacementCommitCorrelationId = null
+                                replacementMediaCommitPending = true
+                                localCommit =
+                                    ReplacementMediaCommit(
+                                        eventAttempt,
+                                        currentHandle,
+                                        generation,
+                                        preparation,
+                                        ready,
+                                    )
+                            }
+                        }
+
+                        else -> {
+                            handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                            published = currentModel
+                        }
+                    }
+                }
+            }
+        }
+        if (cancelLocalVideo) {
+            videoConsumer.cancelReplacement()
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+        cancel?.let(::queueReplacementCancellation)
+        localCommit?.let(::commitReplacementMedia)
+    }
+
+    /** Install the successor decoder/audio boundary before allowing queued successor media. */
+    private fun commitReplacementMedia(reservation: ReplacementMediaCommit) {
+        val resetAudio =
+            synchronized(lock) {
+                if (!matchesLocked(
+                        reservation.attempt,
+                        reservation.handle,
+                        reservation.generation,
+                    ) ||
+                    replacementPreparation !== reservation.preparation ||
+                    replacementReadyRequest !== reservation.ready ||
+                    !replacementMediaCommitPending
+                ) {
+                    return
+                }
+                audioNegotiated
+            }
+        val videoResult =
+            try {
+                videoConsumer.commitReplacement()
+            } catch (failure: Throwable) {
+                if (failure is VirtualMachineError || failure is ThreadDeath) {
+                    throw failure
+                }
+                DirectDisplayVideoReplacementCommitResult.CLOSED
+            }
+        val audioResult =
+            if (resetAudio &&
+                videoResult == DirectDisplayVideoReplacementCommitResult.COMMITTED
+            ) {
+                try {
+                    audioConsumer.resetForSessionReplacement()
+                } catch (failure: Throwable) {
+                    if (failure is VirtualMachineError || failure is ThreadDeath) {
+                        throw failure
+                    }
+                    DirectDisplayAudioReplacementResult.PLAYBACK_FAILED
+                }
+            } else {
+                DirectDisplayAudioReplacementResult.RESET
+            }
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        var watchdog: FirstFrameWatchdogReservation? = null
+        synchronized(lock) {
+            if (!matchesLocked(
+                    reservation.attempt,
+                    reservation.handle,
+                    reservation.generation,
+                ) ||
+                replacementPreparation !== reservation.preparation ||
+                replacementReadyRequest !== reservation.ready ||
+                !replacementMediaCommitPending
+            ) {
+                return
+            }
+            replacementMediaCommitPending = false
+            val validVideo =
+                videoResult == DirectDisplayVideoReplacementCommitResult.COMMITTED
+            val validAudio =
+                !resetAudio ||
+                    audioResult == DirectDisplayAudioReplacementResult.RESET
+            if (!validVideo || !validAudio) {
+                handleToClose =
+                    failLocked(
+                        if (!validVideo) {
+                            DirectDisplayStreamFailure.VIDEO_DECODER_FAILED
+                        } else {
+                            DirectDisplayStreamFailure.AUDIO_PLAYBACK_FAILED
+                        },
+                    )
+                published = currentModel
+            } else {
+                val nextTarget = checkNotNull(replacementTarget)
+                val nextLabel = checkNotNull(replacementScreenLabel)
+                val deferredConfiguration = deferredReplacementDecoderConfiguration
+                if (
+                    deferredConfiguration != null &&
+                    deferredConfiguration !== reservation.preparation.successor.video
+                ) {
+                    handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                    published = currentModel
+                } else {
+                    activeTarget = nextTarget
+                    clearReplacementTransactionLocked(clearCatalog = true)
+                    currentModel =
+                        currentModel.copy(
+                            state = DirectDisplayStreamState.WAITING_FOR_VIDEO,
+                            screenLabel = nextLabel,
+                            acceptedVideo = reservation.preparation.successor.video,
+                            sessionReady = reservation.ready,
+                            replacementState = DirectDisplayReplacementState.IDLE,
+                            replacementScreens = emptyList(),
+                            replacementScreenLabel = null,
+                            replacementFailure = null,
+                            replacementProtocolStatus = null,
+                        )
+                    published = currentModel
+                    watchdog = reserveFirstFrameWatchdogLocked()
+                }
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+        watchdog?.let(::armFirstFrameRecoveryWatchdog)
+    }
+
+    /** Submit CANCEL_SESSION_REPLACEMENT and reconcile an inline result. */
+    private fun queueReplacementCancellation(send: ReplacementCancelSend) {
+        val correlationId =
+            try {
+                send.handle.cancelSessionReplacement()
+            } catch (_: RuntimeException) {
+                null
+            }
+        var deferred: StreamingSessionEvent? = null
+        synchronized(lock) {
+            if (!matchesLocked(send.attempt, send.handle, send.generation) ||
+                !replacementCancelRequestPending ||
+                replacementPreparation !== send.preparation ||
+                currentModel.replacementState !=
+                DirectDisplayReplacementState.CANCELLING_SESSION
+            ) {
+                return
+            }
+            replacementCancelRequestPending = false
+            if (correlationId != null) {
+                replacementCancelCorrelationId = correlationId
+                deferred = deferredReplacementCancelEvent
+                deferredReplacementCancelEvent = null
+            }
+        }
+        deferred?.let {
+            if (it is StreamingSessionEvent.SessionReplacementFailedLocally) {
+                handleReplacementRollbackEvent(send.attempt, it)
+            } else {
+                handleReplacementCancelEvent(send.attempt, it)
+            }
+        }
+    }
+
+    /** Complete predecessor-preserving rollback after the Host resolves cancellation. */
+    private fun handleReplacementCancelEvent(
+        eventAttempt: Long,
+        event: StreamingSessionEvent,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var cancelLocalVideo = false
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (!isCurrentLocked(eventAttempt)) {
+                return
+            }
+            if (replacementCancelRequestPending &&
+                replacementCancelCorrelationId == null
+            ) {
+                if (deferredReplacementCancelEvent == null) {
+                    deferredReplacementCancelEvent = event
+                    return
+                }
+                handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                published = currentModel
+            } else {
+                val generation = readyGeneration
+                val preparation = replacementPreparation
+                val correlationId = replacementCancelCorrelationId
+                if (
+                    generation == null ||
+                    preparation == null ||
+                    correlationId == null ||
+                    currentModel.state != DirectDisplayStreamState.STREAMING ||
+                    currentModel.replacementState !=
+                    DirectDisplayReplacementState.CANCELLING_SESSION
+                ) {
+                    handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                } else {
+                    val valid =
+                        when (event) {
+                            is StreamingSessionEvent.SessionReplacementCancelled -> {
+                                event.hostId == target.hostId &&
+                                    event.generation == generation &&
+                                    event.preparation === preparation &&
+                                    event.correlationId == correlationId
+                            }
+
+                            is StreamingSessionEvent.SessionReplacementCancelRequestFailed -> {
+                                event.hostId == target.hostId &&
+                                    event.generation == generation &&
+                                    event.preparation === preparation &&
+                                    event.correlationId == correlationId
+                            }
+
+                            else -> {
+                                false
+                            }
+                        }
+                    if (!valid) {
+                        handleToClose =
+                            failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                    } else {
+                        cancelLocalVideo = replacementVideoPrepared
+                        val failure =
+                            replacementRollbackFailure
+                                ?: DirectDisplayReplacementFailure.LOCAL_TRANSACTION_REJECTED
+                        val status = replacementRollbackStatus
+                        finishReplacementFailureLocked(failure, status)
+                    }
+                }
+                published = currentModel
+            }
+        }
+        if (cancelLocalVideo) {
+            videoConsumer.cancelReplacement()
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+    }
+
+    /** Apply actor-owned expiry or local rollback while keeping the predecessor active. */
+    private fun handleReplacementRollbackEvent(
+        eventAttempt: Long,
+        event: StreamingSessionEvent,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var cancelLocalVideo = false
+        var cancel: ReplacementCancelSend? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            if (!isCurrentLocked(eventAttempt)) {
+                return
+            }
+            if (event is StreamingSessionEvent.SessionReplacementFailedLocally) {
+                val awaitingCorrelation =
+                    when (event.stage) {
+                        SessionReplacementStage.PREPARE -> {
+                            replacementPrepareRequestPending &&
+                                replacementPrepareCorrelationId == null
+                        }
+
+                        SessionReplacementStage.COMMIT -> {
+                            replacementCommitRequestPending &&
+                                replacementCommitCorrelationId == null
+                        }
+
+                        SessionReplacementStage.CANCEL -> {
+                            replacementCancelRequestPending &&
+                                replacementCancelCorrelationId == null
+                        }
+                    }
+                if (awaitingCorrelation) {
+                    val existing =
+                        when (event.stage) {
+                            SessionReplacementStage.PREPARE -> deferredReplacementPrepareEvent
+                            SessionReplacementStage.COMMIT -> deferredReplacementCommitEvent
+                            SessionReplacementStage.CANCEL -> deferredReplacementCancelEvent
+                        }
+                    if (existing == null) {
+                        when (event.stage) {
+                            SessionReplacementStage.PREPARE -> {
+                                deferredReplacementPrepareEvent = event
+                            }
+
+                            SessionReplacementStage.COMMIT -> {
+                                deferredReplacementCommitEvent = event
+                            }
+
+                            SessionReplacementStage.CANCEL -> {
+                                deferredReplacementCancelEvent = event
+                            }
+                        }
+                        return
+                    }
+                    cancelLocalVideo = replacementVideoPrepared
+                    handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                    published = currentModel
+                }
+            }
+            val generation = readyGeneration
+            val request = replacementStartRequest
+            if (handleToClose == null) {
+                val valid =
+                    generation != null &&
+                        request != null &&
+                        when (event) {
+                            is StreamingSessionEvent.SessionReplacementFailedLocally -> {
+                                event.hostId == target.hostId &&
+                                    event.generation == generation &&
+                                    event.request === request &&
+                                    when (event.stage) {
+                                        SessionReplacementStage.PREPARE -> {
+                                            currentModel.replacementState ==
+                                                DirectDisplayReplacementState.PREPARING_SESSION &&
+                                                replacementPrepareCorrelationId ==
+                                                event.correlationId &&
+                                                event.reason ==
+                                                SessionReplacementLocalFailureReason.CONTROL_SEND_REJECTED
+                                        }
+
+                                        SessionReplacementStage.COMMIT -> {
+                                            currentModel.replacementState ==
+                                                DirectDisplayReplacementState.COMMITTING_SESSION &&
+                                                replacementPreparation != null &&
+                                                replacementVideoPrepared &&
+                                                replacementCommitCorrelationId ==
+                                                event.correlationId
+                                        }
+
+                                        SessionReplacementStage.CANCEL -> {
+                                            currentModel.replacementState ==
+                                                DirectDisplayReplacementState.CANCELLING_SESSION &&
+                                                replacementPreparation != null &&
+                                                replacementCancelCorrelationId ==
+                                                event.correlationId &&
+                                                event.reason ==
+                                                SessionReplacementLocalFailureReason.CONTROL_SEND_REJECTED
+                                        }
+                                    }
+                            }
+
+                            is StreamingSessionEvent.SessionReplacementExpired -> {
+                                event.hostId == target.hostId &&
+                                    event.generation == generation &&
+                                    event.request === request &&
+                                    event.preparation === replacementPreparation
+                            }
+
+                            else -> {
+                                false
+                            }
+                        }
+                if (!valid) {
+                    cancelLocalVideo = replacementVideoPrepared
+                    handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                } else {
+                    when (event) {
+                        is StreamingSessionEvent.SessionReplacementFailedLocally -> {
+                            when (event.stage) {
+                                SessionReplacementStage.PREPARE -> {
+                                    replacementPrepareCorrelationId = null
+                                    finishReplacementFailureLocked(
+                                        DirectDisplayReplacementFailure.LOCAL_TRANSACTION_REJECTED,
+                                    )
+                                    published = currentModel
+                                }
+
+                                SessionReplacementStage.COMMIT -> {
+                                    replacementCommitCorrelationId = null
+                                    replacementRollbackFailure =
+                                        DirectDisplayReplacementFailure.LOCAL_TRANSACTION_REJECTED
+                                    replacementRollbackStatus = null
+                                    replacementCancelRequestPending = true
+                                    currentModel =
+                                        currentModel.copy(
+                                            replacementState =
+                                                DirectDisplayReplacementState.CANCELLING_SESSION,
+                                        )
+                                    published = currentModel
+                                    cancel =
+                                        ReplacementCancelSend(
+                                            eventAttempt,
+                                            checkNotNull(handle),
+                                            generation,
+                                            checkNotNull(replacementPreparation),
+                                        )
+                                }
+
+                                SessionReplacementStage.CANCEL -> {
+                                    replacementCancelCorrelationId = null
+                                    if (replacementRollbackFailure == null) {
+                                        replacementRollbackFailure =
+                                            DirectDisplayReplacementFailure.LOCAL_TRANSACTION_REJECTED
+                                    }
+                                }
+                            }
+                        }
+
+                        is StreamingSessionEvent.SessionReplacementExpired -> {
+                            cancelLocalVideo = replacementVideoPrepared
+                            val failure =
+                                replacementRollbackFailure
+                                    ?: DirectDisplayReplacementFailure.EXPIRED
+                            val status = replacementRollbackStatus
+                            finishReplacementFailureLocked(failure, status)
+                            published = currentModel
+                        }
+
+                        else -> {
+                            error("Validated an unsupported replacement rollback event")
+                        }
+                    }
+                }
+            }
+        }
+        if (cancelLocalVideo) {
+            videoConsumer.cancelReplacement()
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
+        cancel?.let(::queueReplacementCancellation)
+    }
+
+    /** Validate the native successor input-lane readiness notification. */
+    private fun handleReplacementInputReady(
+        eventAttempt: Long,
+        event: StreamingSessionEvent.SessionReplacementInputReady,
+    ) {
+        var handleToClose: StreamingSessionHandle? = null
+        var published: DirectDisplayStreamModel? = null
+        synchronized(lock) {
+            val activeReady = currentModel.sessionReady
+            if (
+                isCurrentLocked(eventAttempt) &&
+                event.hostId == target.hostId &&
+                event.generation == readyGeneration &&
+                activeReady != null &&
+                event.sessionWireId == activeReady.sessionWireId &&
+                currentModel.state in
+                setOf(
+                    DirectDisplayStreamState.WAITING_FOR_VIDEO,
+                    DirectDisplayStreamState.STREAMING,
+                )
+            ) {
+                return
+            }
+            if (isCurrentLocked(eventAttempt)) {
+                handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                published = currentModel
+            }
+        }
+        closeHandle(handleToClose)
+        published?.let(::publishIfCurrent)
     }
 
     /**
@@ -602,7 +1927,9 @@ internal class DirectDisplayStreamController(
                 published = currentModel
             } else {
                 when (snapshot.state) {
-                    StreamingSessionState.STARTING -> Unit
+                    StreamingSessionState.STARTING -> {
+                        Unit
+                    }
 
                     StreamingSessionState.READY -> {
                         val generation = snapshot.generation
@@ -614,8 +1941,10 @@ internal class DirectDisplayStreamController(
                             StreamingAdmissionResponse.CAPABILITY_MASK.inv() != 0L ||
                             capabilities and response.capabilityBits != capabilities ||
                             (readyGeneration != null && readyGeneration != generation) ||
-                            (negotiatedCapabilityBits != null &&
-                                negotiatedCapabilityBits != capabilities)
+                            (
+                                negotiatedCapabilityBits != null &&
+                                    negotiatedCapabilityBits != capabilities
+                            )
                         ) {
                             handleToClose =
                                 failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
@@ -820,7 +2149,7 @@ internal class DirectDisplayStreamController(
                 }
                 val exactDisplay =
                     event.snapshot.displays.firstOrNull { display ->
-                        exactDisplayMatches(display)
+                        exactDisplayMatches(target, display)
                     }
                 if (exactDisplay == null) {
                     detachedFailureHandle =
@@ -1219,43 +2548,65 @@ internal class DirectDisplayStreamController(
             ) {
                 return
             }
-            val currentHandle = handle
-            val generation = readyGeneration
-            if (currentHandle == null ||
-                generation == null ||
-                currentModel.state != DirectDisplayStreamState.INITIALIZING_MEDIA ||
-                currentModel.acceptedVideo !== configuration ||
-                activeSessionReadyRequest == null
-            ) {
-                handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
-                published = currentModel
-            } else if (decoderConfigurationPending) {
-                if (deferredDecoderConfiguration == null) {
-                    deferredDecoderConfiguration = configuration
-                } else {
-                    handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
-                    published = currentModel
-                }
-            } else {
-                if (decoderConfigurationReady) {
+            val replacementVideo = replacementPreparation?.successor?.video
+            if (replacementMediaCommitPending && replacementVideo === configuration) {
+                if (deferredReplacementDecoderConfiguration == null) {
+                    deferredReplacementDecoderConfiguration = configuration
                     return
                 }
-                decoderConfigurationReady = true
-                readySend =
-                    reserveSessionReadyLocked(
-                        attempt,
-                        currentHandle,
-                        generation,
-                        configuration,
-                    )
-                if (readySend != null ||
-                    currentModel.state == DirectDisplayStreamState.FAILED
+                handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                published = currentModel
+            } else if (
+                currentModel.state in
+                setOf(
+                    DirectDisplayStreamState.WAITING_FOR_VIDEO,
+                    DirectDisplayStreamState.STREAMING,
+                ) &&
+                currentModel.acceptedVideo === configuration
+            ) {
+                return
+            }
+            if (handleToClose != null) {
+                // The duplicate replacement callback already failed this attempt.
+            } else {
+                val currentHandle = handle
+                val generation = readyGeneration
+                if (currentHandle == null ||
+                    generation == null ||
+                    currentModel.state != DirectDisplayStreamState.INITIALIZING_MEDIA ||
+                    currentModel.acceptedVideo !== configuration ||
+                    activeSessionReadyRequest == null
                 ) {
+                    handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
                     published = currentModel
-                }
-                if (currentModel.state == DirectDisplayStreamState.FAILED) {
-                    handleToClose = detachedFailureHandle
-                    detachedFailureHandle = null
+                } else if (decoderConfigurationPending) {
+                    if (deferredDecoderConfiguration == null) {
+                        deferredDecoderConfiguration = configuration
+                    } else {
+                        handleToClose = failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
+                        published = currentModel
+                    }
+                } else {
+                    if (decoderConfigurationReady) {
+                        return
+                    }
+                    decoderConfigurationReady = true
+                    readySend =
+                        reserveSessionReadyLocked(
+                            attempt,
+                            currentHandle,
+                            generation,
+                            configuration,
+                        )
+                    if (readySend != null ||
+                        currentModel.state == DirectDisplayStreamState.FAILED
+                    ) {
+                        published = currentModel
+                    }
+                    if (currentModel.state == DirectDisplayStreamState.FAILED) {
+                        handleToClose = detachedFailureHandle
+                        detachedFailureHandle = null
+                    }
                 }
             }
         }
@@ -1380,8 +2731,10 @@ internal class DirectDisplayStreamController(
         if (decoderConfigurationPending ||
             !decoderConfigurationReady ||
             audioStartPending ||
-            (audioNegotiated &&
-                (!audioSinkStartAccepted || !audioSinkPlaybackReady)) ||
+            (
+                audioNegotiated &&
+                    (!audioSinkStartAccepted || !audioSinkPlaybackReady)
+            ) ||
             sessionReadyPending ||
             sessionReadyCorrelationId != null
         ) {
@@ -1441,9 +2794,7 @@ internal class DirectDisplayStreamController(
      *
      * @param event Typed SESSION_READY success or failure.
      */
-    private fun processSessionReadyEventLocked(
-        event: StreamingSessionEvent,
-    ): FirstFrameWatchdogReservation? {
+    private fun processSessionReadyEventLocked(event: StreamingSessionEvent): FirstFrameWatchdogReservation? {
         val generation = readyGeneration
         val correlationId = sessionReadyCorrelationId
         val request = activeSessionReadyRequest
@@ -1531,9 +2882,7 @@ internal class DirectDisplayStreamController(
      *
      * @param reservation Exact current first-frame reservation.
      */
-    private fun armFirstFrameRecoveryWatchdog(
-        reservation: FirstFrameWatchdogReservation,
-    ) {
+    private fun armFirstFrameRecoveryWatchdog(reservation: FirstFrameWatchdogReservation) {
         installFirstFrameWatchdog(
             reservation,
             FirstFrameWatchdogStage.RECOVERY,
@@ -1548,9 +2897,7 @@ internal class DirectDisplayStreamController(
      *
      * @param reservation Exact current first-frame reservation.
      */
-    private fun onFirstFrameRecoveryTimeout(
-        reservation: FirstFrameWatchdogReservation,
-    ) {
+    private fun onFirstFrameRecoveryTimeout(reservation: FirstFrameWatchdogReservation) {
         val currentHandle =
             synchronized(lock) {
                 if (!matchesFirstFrameWatchdogLocked(
@@ -1697,9 +3044,7 @@ internal class DirectDisplayStreamController(
      * @param reservation Candidate watchdog reservation.
      * @return Whether the reservation still owns the waiting attempt.
      */
-    private fun matchesFirstFrameWatchdogTokenLocked(
-        reservation: FirstFrameWatchdogReservation,
-    ): Boolean =
+    private fun matchesFirstFrameWatchdogTokenLocked(reservation: FirstFrameWatchdogReservation): Boolean =
         !closed &&
             currentModel.state == DirectDisplayStreamState.WAITING_FOR_VIDEO &&
             attempt == reservation.attempt &&
@@ -2133,9 +3478,7 @@ internal class DirectDisplayStreamController(
      * @param update Immutable normalized touch update.
      * @return Exact actor disposition, or NOT_READY outside the active direct session.
      */
-    fun submitTouchUpdate(
-        update: DirectDisplayTouchUpdate,
-    ): DirectDisplayInputSubmitResult {
+    fun submitTouchUpdate(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult {
         val currentHandle =
             synchronized(lock) {
                 if (!closed &&
@@ -2243,15 +3586,76 @@ internal class DirectDisplayStreamController(
      * @param display Candidate fresh Display.
      * @return Whether its opaque ID is exactly equal.
      */
-    private fun exactDisplayMatches(display: QuicDisplayTarget): Boolean {
+    private fun exactDisplayMatches(
+        launchTarget: DirectDisplayLaunchTarget,
+        display: QuicDisplayTarget,
+    ): Boolean {
         val candidate = display.copyDisplayId()
-        val expected = target.copyDisplayId()
+        val expected = launchTarget.copyDisplayId()
         return try {
             MessageDigest.isEqual(candidate, expected)
         } finally {
             Arrays.fill(candidate, 0.toByte())
             Arrays.fill(expected, 0.toByte())
         }
+    }
+
+    /** Compare one catalog record with a caller-provided opaque ID without retaining either copy. */
+    private fun exactDisplayIdMatches(
+        display: QuicDisplayTarget,
+        displayId: ByteArray,
+    ): Boolean {
+        val candidate = display.copyDisplayId()
+        return try {
+            MessageDigest.isEqual(candidate, displayId)
+        } finally {
+            Arrays.fill(candidate, 0.toByte())
+        }
+    }
+
+    /** Finish one nonterminal replacement attempt while the predecessor keeps streaming. */
+    private fun finishReplacementFailureLocked(
+        failure: DirectDisplayReplacementFailure,
+        protocolStatus: ProtocolV1FailureStatus? = null,
+    ) {
+        clearReplacementTransactionLocked(clearCatalog = true)
+        currentModel =
+            currentModel.copy(
+                replacementState = DirectDisplayReplacementState.IDLE,
+                replacementScreens = emptyList(),
+                replacementScreenLabel = null,
+                replacementFailure = failure,
+                replacementProtocolStatus = protocolStatus,
+            )
+    }
+
+    /** Clear in-connection replacement ownership without touching the active stream. */
+    private fun clearReplacementTransactionLocked(clearCatalog: Boolean) {
+        replacementCatalogRequestPending = false
+        replacementCatalogCorrelationId = null
+        deferredReplacementCatalogEvent = null
+        if (clearCatalog) {
+            replacementCatalogRevision = null
+        }
+        replacementPrepareRequestPending = false
+        replacementPrepareCorrelationId = null
+        replacementStartRequest = null
+        deferredReplacementPrepareEvent = null
+        replacementPreparation = null
+        replacementReadyRequest = null
+        replacementCommitRequestPending = false
+        replacementCommitCorrelationId = null
+        deferredReplacementCommitEvent = null
+        replacementCancelRequestPending = false
+        replacementCancelCorrelationId = null
+        deferredReplacementCancelEvent = null
+        replacementVideoPrepared = false
+        replacementMediaCommitPending = false
+        deferredReplacementDecoderConfiguration = null
+        replacementScreenLabel = null
+        replacementTarget = null
+        replacementRollbackFailure = null
+        replacementRollbackStatus = null
     }
 
     /**
@@ -2289,6 +3693,7 @@ internal class DirectDisplayStreamController(
      */
     private fun clearTransactionStateLocked() {
         cancelFirstFrameWatchdogLocked()
+        clearReplacementTransactionLocked(clearCatalog = true)
         readyGeneration = null
         negotiatedCapabilityBits = null
         catalogRequestPending = false
@@ -2471,6 +3876,56 @@ internal class DirectDisplayStreamController(
         val handle: StreamingSessionHandle,
         val generation: Long,
         val request: SessionReadyRequest,
+    )
+
+    /** Exact in-stream Display Catalog send ownership. */
+    private data class ReplacementCatalogSend(
+        val attempt: Long,
+        val handle: StreamingSessionHandle,
+        val generation: Long,
+    )
+
+    /** Exact dormant-successor preparation send ownership. */
+    private data class ReplacementPrepareSend(
+        val attempt: Long,
+        val handle: StreamingSessionHandle,
+        val generation: Long,
+        val request: StartSessionRequest,
+    )
+
+    /** Exact local decoder validation reserved by a successful Host preparation. */
+    private data class ReplacementMediaPrepare(
+        val attempt: Long,
+        val handle: StreamingSessionHandle,
+        val generation: Long,
+        val preparation: PrepareSessionReplacementResponse,
+        val ready: SessionReadyRequest,
+    )
+
+    /** Exact irreversible replacement commit send ownership. */
+    private data class ReplacementCommitSend(
+        val attempt: Long,
+        val handle: StreamingSessionHandle,
+        val generation: Long,
+        val preparation: PrepareSessionReplacementResponse,
+        val ready: SessionReadyRequest,
+    )
+
+    /** Exact local media handoff reserved by a successful Host commit. */
+    private data class ReplacementMediaCommit(
+        val attempt: Long,
+        val handle: StreamingSessionHandle,
+        val generation: Long,
+        val preparation: PrepareSessionReplacementResponse,
+        val ready: SessionReadyRequest,
+    )
+
+    /** Exact predecessor-preserving Host cancellation send ownership. */
+    private data class ReplacementCancelSend(
+        val attempt: Long,
+        val handle: StreamingSessionHandle,
+        val generation: Long,
+        val preparation: PrepareSessionReplacementResponse,
     )
 
     /**

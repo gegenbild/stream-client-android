@@ -218,16 +218,14 @@ internal interface PairedQuicHostsGateway {
 internal class RuntimePairedQuicHostsGateway(
     private val runtime: QuicSecurityRuntime,
 ) : PairedQuicHostsGateway {
-    override fun listPairedHostEndpoints(): List<PairedHostEndpoint> =
-        runtime.listPairedHostEndpoints()
+    override fun listPairedHostEndpoints(): List<PairedHostEndpoint> = runtime.listPairedHostEndpoints()
 
     override fun listPairedHosts(): List<PairedHostSummary> = runtime.listPairedHosts()
 
     override fun startStreamingSessionForPairedHost(
         hostId: ByteArray,
         listener: StreamingSessionListener,
-    ): StreamingSessionStartResult =
-        runtime.startStreamingSessionForPairedHost(hostId, listener)
+    ): StreamingSessionStartResult = runtime.startStreamingSessionForPairedHost(hostId, listener)
 }
 
 /**
@@ -467,8 +465,7 @@ internal class PairedQuicHostsController(
      * @param refresh Candidate refresh generation.
      * @return Whether no newer refresh, stop, or close superseded it.
      */
-    private fun isCurrentRefreshLocked(refresh: Refresh): Boolean =
-        !closed && refresh.generation == refreshGeneration
+    private fun isCurrentRefreshLocked(refresh: Refresh): Boolean = !closed && refresh.generation == refreshGeneration
 
     /**
      * Allocate the next positive refresh generation without permitting wraparound reuse.
@@ -827,7 +824,9 @@ internal class PairedQuicHostsController(
 
             is StreamingSessionEvent.DisplayCatalogReceived,
             is StreamingSessionEvent.DisplayCatalogRequestFailed,
-            -> handleDisplayCatalogResult(entry, attempt, event)
+            -> {
+                handleDisplayCatalogResult(entry, attempt, event)
+            }
 
             is StreamingSessionEvent.HostPingRequest -> {
                 echoHostPing(entry, attempt, event)
@@ -841,11 +840,22 @@ internal class PairedQuicHostsController(
             is StreamingSessionEvent.StartSessionRequestFailed,
             is StreamingSessionEvent.SessionReadySucceeded,
             is StreamingSessionEvent.SessionReadyRequestFailed,
+            is StreamingSessionEvent.SessionReplacementPrepared,
+            is StreamingSessionEvent.SessionReplacementPrepareRequestFailed,
+            is StreamingSessionEvent.SessionReplacementCommitted,
+            is StreamingSessionEvent.SessionReplacementCommitRequestFailed,
+            is StreamingSessionEvent.SessionReplacementCancelled,
+            is StreamingSessionEvent.SessionReplacementCancelRequestFailed,
+            is StreamingSessionEvent.SessionReplacementFailedLocally,
+            is StreamingSessionEvent.SessionReplacementExpired,
+            is StreamingSessionEvent.SessionReplacementInputReady,
             is StreamingSessionEvent.RequestIdrSucceeded,
             is StreamingSessionEvent.RequestIdrRequestFailed,
             is StreamingSessionEvent.VideoAccessUnit,
             is StreamingSessionEvent.AudioPcmBlock,
-            -> Unit
+            -> {
+                Unit
+            }
         }
     }
 
@@ -1045,12 +1055,14 @@ internal class PairedQuicHostsController(
         check(isCurrentLocked(entry, attempt)) {
             "Display Catalog request must belong to the current connection attempt"
         }
-        val handle = checkNotNull(entry.handle) {
-            "Display Catalog request requires a current READY handle"
-        }
-        val generation = checkNotNull(entry.readyGeneration) {
-            "Display Catalog request requires a READY generation"
-        }
+        val handle =
+            checkNotNull(entry.handle) {
+                "Display Catalog request requires a current READY handle"
+            }
+        val generation =
+            checkNotNull(entry.readyGeneration) {
+                "Display Catalog request requires a READY generation"
+            }
         entry.displayCatalogRequestInProgress = true
         entry.model =
             entry.model.copy(
@@ -1179,7 +1191,9 @@ internal class PairedQuicHostsController(
                 eventCorrelationId = event.correlationId
             }
 
-            else -> return failDisplayCatalogLocked(entry)
+            else -> {
+                return failDisplayCatalogLocked(entry)
+            }
         }
 
         val validContext =

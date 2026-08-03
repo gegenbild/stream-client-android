@@ -1325,6 +1325,14 @@ class QuicSecurityRuntime private constructor(
 
                         override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = actor.sendSessionReadyRequest(request)
 
+                        override fun prepareSessionReplacement(successor: StartSessionRequest): Long? =
+                            actor.prepareSessionReplacement(successor)
+
+                        override fun commitSessionReplacement(successor: SessionReadyRequest): Long? =
+                            actor.commitSessionReplacement(successor)
+
+                        override fun cancelSessionReplacement(): Long? = actor.cancelSessionReplacement()
+
                         override fun requestIdr(): Long? = actor.requestIdr()
 
                         override fun requestFreshIdr(): Long? = actor.requestFreshIdr()

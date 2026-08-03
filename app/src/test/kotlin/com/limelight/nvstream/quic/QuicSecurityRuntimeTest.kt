@@ -540,6 +540,12 @@ class QuicSecurityRuntimeTest {
 
                     override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = null
 
+                    override fun prepareSessionReplacement(successor: StartSessionRequest): Long? = null
+
+                    override fun commitSessionReplacement(successor: SessionReadyRequest): Long? = null
+
+                    override fun cancelSessionReplacement(): Long? = null
+
                     override fun requestIdr(): Long? = null
 
                     override fun requestFreshIdr(): Long? = null

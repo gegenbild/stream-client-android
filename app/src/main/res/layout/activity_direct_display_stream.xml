@@ -60,6 +60,13 @@
                 android:text="@string/game_menu_rotate_screen" />
 
             <Button
+                android:id="@+id/direct_display_stream_switch_screen"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="@string/direct_display_stream_switch_screen" />
+
+            <Button
                 android:id="@+id/direct_display_stream_close"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

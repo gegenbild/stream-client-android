@@ -73,14 +73,51 @@ enum class DirectDisplayVideoConfigureResult {
     /** The initial configuration was validated and queued for codec creation. */
     ACCEPTED,
 
-    /** The exact same immutable configuration was already accepted. */
+    /** The exact same initial configuration was already accepted. */
     UNCHANGED,
 
     /** The accepted Host configuration is outside the current decoder profile. */
     UNSUPPORTED,
 
-    /** A different configuration was supplied after the immutable initial configuration. */
+    /** A different configuration was supplied through the initial-only configuration API. */
     CONFLICT,
+
+    /** The decoder has already failed or closed. */
+    CLOSED,
+}
+
+/**
+ * Outcome of reserving a validated successor decoder configuration.
+ *
+ * <p>Preparation never changes the running backend. It lets the controller reject an unsupported
+ * Host proposal before the irreversible session-replacement commit.
+ */
+enum class DirectDisplayVideoReplacementPrepareResult {
+    /** The successor was validated and retained while the predecessor keeps decoding. */
+    PREPARED,
+
+    /** The exact same successor instance was already prepared. */
+    UNCHANGED,
+
+    /** The proposed successor is outside the supported decoder profile. */
+    UNSUPPORTED,
+
+    /** A different successor is already prepared. */
+    CONFLICT,
+
+    /** The decoder has already failed or closed, or has no active configuration. */
+    CLOSED,
+}
+
+/**
+ * Outcome of committing the one prepared successor decoder configuration.
+ */
+enum class DirectDisplayVideoReplacementCommitResult {
+    /** The predecessor was retired and asynchronous successor backend creation was queued. */
+    COMMITTED,
+
+    /** No successor configuration is currently prepared. */
+    NOT_PREPARED,
 
     /** The decoder has already failed or closed. */
     CLOSED,
@@ -97,7 +134,7 @@ enum class DirectDisplayVideoSubmitResult {
     /** The access unit entered the bounded decoder pipeline. */
     ACCEPTED,
 
-    /** No supported immutable configuration has been accepted yet. */
+    /** No supported current configuration has been accepted yet. */
     NOT_CONFIGURED,
 
     /** The access unit was empty or did not begin with an Annex-B start code. */
@@ -145,7 +182,7 @@ enum class DirectDisplayVideoDecoderFailureReason {
     /** The negotiated codec, profile, bit depth, chroma, or dynamic range is unsupported. */
     UNSUPPORTED_CONFIGURATION,
 
-    /** The caller attempted to replace an already accepted immutable configuration. */
+    /** The caller bypassed the explicit prepare/commit replacement transaction. */
     CONFIGURATION_CONFLICT,
 
     /** Android could not create, configure, or start a decoder. */
@@ -199,18 +236,18 @@ class DirectDisplayVideoDecoderFailure internal constructor(
 /**
  * Receives direct-display decoder lifecycle events.
  *
- * <p>Events are dispatched through the caller-selected executor. At most one configuration-ready
- * event, one key-frame-submitted event per decoder-consumed key frame, at most one first
- * Surface-release event, at most one first-frame-rendered event, and at most one terminal failure
- * are emitted. Listener exceptions never corrupt codec ownership.
+ * <p>Events are dispatched through the caller-selected executor. Each committed decoder
+ * generation emits at most one configuration-ready, first Surface-release, and first-frame-rendered
+ * event, plus one key-frame-submitted event per decoder-consumed key frame. At most one terminal
+ * failure is emitted for the whole pipeline. Listener exceptions never corrupt codec ownership.
  */
 interface DirectDisplayVideoDecoderListener {
     /**
      * Report that the validated configuration has been created and started by the platform codec.
      *
-     * <p>The exact immutable instance passed to the first successful
-     * [DirectDisplayVideoDecoder.configure] call is returned. A session must not advertise itself
-     * ready to receive Video before this callback.
+     * <p>The exact instance passed to the successful initial configuration or replacement
+     * preparation is returned. An initial session must not advertise itself ready to receive Video
+     * before this callback.
      *
      * @param configuration Exact accepted configuration whose backend is running.
      */
@@ -328,8 +365,7 @@ internal object DirectDisplayPresentationTime {
      * @param presentationTimeUs Exact timestamp returned by MediaCodec.
      * @return The identical nonzero frame identifier, or `null` for an invalid timestamp.
      */
-    fun frameIdFrom(presentationTimeUs: Long): Long? =
-        presentationTimeUs.takeIf { it in MINIMUM_FRAME_ID..MAXIMUM_FRAME_ID }
+    fun frameIdFrom(presentationTimeUs: Long): Long? = presentationTimeUs.takeIf { it in MINIMUM_FRAME_ID..MAXIMUM_FRAME_ID }
 }
 
 /**
@@ -397,12 +433,14 @@ internal class DirectDisplayVideoBackendException(
 ) : RuntimeException(cause)
 
 /**
- * Android-free bounded queue, generation gate, and codec worker for direct-display video.
+ * Android-free bounded queue, generation gate, and single-codec worker for direct-display video.
  *
  * <p>Submission performs only bounded validation, constant-time accounting, queue mutation, and a
  * worker wake-up. Codec creation, input polling, and output release happen exclusively on one
  * daemon worker. Overflow or a frame-ID gap discards queued prediction state and waits for a new
- * key frame; a new key frame may replace stale queued work.
+ * key frame; a new key frame may replace stale queued work. Replacement preparation validates
+ * without creating a second backend. Commit clears predecessor work, releases its backend on the
+ * sole worker, and creates the successor while the caller-owned Surface retains its last frame.
  *
  * @param limits Hard encoded-frame ownership limits.
  * @param callbackExecutor Executor receiving lifecycle events.
@@ -425,7 +463,10 @@ internal class DirectDisplayVideoPipeline(
 
     private var configuration: SupportedConfiguration? = null
     private var acceptedConfigurationInstance: AcceptedVideoConfiguration? = null
+    private var preparedConfiguration: SupportedConfiguration? = null
+    private var preparedConfigurationInstance: AcceptedVideoConfiguration? = null
     private var backend: DirectDisplayVideoBackend? = null
+    private var backendConfiguration: SupportedConfiguration? = null
     private var inFlightFrame: DirectDisplayVideoFrame? = null
     private var ownedFrameCount = 0
     private var ownedByteCount = 0L
@@ -459,9 +500,7 @@ internal class DirectDisplayVideoPipeline(
      *
      * @return Exact validation and queue-admission result.
      */
-    fun configure(
-        acceptedConfiguration: AcceptedVideoConfiguration,
-    ): DirectDisplayVideoConfigureResult {
+    fun configure(acceptedConfiguration: AcceptedVideoConfiguration): DirectDisplayVideoConfigureResult {
         val supported = SupportedConfiguration.from(acceptedConfiguration, limits)
         var failureToDispatch: DirectDisplayVideoDecoderFailure? = null
         val result =
@@ -501,6 +540,96 @@ internal class DirectDisplayVideoPipeline(
         failureToDispatch?.let(::dispatchFailure)
         return result
     }
+
+    /**
+     * Validate and retain one dormant successor without changing the running backend.
+     *
+     * @param acceptedConfiguration Successful replacement preparation Video proposal.
+     * @return Exact bounded preparation outcome.
+     */
+    fun prepareReplacement(acceptedConfiguration: AcceptedVideoConfiguration): DirectDisplayVideoReplacementPrepareResult {
+        val supported = SupportedConfiguration.from(acceptedConfiguration, limits)
+        return synchronized(lock) {
+            when {
+                closed || terminalFailure != null || configuration == null -> {
+                    DirectDisplayVideoReplacementPrepareResult.CLOSED
+                }
+
+                supported == null -> {
+                    DirectDisplayVideoReplacementPrepareResult.UNSUPPORTED
+                }
+
+                preparedConfiguration == null -> {
+                    preparedConfiguration = supported
+                    preparedConfigurationInstance = acceptedConfiguration
+                    DirectDisplayVideoReplacementPrepareResult.PREPARED
+                }
+
+                preparedConfiguration == supported &&
+                    preparedConfigurationInstance === acceptedConfiguration -> {
+                    DirectDisplayVideoReplacementPrepareResult.UNCHANGED
+                }
+
+                else -> {
+                    DirectDisplayVideoReplacementPrepareResult.CONFLICT
+                }
+            }
+        }
+    }
+
+    /**
+     * Promote the prepared successor and queue a single-backend cold handoff.
+     *
+     * <p>All waiting predecessor access units are overwritten synchronously. A predecessor frame
+     * already inside one vendor codec call remains worker-owned until that call returns, after
+     * which the worker releases the predecessor backend without draining more output.
+     *
+     * @return Exact commit outcome.
+     */
+    fun commitReplacement(): DirectDisplayVideoReplacementCommitResult =
+        synchronized(lock) {
+            when {
+                closed || terminalFailure != null -> {
+                    DirectDisplayVideoReplacementCommitResult.CLOSED
+                }
+
+                preparedConfiguration == null || preparedConfigurationInstance == null -> {
+                    DirectDisplayVideoReplacementCommitResult.NOT_PREPARED
+                }
+
+                else -> {
+                    configuration = preparedConfiguration
+                    acceptedConfigurationInstance = preparedConfigurationInstance
+                    preparedConfiguration = null
+                    preparedConfigurationInstance = null
+                    discardQueuedLocked()
+                    lastSeenFrameId = 0L
+                    awaitingKeyFrame = true
+                    flushBeforeNextFrame = false
+                    configurationReadyReported = false
+                    firstSurfaceReleaseReported = false
+                    firstFrameRenderedReported = false
+                    lock.notifyAll()
+                    DirectDisplayVideoReplacementCommitResult.COMMITTED
+                }
+            }
+        }
+
+    /**
+     * Forget a dormant successor while leaving predecessor decoding untouched.
+     *
+     * @return Whether a prepared successor was removed.
+     */
+    fun cancelReplacement(): Boolean =
+        synchronized(lock) {
+            if (preparedConfiguration == null) {
+                false
+            } else {
+                preparedConfiguration = null
+                preparedConfigurationInstance = null
+                true
+            }
+        }
 
     /**
      * Transfer one complete Annex-B access unit into the bounded asynchronous pipeline.
@@ -617,9 +746,7 @@ internal class DirectDisplayVideoPipeline(
     /**
      * Admit one already validated frame and enforce ordering, key-frame, and ownership policy.
      */
-    private fun admitSequencedFrameLocked(
-        frame: DirectDisplayVideoFrame,
-    ): DirectDisplayVideoSubmitResult {
+    private fun admitSequencedFrameLocked(frame: DirectDisplayVideoFrame): DirectDisplayVideoSubmitResult {
         val expected =
             if (lastSeenFrameId == 0L) {
                 frame.frameId
@@ -674,9 +801,7 @@ internal class DirectDisplayVideoPipeline(
     /**
      * Return whether [candidate] is the next forward frame rather than duplicate or stale.
      */
-    private fun isNewFrameIdLocked(candidate: Long): Boolean {
-        return lastSeenFrameId == 0L || candidate > lastSeenFrameId
-    }
+    private fun isNewFrameIdLocked(candidate: Long): Boolean = lastSeenFrameId == 0L || candidate > lastSeenFrameId
 
     /**
      * Own all codec calls and frame consumption on one worker.
@@ -685,12 +810,13 @@ internal class DirectDisplayVideoPipeline(
         var currentFrame: DirectDisplayVideoFrame? = null
         try {
             while (true) {
-                val currentBackend =
-                    backend ?: createBackendOrWait() ?: break
+                val binding = requireCurrentBackend() ?: break
                 val work =
                     synchronized(lock) {
                         if (closed || terminalFailure != null) {
                             null
+                        } else if (configuration !== binding.configuration) {
+                            WorkerFrame(null, false)
                         } else if (queuedFrames.isEmpty()) {
                             try {
                                 lock.wait(OUTPUT_POLL_INTERVAL_MILLIS)
@@ -712,29 +838,37 @@ internal class DirectDisplayVideoPipeline(
                     } ?: break
 
                 currentFrame = work.frame
-                if (isStopping()) {
+                if (!isBackendCurrent(binding)) {
                     currentFrame?.let(::releaseInFlight)
                     currentFrame = null
-                    break
+                    if (isStopping()) {
+                        break
+                    }
+                    continue
                 }
                 if (work.flushBeforeSubmit) {
-                    currentBackend.flush()
-                    if (isStopping()) {
+                    binding.backend.flush()
+                    if (!isBackendCurrent(binding)) {
                         currentFrame?.let(::releaseInFlight)
                         currentFrame = null
-                        break
+                        if (isStopping()) {
+                            break
+                        }
+                        continue
                     }
                 }
                 val frame = work.frame
                 if (frame != null) {
-                    submitFrameUntilConsumed(currentBackend, frame)
+                    submitFrameUntilConsumed(binding, frame)
                     releaseInFlight(frame)
                     currentFrame = null
                 }
                 if (isStopping()) {
                     break
                 }
-                currentBackend.drainOutput()
+                if (isBackendCurrent(binding)) {
+                    binding.backend.drainOutput()
+                }
             }
         } catch (failure: Throwable) {
             val classified =
@@ -772,6 +906,7 @@ internal class DirectDisplayVideoPipeline(
                 }
             } finally {
                 backend = null
+                backendConfiguration = null
                 synchronized(lock) {
                     discardQueuedLocked()
                 }
@@ -782,58 +917,108 @@ internal class DirectDisplayVideoPipeline(
     /**
      * Wait for a configuration and create its platform backend.
      */
-    private fun createBackendOrWait(): DirectDisplayVideoBackend? {
-        val selected =
-            synchronized(lock) {
-                while (
-                    configuration == null &&
-                    !closed &&
-                    terminalFailure == null
-                ) {
-                    try {
-                        lock.wait()
-                    } catch (_: InterruptedException) {
-                        if (!closed && terminalFailure == null) {
-                            Thread.currentThread().interrupt()
-                            return@synchronized null
-                        }
+    private fun requireCurrentBackend(): BackendBinding? {
+        while (true) {
+            val selected = awaitConfiguration() ?: return null
+            val activeBackend = backend
+            if (activeBackend != null && backendConfiguration === selected) {
+                return BackendBinding(activeBackend, selected)
+            }
+
+            if (activeBackend != null) {
+                backend = null
+                backendConfiguration = null
+                activeBackend.close()
+            }
+            if (isStopping()) {
+                return null
+            }
+
+            val exactConfiguration =
+                synchronized(lock) {
+                    if (configuration === selected) {
+                        acceptedConfigurationInstance
+                    } else {
+                        null
+                    }
+                } ?: continue
+            val created = createBackend(selected)
+            val installed =
+                synchronized(lock) {
+                    if (
+                        !closed &&
+                        terminalFailure == null &&
+                        configuration === selected
+                    ) {
+                        backend = created
+                        backendConfiguration = selected
+                        true
+                    } else {
+                        false
                     }
                 }
-                if (closed || terminalFailure != null) {
-                    null
-                } else {
-                    configuration
-                }
-            } ?: return null
-        val created =
-            try {
-                backendFactory.create(
-                    selected.format,
-                    ::onBackendFrameReleasedToSurface,
-                    ::onBackendFrameRendered,
-                )
-            } catch (failure: Throwable) {
-                if (failure is VirtualMachineError || failure is ThreadDeath) {
-                    throw failure
-                }
-                throw if (failure is DirectDisplayVideoBackendException) {
-                    failure
-                } else {
-                    DirectDisplayVideoBackendException(
-                        DirectDisplayVideoDecoderFailureReason.BACKEND_INITIALIZATION,
-                        failure,
-                    )
+            if (!installed) {
+                created.close()
+                continue
+            }
+            onBackendConfigurationReady(selected, exactConfiguration)
+            return BackendBinding(created, selected)
+        }
+    }
+
+    /** Wait until one current configuration is available or the worker must stop. */
+    private fun awaitConfiguration(): SupportedConfiguration? =
+        synchronized(lock) {
+            while (
+                configuration == null &&
+                !closed &&
+                terminalFailure == null
+            ) {
+                try {
+                    lock.wait()
+                } catch (_: InterruptedException) {
+                    if (!closed && terminalFailure == null) {
+                        Thread.currentThread().interrupt()
+                        return@synchronized null
+                    }
                 }
             }
-        backend = created
-        onBackendConfigurationReady(selected)
-        return created
-    }
+            if (closed || terminalFailure != null) {
+                null
+            } else {
+                configuration
+            }
+        }
+
+    /** Create one backend whose callbacks remain scoped to [selected]. */
+    private fun createBackend(selected: SupportedConfiguration): DirectDisplayVideoBackend =
+        try {
+            backendFactory.create(
+                selected.format,
+                { frameId -> onBackendFrameReleasedToSurface(selected, frameId) },
+                { frameId -> onBackendFrameRendered(selected, frameId) },
+            )
+        } catch (failure: Throwable) {
+            if (failure is VirtualMachineError || failure is ThreadDeath) {
+                throw failure
+            }
+            throw if (failure is DirectDisplayVideoBackendException) {
+                failure
+            } else {
+                DirectDisplayVideoBackendException(
+                    DirectDisplayVideoDecoderFailureReason.BACKEND_INITIALIZATION,
+                    failure,
+                )
+            }
+        }
 
     /**
      * Emit backend readiness once, suppressing a callback queued across close or failure.
      */
-    private fun onBackendConfigurationReady(selected: SupportedConfiguration) {
+    private fun onBackendConfigurationReady(
+        selected: SupportedConfiguration,
+        exactConfiguration: AcceptedVideoConfiguration,
+    ) {
         val shouldDispatch =
             synchronized(lock) {
                 if (
@@ -849,16 +1034,13 @@ internal class DirectDisplayVideoPipeline(
                 }
             }
         if (shouldDispatch) {
-            val exactConfiguration =
-                synchronized(lock) {
-                    acceptedConfigurationInstance
-                } ?: return
             dispatch {
                 val stillReady =
                     synchronized(lock) {
                         !closed &&
                             terminalFailure == null &&
-                            configuration === selected
+                            configuration === selected &&
+                            backendConfiguration === selected
                     }
                 if (stillReady) {
                     listener.onConfigurationReady(exactConfiguration)
@@ -875,38 +1057,55 @@ internal class DirectDisplayVideoPipeline(
             closed || terminalFailure != null
         }
 
+    /** Return whether [binding] is still the sole backend for the current configuration. */
+    private fun isBackendCurrent(binding: BackendBinding): Boolean =
+        synchronized(lock) {
+            !closed &&
+                terminalFailure == null &&
+                configuration === binding.configuration &&
+                backend === binding.backend &&
+                backendConfiguration === binding.configuration
+        }
+
     /**
      * Retry one exact frame until the backend consumes it or the pipeline terminates.
      */
     private fun submitFrameUntilConsumed(
-        targetBackend: DirectDisplayVideoBackend,
+        binding: BackendBinding,
         frame: DirectDisplayVideoFrame,
     ) {
         while (true) {
-            synchronized(lock) {
-                if (closed || terminalFailure != null) {
-                    return
-                }
+            if (!isBackendCurrent(binding)) {
+                return
             }
-            when (targetBackend.submit(frame)) {
+            when (binding.backend.submit(frame)) {
                 DirectDisplayVideoBackendSubmitResult.SUBMITTED -> {
-                    if (frame.keyFrame) {
-                        onBackendKeyFrameSubmitted(frame.frameId)
+                    if (frame.keyFrame && isBackendCurrent(binding)) {
+                        onBackendKeyFrameSubmitted(binding.configuration, frame.frameId)
                     }
                     return
                 }
 
                 DirectDisplayVideoBackendSubmitResult.TRY_AGAIN -> {
-                    if (isStopping()) {
+                    if (!isBackendCurrent(binding)) {
                         return
                     }
-                    targetBackend.drainOutput()
+                    binding.backend.drainOutput()
                     synchronized(lock) {
-                        if (!closed && terminalFailure == null) {
+                        if (
+                            !closed &&
+                            terminalFailure == null &&
+                            configuration === binding.configuration &&
+                            backendConfiguration === binding.configuration
+                        ) {
                             try {
                                 lock.wait(INPUT_RETRY_INTERVAL_MILLIS)
                             } catch (_: InterruptedException) {
-                                if (!closed && terminalFailure == null) {
+                                if (
+                                    !closed &&
+                                    terminalFailure == null &&
+                                    configuration === binding.configuration
+                                ) {
                                     Thread.currentThread().interrupt()
                                     return
                                 }
@@ -921,16 +1120,25 @@ internal class DirectDisplayVideoPipeline(
     /**
      * Emit one codec-consumed key-frame event unless shutdown or failure won the race.
      */
-    private fun onBackendKeyFrameSubmitted(frameId: Long) {
+    private fun onBackendKeyFrameSubmitted(
+        selected: SupportedConfiguration,
+        frameId: Long,
+    ) {
         val shouldDispatch =
             synchronized(lock) {
-                !closed && terminalFailure == null
+                !closed &&
+                    terminalFailure == null &&
+                    configuration === selected &&
+                    backendConfiguration === selected
             }
         if (shouldDispatch) {
             dispatch {
                 val stillActive =
                     synchronized(lock) {
-                        !closed && terminalFailure == null
+                        !closed &&
+                            terminalFailure == null &&
+                            configuration === selected &&
+                            backendConfiguration === selected
                     }
                 if (stillActive) {
                     listener.onKeyFrameSubmitted(frameId)
@@ -942,10 +1150,19 @@ internal class DirectDisplayVideoPipeline(
     /**
      * Emit the first successful decoded output-buffer release to the Surface.
      */
-    private fun onBackendFrameReleasedToSurface(frameId: Long) {
+    private fun onBackendFrameReleasedToSurface(
+        selected: SupportedConfiguration,
+        frameId: Long,
+    ) {
         val shouldDispatch =
             synchronized(lock) {
-                if (closed || terminalFailure != null || firstSurfaceReleaseReported) {
+                if (
+                    closed ||
+                    terminalFailure != null ||
+                    configuration !== selected ||
+                    backendConfiguration !== selected ||
+                    firstSurfaceReleaseReported
+                ) {
                     false
                 } else {
                     firstSurfaceReleaseReported = true
@@ -958,6 +1175,8 @@ internal class DirectDisplayVideoPipeline(
                     synchronized(lock) {
                         !closed &&
                             terminalFailure == null &&
+                            configuration === selected &&
+                            backendConfiguration === selected &&
                             firstSurfaceReleaseReported
                     }
                 if (stillActive) {
@@ -988,10 +1207,19 @@ internal class DirectDisplayVideoPipeline(
     /**
      * Emit the first actual Surface presentation once.
      */
-    private fun onBackendFrameRendered(frameId: Long) {
+    private fun onBackendFrameRendered(
+        selected: SupportedConfiguration,
+        frameId: Long,
+    ) {
         val shouldDispatch =
             synchronized(lock) {
-                if (closed || terminalFailure != null || firstFrameRenderedReported) {
+                if (
+                    closed ||
+                    terminalFailure != null ||
+                    configuration !== selected ||
+                    backendConfiguration !== selected ||
+                    firstFrameRenderedReported
+                ) {
                     false
                 } else {
                     firstFrameRenderedReported = true
@@ -1004,6 +1232,8 @@ internal class DirectDisplayVideoPipeline(
                     synchronized(lock) {
                         !closed &&
                             terminalFailure == null &&
+                            configuration === selected &&
+                            backendConfiguration === selected &&
                             firstFrameRenderedReported
                     }
                 if (stillActive) {
@@ -1016,9 +1246,7 @@ internal class DirectDisplayVideoPipeline(
     /**
      * Enter a terminal failure state and clear queued ownership.
      */
-    private fun failLocked(
-        reason: DirectDisplayVideoDecoderFailureReason,
-    ): DirectDisplayVideoDecoderFailure {
+    private fun failLocked(reason: DirectDisplayVideoDecoderFailureReason): DirectDisplayVideoDecoderFailure {
         val failure = DirectDisplayVideoDecoderFailure(reason)
         terminalFailure = failure
         discardQueuedLocked()
@@ -1152,6 +1380,12 @@ internal class DirectDisplayVideoPipeline(
     private data class WorkerFrame(
         val frame: DirectDisplayVideoFrame?,
         val flushBeforeSubmit: Boolean,
+    )
+
+    /** One worker-owned backend paired with the exact configuration that created it. */
+    private data class BackendBinding(
+        val backend: DirectDisplayVideoBackend,
+        val configuration: SupportedConfiguration,
     )
 
     private companion object {

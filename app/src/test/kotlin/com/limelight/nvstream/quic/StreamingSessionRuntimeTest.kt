@@ -853,6 +853,109 @@ class StreamingSessionRuntimeTest {
     }
 
     /**
+     * Verifies the runtime admits one active-plus-successor callback overlap, publishes commit
+     * before successor media, and lowers back to one generation only after that commit callback.
+     */
+    @Test
+    fun replacementOverlapBudgetIsFencedByCommittedCallback() {
+        val callbacks = ArrayDeque<Runnable>()
+        val events = ArrayList<StreamingSessionEvent>()
+        val factory = FakeStreamingActorFactory()
+        val runtime =
+            runtime(
+                MutableBindingLookup(testBinding()),
+                factory,
+                Executor(callbacks::addLast),
+            )
+        try {
+            val handle =
+                startedHandle(
+                    runtime.startStreamingSession(request()) {
+                        events.add(it)
+                    },
+                )
+            val actor = factory.actors.single()
+            drain(callbacks)
+            actor.ready(admissionResponse())
+            drain(callbacks)
+
+            val predecessorReady =
+                sessionReadyRequest(VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES)
+            assertEquals(3L, handle.sendSessionReadyRequest(predecessorReady))
+            val successorRequest = startSessionRequest(displaySeed = 81)
+            val preparation = replacementPreparation()
+            val successorReady =
+                replacementReadyRequest(
+                    preparation,
+                    VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES,
+                )
+            assertEquals(3L, handle.prepareSessionReplacement(successorRequest))
+            actor.replacementPrepared(successorRequest, preparation)
+            assertEquals(3L, handle.commitSessionReplacement(successorReady))
+
+            actor.control(
+                122,
+                ByteArray(VideoReceiveLimits.CONTROL_CALLBACK_HEADROOM_BYTES),
+                false,
+            )
+            repeat(VideoReceiveLimits.MAXIMUM_IN_FLIGHT_FRAMES) { index ->
+                actor.videoAccessUnit(
+                    ByteArray(VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES),
+                    keyFrame = index == 0,
+                    frameId = 101L + index,
+                    codecConfigurationGeneration = 7,
+                )
+            }
+            actor.replacementCommitted(
+                startSessionResponse(),
+                preparation,
+                successorReady,
+                correlationId = 6,
+                directInputReady = false,
+            )
+            repeat(VideoReceiveLimits.MAXIMUM_IN_FLIGHT_FRAMES) { index ->
+                actor.videoAccessUnit(
+                    ByteArray(VideoReceiveLimits.MINIMUM_ACCESS_UNIT_BYTES),
+                    keyFrame = index == 0,
+                    frameId = 201L + index,
+                    codecConfigurationGeneration = 7,
+                )
+            }
+            actor.control(
+                122L + VideoReceiveLimits.CONTROL_CALLBACK_HEADROOM_BYTES,
+                ByteArray(VideoReceiveLimits.CONTROL_CALLBACK_HEADROOM_BYTES),
+                false,
+            )
+
+            assertEquals(0, actor.resourceLimitCloseCalls.get())
+            assertNull(handle.prepareSessionReplacement(successorRequest))
+            drain(callbacks)
+            assertEquals(0, actor.resourceLimitCloseCalls.get())
+            val committedIndex =
+                events.indexOfFirst {
+                    it is StreamingSessionEvent.SessionReplacementCommitted
+                }
+            val successorFrameIndex =
+                events.indexOfFirst {
+                    it is StreamingSessionEvent.VideoAccessUnit && it.frameId == 201L
+                }
+            assertTrue(committedIndex >= 0)
+            assertTrue(committedIndex < successorFrameIndex)
+            assertEquals(3L, handle.prepareSessionReplacement(successorRequest))
+            assertEquals(2, actor.replacementPrepareCalls.get())
+
+            actor.replacementInputReady(preparation.successor.sessionWireId)
+            drain(callbacks)
+            val inputReady =
+                events.last() as StreamingSessionEvent.SessionReplacementInputReady
+            assertEquals(preparation.successor.sessionWireId, inputReady.sessionWireId)
+        } finally {
+            runtime.close()
+            drain(callbacks)
+        }
+    }
+
+    /**
      * Verifies the public handle routes typed non-blocking Control and input writes only to its
      * exact current READY actor and defensively owns every caller array accepted by typed methods.
      */
@@ -1929,6 +2032,9 @@ class StreamingSessionRuntimeTest {
         val displayCatalogRequestCalls = AtomicInteger()
         val startSessionRequestCalls = AtomicInteger()
         val sessionReadyRequestCalls = AtomicInteger()
+        val replacementPrepareCalls = AtomicInteger()
+        val replacementCommitCalls = AtomicInteger()
+        val replacementCancelCalls = AtomicInteger()
         val requestIdrCalls = AtomicInteger()
         val confirmVideoRecoveryCalls = AtomicInteger()
         val touchSubmitCalls = AtomicInteger()
@@ -1936,6 +2042,8 @@ class StreamingSessionRuntimeTest {
         val finishCalls = AtomicInteger()
         val lastStartSessionRequest = AtomicReference<StartSessionRequest?>()
         val lastSessionReadyRequest = AtomicReference<SessionReadyRequest?>()
+        val lastReplacementStartRequest = AtomicReference<StartSessionRequest?>()
+        val lastReplacementReadyRequest = AtomicReference<SessionReadyRequest?>()
         val lastConfirmedRecoveryFrameId = AtomicLong()
         val lastTouchUpdate = AtomicReference<DirectDisplayTouchUpdate?>()
         val lastPingToken = AtomicReference<ByteArray?>()
@@ -1975,6 +2083,23 @@ class StreamingSessionRuntimeTest {
         override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? {
             sessionReadyRequestCalls.incrementAndGet()
             lastSessionReadyRequest.set(request)
+            return requestResult.get()
+        }
+
+        override fun prepareSessionReplacement(successor: StartSessionRequest): Long? {
+            replacementPrepareCalls.incrementAndGet()
+            lastReplacementStartRequest.set(successor)
+            return requestResult.get()
+        }
+
+        override fun commitSessionReplacement(successor: SessionReadyRequest): Long? {
+            replacementCommitCalls.incrementAndGet()
+            lastReplacementReadyRequest.set(successor)
+            return requestResult.get()
+        }
+
+        override fun cancelSessionReplacement(): Long? {
+            replacementCancelCalls.incrementAndGet()
             return requestResult.get()
         }
 
@@ -2169,6 +2294,47 @@ class StreamingSessionRuntimeTest {
                     request,
                     correlationId,
                     status,
+                ),
+            )
+        }
+
+        fun replacementPrepared(
+            request: StartSessionRequest,
+            response: PrepareSessionReplacementResponse,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.SessionReplacementPrepared(
+                    41,
+                    request,
+                    response,
+                ),
+            )
+        }
+
+        fun replacementCommitted(
+            predecessor: StartSessionResponse,
+            preparation: PrepareSessionReplacementResponse,
+            request: SessionReadyRequest,
+            correlationId: Long,
+            directInputReady: Boolean,
+        ) {
+            listener.onEvent(
+                StreamingConnectionEvent.SessionReplacementCommitted(
+                    41,
+                    predecessor,
+                    preparation,
+                    request,
+                    correlationId,
+                    directInputReady,
+                ),
+            )
+        }
+
+        fun replacementInputReady(sessionWireId: Long) {
+            listener.onEvent(
+                StreamingConnectionEvent.SessionReplacementInputReady(
+                    41,
+                    sessionWireId,
                 ),
             )
         }
@@ -2387,9 +2553,9 @@ class StreamingSessionRuntimeTest {
                     QuicDisplayTarget.FLAG_METADATA_KNOWN,
             )
 
-        fun startSessionRequest(): StartSessionRequest =
+        fun startSessionRequest(displaySeed: Int = 1): StartSessionRequest =
             StartSessionRequest(
-                ByteArray(16) { (it + 1).toByte() },
+                ByteArray(16) { (it + displaySeed).toByte() },
                 7,
                 1_920,
                 1_080,
@@ -2401,11 +2567,15 @@ class StreamingSessionRuntimeTest {
                 QuicVideoChroma.YUV420,
             )
 
-        fun startSessionResponse(): StartSessionResponse =
+        fun startSessionResponse(
+            correlationId: Long = 3,
+            sessionSeed: Int = 33,
+            sessionWireId: Long = 0x0102_0304,
+        ): StartSessionResponse =
             StartSessionResponse(
-                3,
-                ByteArray(16) { (it + 33).toByte() },
-                0x0102_0304,
+                correlationId,
+                ByteArray(16) { (it + sessionSeed).toByte() },
+                sessionWireId,
                 1,
                 1_200,
                 1_152,
@@ -2441,6 +2611,33 @@ class StreamingSessionRuntimeTest {
                 maximumVideoAccessUnitBytes,
             )
         }
+
+        fun replacementPreparation(): PrepareSessionReplacementResponse =
+            PrepareSessionReplacementResponse(
+                correlationId = 5,
+                replacementId = ByteArray(16) { (it + 97).toByte() },
+                successor =
+                    startSessionResponse(
+                        correlationId = 5,
+                        sessionSeed = 65,
+                        sessionWireId = 0x0506_0708,
+                    ),
+                commitLifetimeMillis = 15_000,
+            )
+
+        fun replacementReadyRequest(
+            preparation: PrepareSessionReplacementResponse,
+            maximumVideoAccessUnitBytes: Int =
+                VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+        ): SessionReadyRequest =
+            SessionReadyRequest(
+                preparation.successor.copySessionId(),
+                preparation.successor.sessionWireId,
+                preparation.successor.mediaEpoch,
+                1_000,
+                960,
+                maximumVideoAccessUnitBytes,
+            )
 
         fun startedHandle(result: StreamingSessionStartResult): StreamingSessionHandle {
             assertTrue(result is StreamingSessionStartResult.Started)

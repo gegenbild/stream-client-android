@@ -6,6 +6,7 @@ import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.transport.DirectInputSendConfig
+import com.limelight.nvstream.quic.transport.DirectInputSenderTransition
 import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
 import com.limelight.nvstream.quic.transport.MediaReceiveGenerationConfig
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveConfig
@@ -672,6 +673,259 @@ class StreamingQuicConnectionActorTest {
                 fixture.transport.inputDatagrams.all { encoded ->
                     encoded.any { it != 0.toByte() }
                 },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a prepared successor remains invisible until commit, then atomically owns media,
+     * input sequence one, and stale-predecessor callback filtering.
+     */
+    @Test
+    fun replacementCommitPromotesDeferredMediaAndFreshInputGeneration() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.DOWN),
+                ),
+            )
+            val (_, preparation) = fixture.prepareReplacementFromStreaming()
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.MOVE),
+                ),
+            )
+
+            val ready = fixture.replacementReadyRequest(preparation)
+            assertEquals(6L, fixture.actor.commitSessionReplacement(ready))
+            assertTrue(
+                waitUntil {
+                    fixture.transport.preparedVideo
+                        .get()
+                        ?.sessionWireId ==
+                        preparation.successor.sessionWireId
+                },
+            )
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.MOVE),
+                ),
+            )
+
+            fixture.transport.emitVideoAccessUnit(
+                byteArrayOf(0, 0, 0, 1, 0x65),
+                keyFrame = true,
+                frameId = 101,
+                codecConfigurationGeneration =
+                    preparation.successor.video.codecConfigurationGeneration,
+                sessionWireId = preparation.successor.sessionWireId,
+            )
+            fixture.awaitActor()
+            assertTrue(fixture.videoAccessUnits.isEmpty())
+
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0325, 6, ByteArray(0)),
+            )
+            assertTrue(waitUntil { fixture.replacementCommitted.size == 1 })
+            assertTrue(waitUntil { fixture.videoAccessUnits.size == 1 })
+            val committed = fixture.replacementCommitted.single()
+            assertTrue(committed.directInputReady)
+            assertEquals(
+                preparation.successor.sessionWireId,
+                fixture.transport.promotedMediaWireIds.single(),
+            )
+            assertTrue(
+                fixture.events.indexOf(committed) <
+                    fixture.events.indexOf(fixture.videoAccessUnits.single()),
+            )
+
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.MOVE),
+                ),
+            )
+            assertEquals(
+                1L,
+                fixture.inputCodec.calls
+                    .last()
+                    .inputSequence,
+            )
+            assertEquals(
+                preparation.successor.sessionWireId,
+                fixture.inputCodec.calls
+                    .last()
+                    .sessionWireId,
+            )
+
+            fixture.transport.emitVideoAccessUnit(
+                byteArrayOf(0, 0, 0, 1, 0x41),
+                keyFrame = false,
+                frameId = 102,
+                codecConfigurationGeneration = acceptedVideo().codecConfigurationGeneration,
+                sessionWireId = 0x0102_0304,
+            )
+            fixture.awaitActor()
+            assertEquals(1, fixture.videoAccessUnits.size)
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies local successor receiver rejection rolls back without sending commit or resetting
+     * predecessor input state, and the retained preparation remains cancellable.
+     */
+    @Test
+    fun replacementReceiverRejectionPreservesPredecessorAndAllowsCancel() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.DOWN),
+                ),
+            )
+            val (_, preparation) = fixture.prepareReplacementFromStreaming()
+            fixture.transport.acceptPreparedMediaConfiguration.set(false)
+
+            assertEquals(
+                6L,
+                fixture.actor.commitSessionReplacement(
+                    fixture.replacementReadyRequest(preparation),
+                ),
+            )
+            assertTrue(waitUntil { fixture.replacementLocalFailures.size == 1 })
+            val failure = fixture.replacementLocalFailures.single()
+            assertEquals(SessionReplacementStage.COMMIT, failure.stage)
+            assertEquals(
+                SessionReplacementLocalFailureReason.MEDIA_RECEIVER_REJECTED,
+                failure.reason,
+            )
+            assertEquals(4, fixture.transport.sends.size)
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.UP),
+                ),
+            )
+            assertEquals(
+                2L,
+                fixture.inputCodec.calls
+                    .last()
+                    .inputSequence,
+            )
+            assertNull(fixture.failed.get())
+
+            assertEquals(7L, fixture.actor.cancelSessionReplacement())
+            assertTrue(waitUntil { fixture.transport.sends.size == 5 })
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0326, 7, ByteArray(0)),
+            )
+            assertTrue(waitUntil { fixture.replacementCancelled.size == 1 })
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies Host commit rejection destroys only the dormant native generation and leaves the
+     * predecessor stream and input sender usable.
+     */
+    @Test
+    fun replacementCommitConflictCancelsSuccessorAndKeepsPredecessor() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+            val (_, preparation) = fixture.prepareReplacementFromStreaming()
+            val ready = fixture.replacementReadyRequest(preparation)
+            assertEquals(6L, fixture.actor.commitSessionReplacement(ready))
+            assertTrue(waitUntil { fixture.transport.sends.size == 5 })
+
+            fixture.emitNextDirectControlFrame(
+                controlFrame(
+                    messageType = 0x0325,
+                    flags = 3,
+                    correlationId = 6,
+                    payload = ByteArray(0),
+                    status = ProtocolV1FailureStatus.CONFLICT.wireValue,
+                ),
+            )
+            assertTrue(waitUntil { fixture.replacementCommitFailures.size == 1 })
+            assertEquals(
+                preparation.successor.sessionWireId,
+                fixture.transport.cancelledMediaWireIds.single(),
+            )
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.DOWN),
+                ),
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies a committed successor fences input until asynchronous predecessor lane retirement
+     * publishes the exact successor readiness event.
+     */
+    @Test
+    fun replacementInputRetirementFencesTouchesUntilNativeReady() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+            val (_, preparation) = fixture.prepareReplacementFromStreaming()
+            fixture.transport.inputReplacementTransition.set(
+                DirectInputSenderTransition.RETIRING,
+            )
+            assertEquals(
+                6L,
+                fixture.actor.commitSessionReplacement(
+                    fixture.replacementReadyRequest(preparation),
+                ),
+            )
+            assertTrue(waitUntil { fixture.transport.sends.size == 5 })
+            fixture.emitNextDirectControlFrame(
+                controlResponseFrame(0x0325, 6, ByteArray(0)),
+            )
+            assertTrue(waitUntil { fixture.replacementCommitted.size == 1 })
+            assertFalse(fixture.replacementCommitted.single().directInputReady)
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.DOWN),
+                ),
+            )
+
+            fixture.transport.emitDirectInputSenderReady(
+                preparation.successor.sessionWireId,
+            )
+            assertTrue(waitUntil { fixture.replacementInputReady.size == 1 })
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.DOWN),
+                ),
+            )
+            assertEquals(
+                1L,
+                fixture.inputCodec.calls
+                    .last()
+                    .inputSequence,
             )
             assertNull(fixture.failed.get())
         } finally {
@@ -3430,6 +3684,24 @@ class StreamingQuicConnectionActorTest {
             CopyOnWriteArrayList<StreamingConnectionEvent.SessionReadySucceeded>()
         val sessionReadyFailures =
             CopyOnWriteArrayList<StreamingConnectionEvent.SessionReadyRequestFailed>()
+        val replacementPrepared =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReplacementPrepared>()
+        val replacementPrepareFailures =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReplacementPrepareRequestFailed>()
+        val replacementCommitted =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReplacementCommitted>()
+        val replacementCommitFailures =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReplacementCommitRequestFailed>()
+        val replacementCancelled =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReplacementCancelled>()
+        val replacementCancelFailures =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReplacementCancelRequestFailed>()
+        val replacementLocalFailures =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReplacementFailedLocally>()
+        val replacementExpirations =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReplacementExpired>()
+        val replacementInputReady =
+            CopyOnWriteArrayList<StreamingConnectionEvent.SessionReplacementInputReady>()
         val requestIdrSuccesses =
             CopyOnWriteArrayList<StreamingConnectionEvent.RequestIdrSucceeded>()
         val requestIdrFailures =
@@ -3498,6 +3770,42 @@ class StreamingQuicConnectionActorTest {
 
                         is StreamingConnectionEvent.SessionReadyRequestFailed -> {
                             sessionReadyFailures.add(it)
+                        }
+
+                        is StreamingConnectionEvent.SessionReplacementPrepared -> {
+                            replacementPrepared.add(it)
+                        }
+
+                        is StreamingConnectionEvent.SessionReplacementPrepareRequestFailed -> {
+                            replacementPrepareFailures.add(it)
+                        }
+
+                        is StreamingConnectionEvent.SessionReplacementCommitted -> {
+                            replacementCommitted.add(it)
+                        }
+
+                        is StreamingConnectionEvent.SessionReplacementCommitRequestFailed -> {
+                            replacementCommitFailures.add(it)
+                        }
+
+                        is StreamingConnectionEvent.SessionReplacementCancelled -> {
+                            replacementCancelled.add(it)
+                        }
+
+                        is StreamingConnectionEvent.SessionReplacementCancelRequestFailed -> {
+                            replacementCancelFailures.add(it)
+                        }
+
+                        is StreamingConnectionEvent.SessionReplacementFailedLocally -> {
+                            replacementLocalFailures.add(it)
+                        }
+
+                        is StreamingConnectionEvent.SessionReplacementExpired -> {
+                            replacementExpirations.add(it)
+                        }
+
+                        is StreamingConnectionEvent.SessionReplacementInputReady -> {
+                            replacementInputReady.add(it)
                         }
 
                         is StreamingConnectionEvent.RequestIdrSucceeded -> {
@@ -3628,6 +3936,45 @@ class StreamingQuicConnectionActorTest {
             return readyRequest
         }
 
+        fun prepareReplacementFromStreaming(): Pair<StartSessionRequest, PrepareSessionReplacementResponse> {
+            val successorRequest =
+                startSessionRequest(
+                    displaySeed = 81,
+                    catalogRevision = 8,
+                )
+            val successor =
+                startSessionResponse(
+                    correlationId = 5,
+                    sessionSeed = 65,
+                    sessionWireId = 0x0506_0708,
+                )
+            val response =
+                PrepareSessionReplacementResponse(
+                    correlationId = 5,
+                    replacementId = ByteArray(16) { (it + 97).toByte() },
+                    successor = successor,
+                    commitLifetimeMillis = 15_000,
+                )
+            controlCodec.replacementPrepareResponse = response
+            assertEquals(5L, actor.prepareSessionReplacement(successorRequest))
+            assertTrue(waitUntil { transport.sends.size == 4 })
+            emitNextDirectControlFrame(
+                controlResponseFrame(0x0324, 5, byteArrayOf(9)),
+            )
+            assertTrue(waitUntil { replacementPrepared.size == 1 })
+            return Pair(successorRequest, response)
+        }
+
+        fun replacementReadyRequest(preparation: PrepareSessionReplacementResponse): SessionReadyRequest =
+            SessionReadyRequest(
+                preparation.successor.copySessionId(),
+                preparation.successor.sessionWireId,
+                preparation.successor.mediaEpoch,
+                1_000,
+                960,
+                DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
+            )
+
         fun emitNextDirectControlFrame(frame: ByteArray) {
             transport.emitData(nextDirectControlOffset, frame)
             nextDirectControlOffset += frame.size
@@ -3674,8 +4021,16 @@ class StreamingQuicConnectionActorTest {
         val audioConfigureCalls = AtomicInteger()
         val audioResetCalls = AtomicInteger()
         val configuredAudio = AtomicReference<OpusAudioReceiveConfig?>()
+        val preparedMediaConfigurations =
+            CopyOnWriteArrayList<MediaReceiveGenerationConfig>()
+        val promotedMediaWireIds = CopyOnWriteArrayList<Long>()
+        val cancelledMediaWireIds = CopyOnWriteArrayList<Long>()
+        val preparedVideo = AtomicReference<H264VideoReceiveConfig?>()
+        val preparedAudio = AtomicReference<OpusAudioReceiveConfig?>()
         val inputConfigureCalls = AtomicInteger()
         val configuredInput = AtomicReference<DirectInputSendConfig?>()
+        val inputReplacementPredecessors = CopyOnWriteArrayList<Long>()
+        val replacementInputConfigurations = CopyOnWriteArrayList<DirectInputSendConfig>()
         val reliableInputFrames = CopyOnWriteArrayList<ByteArray>()
         val inputDatagrams = CopyOnWriteArrayList<ByteArray>()
         val reliableInputReferences = CopyOnWriteArrayList<ByteArray>()
@@ -3697,6 +4052,11 @@ class StreamingQuicConnectionActorTest {
         val acceptAudioConfiguration = AtomicBoolean(true)
         val acceptAudioReset = AtomicBoolean(true)
         val acceptInputConfiguration = AtomicBoolean(true)
+        val acceptPreparedMediaConfiguration = AtomicBoolean(true)
+        val acceptPreparedMediaPromotion = AtomicBoolean(true)
+        val acceptPreparedMediaCancellation = AtomicBoolean(true)
+        val inputReplacementTransition =
+            AtomicReference(DirectInputSenderTransition.READY)
         val acceptReliableInput = AtomicBoolean(true)
         val acceptInputDatagram = AtomicBoolean(true)
 
@@ -3749,9 +4109,7 @@ class StreamingQuicConnectionActorTest {
             return true
         }
 
-        override fun installInitialMediaReceiveGeneration(
-            config: MediaReceiveGenerationConfig,
-        ): Boolean {
+        override fun installInitialMediaReceiveGeneration(config: MediaReceiveGenerationConfig): Boolean {
             configureVideoAction?.invoke()
             videoConfigureCalls.incrementAndGet()
             configuredVideo.set(config.video)
@@ -3769,13 +4127,39 @@ class StreamingQuicConnectionActorTest {
             return true
         }
 
-        override fun prepareMediaReceiveGeneration(
-            config: MediaReceiveGenerationConfig,
-        ): Boolean = false
+        override fun prepareMediaReceiveGeneration(config: MediaReceiveGenerationConfig): Boolean {
+            if (!acceptPreparedMediaConfiguration.get()) {
+                return false
+            }
+            preparedMediaConfigurations.add(config)
+            preparedVideo.set(config.video)
+            preparedAudio.set(config.audio)
+            return true
+        }
 
-        override fun promotePreparedMediaReceiveGeneration(sessionWireId: Long): Boolean = false
+        override fun promotePreparedMediaReceiveGeneration(sessionWireId: Long): Boolean {
+            if (!acceptPreparedMediaPromotion.get() ||
+                preparedVideo.get()?.sessionWireId != sessionWireId
+            ) {
+                return false
+            }
+            promotedMediaWireIds.add(sessionWireId)
+            configuredVideo.set(preparedVideo.getAndSet(null))
+            configuredAudio.set(preparedAudio.getAndSet(null))
+            return true
+        }
 
-        override fun cancelPreparedMediaReceiveGeneration(sessionWireId: Long): Boolean = false
+        override fun cancelPreparedMediaReceiveGeneration(sessionWireId: Long): Boolean {
+            if (!acceptPreparedMediaCancellation.get() ||
+                preparedVideo.get()?.sessionWireId != sessionWireId
+            ) {
+                return false
+            }
+            cancelledMediaWireIds.add(sessionWireId)
+            preparedVideo.set(null)
+            preparedAudio.set(null)
+            return true
+        }
 
         override fun resetActiveMediaReceiveGeneration(sessionWireId: Long): Boolean {
             audioResetCalls.incrementAndGet()
@@ -3786,6 +4170,19 @@ class StreamingQuicConnectionActorTest {
             inputConfigureCalls.incrementAndGet()
             configuredInput.set(config)
             return acceptInputConfiguration.get()
+        }
+
+        override fun replaceDirectInputSender(
+            predecessorSessionWireId: Long,
+            config: DirectInputSendConfig,
+        ): DirectInputSenderTransition {
+            inputReplacementPredecessors.add(predecessorSessionWireId)
+            replacementInputConfigurations.add(config)
+            val transition = inputReplacementTransition.get()
+            if (transition != DirectInputSenderTransition.REJECTED) {
+                configuredInput.set(config)
+            }
+            return transition
         }
 
         override fun sendDirectInputReliable(frame: ByteArray): Boolean {
@@ -3876,6 +4273,7 @@ class StreamingQuicConnectionActorTest {
             keyFrame: Boolean,
             frameId: Long,
             codecConfigurationGeneration: Long,
+            sessionWireId: Long = requireNotNull(configuredVideo.get()).sessionWireId,
         ) {
             val ownedBytes = bytes.clone()
             emittedVideoByteReferences.add(ownedBytes)
@@ -3884,7 +4282,7 @@ class StreamingQuicConnectionActorTest {
                     generation,
                     9_000 + frameId,
                     ownedBytes,
-                    requireNotNull(configuredVideo.get()).sessionWireId,
+                    sessionWireId,
                     keyFrame,
                     frameId,
                     codecConfigurationGeneration,
@@ -3899,12 +4297,13 @@ class StreamingQuicConnectionActorTest {
         fun emitVideoRecoveryRequired(
             reason: QuicVideoRecoveryReason =
                 QuicVideoRecoveryReason.REASSEMBLY_WINDOW_EXHAUSTED,
+            sessionWireId: Long = requireNotNull(configuredVideo.get()).sessionWireId,
         ) {
             listener.onEvent(
                 QuicTransportEvent.VideoRecoveryRequired(
                     generation,
                     9_999,
-                    requireNotNull(configuredVideo.get()).sessionWireId,
+                    sessionWireId,
                     reason,
                 ),
             )
@@ -3915,6 +4314,7 @@ class StreamingQuicConnectionActorTest {
             firstPcmSampleIndex: Long,
             recoveredPacketCount: Int,
             concealedPacketCount: Int,
+            sessionWireId: Long = requireNotNull(configuredAudio.get()).sessionWireId,
         ) {
             val ownedPcm = interleavedPcm.clone()
             emittedAudioPcmReferences.add(ownedPcm)
@@ -3923,7 +4323,7 @@ class StreamingQuicConnectionActorTest {
                     generation,
                     10_000 + firstPcmSampleIndex,
                     ownedPcm,
-                    requireNotNull(configuredAudio.get()).sessionWireId,
+                    sessionWireId,
                     firstPcmSampleIndex,
                     recoveredPacketCount,
                     concealedPacketCount,
@@ -3933,6 +4333,16 @@ class StreamingQuicConnectionActorTest {
             } finally {
                 event.clear()
             }
+        }
+
+        fun emitDirectInputSenderReady(sessionWireId: Long) {
+            listener.onEvent(
+                QuicTransportEvent.DirectInputSenderReady(
+                    generation,
+                    11_000,
+                    sessionWireId,
+                ),
+            )
         }
 
         fun emitClosed(
@@ -4147,6 +4557,12 @@ class StreamingQuicConnectionActorTest {
         val pingTokens = CopyOnWriteArrayList<ByteArray>()
         val startSessionRequests = CopyOnWriteArrayList<StartSessionRequest>()
         val sessionReadyRequests = CopyOnWriteArrayList<SessionReadyRequest>()
+        val replacementPrepareRequests =
+            CopyOnWriteArrayList<PrepareSessionReplacementRequest>()
+        val replacementCommitRequests =
+            CopyOnWriteArrayList<CommitSessionReplacementRequest>()
+        val replacementCancelRequests =
+            CopyOnWriteArrayList<CancelSessionReplacementRequest>()
         val requestIdrRequests = CopyOnWriteArrayList<RequestIdrRequest>()
         val requestIdrCorrelations = CopyOnWriteArrayList<Long>()
         val requestCalls = AtomicInteger()
@@ -4154,6 +4570,9 @@ class StreamingQuicConnectionActorTest {
         val pingCalls = AtomicInteger()
         val startSessionRequestCalls = AtomicInteger()
         val sessionReadyRequestCalls = AtomicInteger()
+        val replacementPrepareRequestCalls = AtomicInteger()
+        val replacementCommitRequestCalls = AtomicInteger()
+        val replacementCancelRequestCalls = AtomicInteger()
         val requestIdrRequestCalls = AtomicInteger()
         var requestFrameSizeOverride: Int? = null
         var pingFrameSizeOverride: Int? = null
@@ -4162,6 +4581,7 @@ class StreamingQuicConnectionActorTest {
         var hostInfoResponse: HostInfoResponse? = null
         var displayCatalogSnapshot: DisplayCatalogSnapshot? = null
         var startSessionResponse: StartSessionResponse? = null
+        var replacementPrepareResponse: PrepareSessionReplacementResponse? = null
         var requestIdrSelectedRepair = QuicVideoRepair.IDR
 
         override fun encodeGetHostInfoRequest(correlationId: Long): ByteArray {
@@ -4225,6 +4645,49 @@ class StreamingQuicConnectionActorTest {
             sessionReadyRequestCalls.incrementAndGet()
             require(correlationId >= 3)
             sessionReadyRequests.add(request)
+            return ByteArray(24).also {
+                encodedReferences.add(it)
+            }
+        }
+
+        override fun encodePrepareSessionReplacementRequest(
+            correlationId: Long,
+            request: PrepareSessionReplacementRequest,
+        ): ByteArray {
+            replacementPrepareRequestCalls.incrementAndGet()
+            require(correlationId >= 3)
+            replacementPrepareRequests.add(request)
+            return ByteArray(24).also {
+                encodedReferences.add(it)
+            }
+        }
+
+        override fun decodePrepareSessionReplacementResponse(responseFrame: ByteArray): PrepareSessionReplacementResponse {
+            require(responseFrame.size >= 24)
+            return requireNotNull(replacementPrepareResponse) {
+                "Fake replacement preparation response is unavailable"
+            }
+        }
+
+        override fun encodeCommitSessionReplacementRequest(
+            correlationId: Long,
+            request: CommitSessionReplacementRequest,
+        ): ByteArray {
+            replacementCommitRequestCalls.incrementAndGet()
+            require(correlationId >= 3)
+            replacementCommitRequests.add(request)
+            return ByteArray(24).also {
+                encodedReferences.add(it)
+            }
+        }
+
+        override fun encodeCancelSessionReplacementRequest(
+            correlationId: Long,
+            request: CancelSessionReplacementRequest,
+        ): ByteArray {
+            replacementCancelRequestCalls.incrementAndGet()
+            require(correlationId >= 3)
+            replacementCancelRequests.add(request)
             return ByteArray(24).also {
                 encodedReferences.add(it)
             }
@@ -4307,10 +4770,13 @@ class StreamingQuicConnectionActorTest {
             return DirectDisplayTouchUpdate(phase, contact)
         }
 
-        fun startSessionRequest(): StartSessionRequest =
+        fun startSessionRequest(
+            displaySeed: Int = 1,
+            catalogRevision: Long = 7,
+        ): StartSessionRequest =
             StartSessionRequest(
-                ByteArray(16) { (it + 1).toByte() },
-                7,
+                ByteArray(16) { (it + displaySeed).toByte() },
+                catalogRevision,
                 1_920,
                 1_080,
                 60,
@@ -4345,11 +4811,13 @@ class StreamingQuicConnectionActorTest {
         fun startSessionResponse(
             correlationId: Long,
             video: AcceptedVideoConfiguration = acceptedVideo(),
+            sessionSeed: Int = 33,
+            sessionWireId: Long = 0x0102_0304,
         ): StartSessionResponse =
             StartSessionResponse(
                 correlationId,
-                ByteArray(16) { (it + 33).toByte() },
-                0x0102_0304,
+                ByteArray(16) { (it + sessionSeed).toByte() },
+                sessionWireId,
                 1,
                 1_200,
                 1_152,

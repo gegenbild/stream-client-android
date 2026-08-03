@@ -42,97 +42,128 @@ internal const val DIRECT_DISPLAY_CALLBACK_THREAD_NAME =
  * @param callbackExecutor Executor receiving listener callbacks.
  * @param limits Hard encoded-frame ownership limits.
  */
-class DirectDisplayVideoDecoder @JvmOverloads constructor(
-    surface: Surface,
-    listener: DirectDisplayVideoDecoderListener,
-    callbackExecutor: Executor = AndroidMainThreadExecutor(),
-    limits: DirectDisplayVideoDecoderLimits = DirectDisplayVideoDecoderLimits(),
-) : Closeable {
-    private val pipeline: DirectDisplayVideoPipeline
+class DirectDisplayVideoDecoder
+    @JvmOverloads
+    constructor(
+        surface: Surface,
+        listener: DirectDisplayVideoDecoderListener,
+        callbackExecutor: Executor = AndroidMainThreadExecutor(),
+        limits: DirectDisplayVideoDecoderLimits = DirectDisplayVideoDecoderLimits(),
+    ) : Closeable {
+        private val pipeline: DirectDisplayVideoPipeline
 
-    init {
-        if (!DirectDisplayVideoPlatform.isSupported(Build.VERSION.SDK_INT)) {
-            throw UnsupportedOperationException(
-                "direct-display decoding requires Android API " +
-                    DirectDisplayVideoPlatform.MINIMUM_API_LEVEL +
-                    " or newer",
-            )
+        init {
+            if (!DirectDisplayVideoPlatform.isSupported(Build.VERSION.SDK_INT)) {
+                throw UnsupportedOperationException(
+                    "direct-display decoding requires Android API " +
+                        DirectDisplayVideoPlatform.MINIMUM_API_LEVEL +
+                        " or newer",
+                )
+            }
+            require(surface.isValid) {
+                "surface must be valid"
+            }
+            pipeline =
+                DirectDisplayVideoPipeline(
+                    limits,
+                    callbackExecutor,
+                    listener,
+                    AndroidMediaCodecVideoBackendFactory(surface),
+                )
         }
-        require(surface.isValid) {
-            "surface must be valid"
-        }
-        pipeline =
-            DirectDisplayVideoPipeline(
-                limits,
-                callbackExecutor,
-                listener,
-                AndroidMediaCodecVideoBackendFactory(surface),
+
+        /**
+         * Validate and asynchronously create the initial decoder configuration.
+         *
+         * <p>The initial direct-display profile accepts only H.264 Baseline, Main, Extended, or High
+         * profile with SDR, 8-bit, 4:2:0 output. An exact duplicate is idempotent; passing a
+         * different configuration through this initial-only method is terminal. In-connection
+         * changes must use [prepareReplacement] and [commitReplacement].
+         * [DirectDisplayVideoConfigureResult.ACCEPTED] means validation and queueing only; wait for
+         * [DirectDisplayVideoDecoderListener.onConfigurationReady] before advertising session
+         * readiness.
+         *
+         * @param configuration Successful START_SESSION Video proposal.
+         * @return Exact configuration outcome.
+         */
+        fun configure(configuration: AcceptedVideoConfiguration): DirectDisplayVideoConfigureResult = pipeline.configure(configuration)
+
+        /**
+         * Validate and retain a dormant successor configuration without disturbing current playback.
+         *
+         * <p>This must complete before the session-replacement commit is submitted to the Host. A
+         * successful preparation owns no additional MediaCodec instance.
+         *
+         * @param configuration Successful replacement preparation Video proposal.
+         * @return Exact preparation outcome.
+         */
+        fun prepareReplacement(configuration: AcceptedVideoConfiguration): DirectDisplayVideoReplacementPrepareResult =
+            pipeline.prepareReplacement(configuration)
+
+        /**
+         * Irreversibly switch the worker from the active configuration to its prepared successor.
+         *
+         * <p>The worker releases the predecessor MediaCodec before creating the successor. The output
+         * Surface remains attached and naturally retains the last predecessor frame during this cold
+         * handoff.
+         *
+         * @return Exact commit outcome.
+         */
+        fun commitReplacement(): DirectDisplayVideoReplacementCommitResult = pipeline.commitReplacement()
+
+        /**
+         * Forget a dormant successor after the Host rejects, cancels, or expires the transaction.
+         *
+         * @return Whether a prepared successor was removed.
+         */
+        fun cancelReplacement(): Boolean = pipeline.cancelReplacement()
+
+        /**
+         * Transfer one complete Annex-B access unit to the asynchronous decoder.
+         *
+         * <p>Ownership is transferred for every result. The caller must not read or mutate
+         * [accessUnit] after this call. Rejected bytes are overwritten before return; accepted bytes
+         * are overwritten after codec submission or later discard.
+         *
+         * @param accessUnit Complete H.264 Annex-B access unit.
+         * @param frameId Nonzero protocol frame identifier in `[1, 2^31 - 1]`.
+         * @param keyFrame Whether the Host marked this access unit independently decodable.
+         * @param codecConfigurationGeneration Exact generation accepted by [configure].
+         * @return Exact bounded admission or discard result.
+         */
+        fun submitAccessUnit(
+            accessUnit: ByteArray,
+            frameId: Long,
+            keyFrame: Boolean,
+            codecConfigurationGeneration: Long,
+        ): DirectDisplayVideoSubmitResult =
+            pipeline.submitAccessUnit(
+                accessUnit,
+                frameId,
+                keyFrame,
+                codecConfigurationGeneration,
             )
+
+        /**
+         * Request shutdown and wait up to the pipeline's bounded cleanup interval.
+         *
+         * <p>This operation is idempotent. Queued bytes are overwritten before return. If one vendor
+         * codec call is still in progress at the deadline, the sole worker finishes that call,
+         * overwrites its in-flight bytes, and releases the codec later without emitting callbacks or
+         * starting new codec work.
+         */
+        override fun close() {
+            pipeline.close()
+        }
+
+        /**
+         * Return whether asynchronous codec release and encoded-byte cleanup have completed.
+         *
+         * @return `true` only after the decoder worker has terminated.
+         */
+        val isShutdownComplete: Boolean
+            get() = pipeline.isShutdownComplete()
     }
-
-    /**
-     * Validate and asynchronously create the immutable decoder configuration.
-     *
-     * <p>The initial direct-display profile accepts only H.264 Baseline, Main, Extended, or High
-     * profile with SDR, 8-bit, 4:2:0 output. An exact duplicate is idempotent; any different
-     * configuration after acceptance is terminal. [DirectDisplayVideoConfigureResult.ACCEPTED]
-     * means validation and queueing only; wait for
-     * [DirectDisplayVideoDecoderListener.onConfigurationReady] before advertising session
-     * readiness.
-     *
-     * @param configuration Successful START_SESSION Video proposal.
-     * @return Exact configuration outcome.
-     */
-    fun configure(
-        configuration: AcceptedVideoConfiguration,
-    ): DirectDisplayVideoConfigureResult = pipeline.configure(configuration)
-
-    /**
-     * Transfer one complete Annex-B access unit to the asynchronous decoder.
-     *
-     * <p>Ownership is transferred for every result. The caller must not read or mutate
-     * [accessUnit] after this call. Rejected bytes are overwritten before return; accepted bytes
-     * are overwritten after codec submission or later discard.
-     *
-     * @param accessUnit Complete H.264 Annex-B access unit.
-     * @param frameId Nonzero protocol frame identifier in `[1, 2^31 - 1]`.
-     * @param keyFrame Whether the Host marked this access unit independently decodable.
-     * @param codecConfigurationGeneration Exact generation accepted by [configure].
-     * @return Exact bounded admission or discard result.
-     */
-    fun submitAccessUnit(
-        accessUnit: ByteArray,
-        frameId: Long,
-        keyFrame: Boolean,
-        codecConfigurationGeneration: Long,
-    ): DirectDisplayVideoSubmitResult =
-        pipeline.submitAccessUnit(
-            accessUnit,
-            frameId,
-            keyFrame,
-            codecConfigurationGeneration,
-        )
-
-    /**
-     * Request shutdown and wait up to the pipeline's bounded cleanup interval.
-     *
-     * <p>This operation is idempotent. Queued bytes are overwritten before return. If one vendor
-     * codec call is still in progress at the deadline, the sole worker finishes that call,
-     * overwrites its in-flight bytes, and releases the codec later without emitting callbacks or
-     * starting new codec work.
-     */
-    override fun close() {
-        pipeline.close()
-    }
-
-    /**
-     * Return whether asynchronous codec release and encoded-byte cleanup have completed.
-     *
-     * @return `true` only after the decoder worker has terminated.
-     */
-    val isShutdownComplete: Boolean
-        get() = pipeline.isShutdownComplete()
-}
 
 /**
  * Requests shutdown of one owned thread and waits for a bounded interval.
@@ -263,9 +294,7 @@ private class AndroidMediaCodecVideoBackend(
         }
     }
 
-    override fun submit(
-        frame: DirectDisplayVideoFrame,
-    ): DirectDisplayVideoBackendSubmitResult =
+    override fun submit(frame: DirectDisplayVideoFrame): DirectDisplayVideoBackendSubmitResult =
         codecCall {
             val activeCodec = requireCodec()
             while (true) {
@@ -342,7 +371,10 @@ private class AndroidMediaCodecVideoBackend(
                     val outputIndex =
                         activeCodec.dequeueOutputBuffer(bufferInfo, 0L)
                 ) {
-                    MediaCodec.INFO_TRY_AGAIN_LATER -> return@codecCall
+                    MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        return@codecCall
+                    }
+
                     MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         validateOutputFormat(activeCodec.outputFormat)
                     }
@@ -481,9 +513,7 @@ private class AndroidMediaCodecVideoBackend(
      * @param candidate Ranked decoder candidate.
      * @return `null` after success, or the ordinary failure after complete cleanup.
      */
-    private fun tryStartCandidate(
-        candidate: AndroidMediaCodecVideoCandidate,
-    ): Throwable? {
+    private fun tryStartCandidate(candidate: AndroidMediaCodecVideoCandidate): Throwable? {
         var candidateCodec: MediaCodec? = null
         var candidateStarted = false
         var callbackThread: HandlerThread? = null
@@ -684,8 +714,9 @@ private class AndroidMediaCodecVideoBackend(
         if (performancePointCovers(capabilities)) {
             return DirectDisplayVideoCodecSupport.PERFORMANCE_POINT
         }
-        val videoCapabilities = capabilities.videoCapabilities
-            ?: return DirectDisplayVideoCodecSupport.UNSUPPORTED
+        val videoCapabilities =
+            capabilities.videoCapabilities
+                ?: return DirectDisplayVideoCodecSupport.UNSUPPORTED
         val rotated =
             try {
                 format.width != format.height &&
@@ -707,9 +738,7 @@ private class AndroidMediaCodecVideoBackend(
     /**
      * Trust an API 29+ performance point when it covers either encoded orientation.
      */
-    private fun performancePointCovers(
-        capabilities: MediaCodecInfo.CodecCapabilities,
-    ): Boolean {
+    private fun performancePointCovers(capabilities: MediaCodecInfo.CodecCapabilities): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return false
         }
@@ -739,14 +768,15 @@ private class AndroidMediaCodecVideoBackend(
      * Build the minimal format used only for capability discovery.
      */
     private fun createSelectionMediaFormat(): MediaFormat =
-        MediaFormat.createVideoFormat(
-            MIME_TYPE_H264,
-            format.width,
-            format.height,
-        ).apply {
-            setInteger(MediaFormat.KEY_PROFILE, androidProfile(format.profile))
-            setFloat(MediaFormat.KEY_FRAME_RATE, frameRate().toFloat())
-        }
+        MediaFormat
+            .createVideoFormat(
+                MIME_TYPE_H264,
+                format.width,
+                format.height,
+            ).apply {
+                setInteger(MediaFormat.KEY_PROFILE, androidProfile(format.profile))
+                setFloat(MediaFormat.KEY_FRAME_RATE, frameRate().toFloat())
+            }
 
     /**
      * Build the exact decoder configuration with standard and proven vendor latency hints.
@@ -754,9 +784,7 @@ private class AndroidMediaCodecVideoBackend(
      * @param candidate Candidate receiving the configuration.
      * @return Fresh mutable MediaFormat for the sole configure attempt.
      */
-    private fun createConfiguredMediaFormat(
-        candidate: AndroidMediaCodecVideoCandidate,
-    ): MediaFormat =
+    private fun createConfiguredMediaFormat(candidate: AndroidMediaCodecVideoCandidate): MediaFormat =
         createSelectionMediaFormat().apply {
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, format.maximumAccessUnitBytes)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
@@ -961,12 +989,12 @@ private class AndroidMediaCodecVideoBackend(
         ) {
             visibleWidth =
                 outputFormat.getInteger(CROP_RIGHT_KEY) -
-                    outputFormat.getInteger(CROP_LEFT_KEY) +
-                    1
+                outputFormat.getInteger(CROP_LEFT_KEY) +
+                1
             visibleHeight =
                 outputFormat.getInteger(CROP_BOTTOM_KEY) -
-                    outputFormat.getInteger(CROP_TOP_KEY) +
-                    1
+                outputFormat.getInteger(CROP_TOP_KEY) +
+                1
         } else {
             visibleWidth = outputFormat.getInteger(MediaFormat.KEY_WIDTH)
             visibleHeight = outputFormat.getInteger(MediaFormat.KEY_HEIGHT)
@@ -1050,10 +1078,22 @@ private class AndroidMediaCodecVideoBackend(
          */
         private fun androidProfile(profile: Int): Int =
             when (profile) {
-                66 -> MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
-                77 -> MediaCodecInfo.CodecProfileLevel.AVCProfileMain
-                88 -> MediaCodecInfo.CodecProfileLevel.AVCProfileExtended
-                100 -> MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                66 -> {
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
+                }
+
+                77 -> {
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+                }
+
+                88 -> {
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileExtended
+                }
+
+                100 -> {
+                    MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                }
+
                 else -> {
                     throw DirectDisplayVideoBackendException(
                         DirectDisplayVideoDecoderFailureReason

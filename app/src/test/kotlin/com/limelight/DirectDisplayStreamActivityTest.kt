@@ -178,9 +178,7 @@ class DirectDisplayStreamActivityTest {
         )
     }
 
-    /**
-     * Verifies the direct stream layout uses a centered FIT-capable Surface and local Rotate action.
-     */
+    /** Verifies the stream layout keeps a centered Surface and explicit overlay actions. */
     @Test
     fun streamLayoutProvidesCenteredFitSurfaceAndRotateControl() {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -191,11 +189,17 @@ class DirectDisplayStreamActivityTest {
         val surface = root.findViewById<StreamView>(R.id.direct_display_stream_video)
         val surfaceLayout = surface.layoutParams as FrameLayout.LayoutParams
         val rotate = root.findViewById<Button>(R.id.direct_display_stream_rotate)
+        val switchScreen =
+            root.findViewById<Button>(R.id.direct_display_stream_switch_screen)
 
         assertEquals(Gravity.CENTER, surfaceLayout.gravity)
         assertEquals(
             context.getString(R.string.game_menu_rotate_screen),
             rotate.text.toString(),
+        )
+        assertEquals(
+            context.getString(R.string.direct_display_stream_switch_screen),
+            switchScreen.text.toString(),
         )
     }
 

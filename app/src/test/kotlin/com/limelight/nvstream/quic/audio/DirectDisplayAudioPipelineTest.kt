@@ -1,15 +1,15 @@
 package com.limelight.nvstream.quic.audio
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
 
 /** JVM coverage for the Android-independent direct-display audio pipeline. */
 class DirectDisplayAudioPipelineTest {
@@ -152,6 +152,53 @@ class DirectDisplayAudioPipelineTest {
         }
         assertCleared(first)
         assertCleared(newest)
+    }
+
+    @Test
+    fun sessionReplacementClearsWaitingPredecessorAndReanchorsSuccessor() {
+        val releaseFirstWrite = CountDownLatch(1)
+        val backend = FakeBackend(firstWriteGate = releaseFirstWrite)
+        val pipeline = pipeline(FakeBackendFactory(backend))
+        val inFlightPredecessor = block(1)
+        val waitingPredecessor = block(2)
+        val successor = block(3)
+        try {
+            assertEquals(
+                DirectDisplayAudioReplacementResult.NOT_STARTED,
+                pipeline.resetForSessionReplacement(),
+            )
+            pipeline.start()
+            pipeline.submitPcmBlock(inFlightPredecessor, 0L)
+            assertTrue(backend.firstWriteStarted.await(2, TimeUnit.SECONDS))
+            pipeline.submitPcmBlock(waitingPredecessor, 960L)
+
+            assertEquals(
+                DirectDisplayAudioReplacementResult.RESET,
+                pipeline.resetForSessionReplacement(),
+            )
+            assertCleared(waitingPredecessor)
+            assertEquals(
+                DirectDisplayAudioSubmitResult.ACCEPTED,
+                pipeline.submitPcmBlock(successor, 0L),
+            )
+
+            releaseFirstWrite.countDown()
+            assertTrue(backend.twoCompleteWrites.await(2, TimeUnit.SECONDS))
+            assertEquals(
+                listOf("write:1", "reanchor", "write:3"),
+                backend.snapshotEvents(),
+            )
+            assertEquals(1, backend.reanchorCount.get())
+        } finally {
+            releaseFirstWrite.countDown()
+            pipeline.close()
+        }
+        assertCleared(inFlightPredecessor)
+        assertCleared(successor)
+        assertEquals(
+            DirectDisplayAudioReplacementResult.CLOSED,
+            pipeline.resetForSessionReplacement(),
+        )
     }
 
     @Test
@@ -400,13 +447,10 @@ class DirectDisplayAudioPipelineTest {
         val backend = FakeBackend()
         val listener =
             object : DirectDisplayAudioListener {
-                override fun onPlaybackReady() {
-                    throw IllegalStateException("listener rejected readiness")
-                }
+                override fun onPlaybackReady(): Unit = throw IllegalStateException("listener rejected readiness")
 
-                override fun onTerminalFailure(failure: DirectDisplayAudioFailure) {
+                override fun onTerminalFailure(failure: DirectDisplayAudioFailure): Unit =
                     throw IllegalStateException("listener rejected failure")
-                }
             }
         val rejectingExecutor = Executor { throw IllegalStateException("executor rejected") }
         val pipeline =
@@ -440,13 +484,10 @@ class DirectDisplayAudioPipelineTest {
         )
 
     /** Submit at timeline zero for tests unrelated to continuity. */
-    private fun DirectDisplayAudioPipeline.submitPcmBlock(
-        pcm: ShortArray,
-    ): DirectDisplayAudioSubmitResult = submitPcmBlock(pcm, 0L)
+    private fun DirectDisplayAudioPipeline.submitPcmBlock(pcm: ShortArray): DirectDisplayAudioSubmitResult = submitPcmBlock(pcm, 0L)
 
     /** Create one marker-filled valid PCM block. */
-    private fun block(marker: Int): ShortArray =
-        ShortArray(DirectDisplayAudioProfile.SAMPLES_PER_BLOCK) { marker.toShort() }
+    private fun block(marker: Int): ShortArray = ShortArray(DirectDisplayAudioProfile.SAMPLES_PER_BLOCK) { marker.toShort() }
 
     /** Assert that final pipeline ownership overwrote every sample. */
     private fun assertCleared(pcm: ShortArray) {

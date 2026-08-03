@@ -34,43 +34,46 @@ import java.util.concurrent.atomic.AtomicBoolean
  * @param listener Session lifecycle listener.
  * @param callbackExecutor Executor receiving listener callbacks.
  */
-class DirectDisplayAudioRenderer @JvmOverloads constructor(
-    context: Context,
-    enableAudioFx: Boolean,
-    listener: DirectDisplayAudioListener,
-    callbackExecutor: Executor = DirectDisplayAudioMainThreadExecutor(),
-) : DirectDisplayAudioSink {
-    private val pipeline =
-        DirectDisplayAudioPipeline(
-            callbackExecutor,
-            listener,
-            AndroidAudioTrackBackendFactory(
-                context.applicationContext,
-                enableAudioFx,
-            ),
-        )
+class DirectDisplayAudioRenderer
+    @JvmOverloads
+    constructor(
+        context: Context,
+        enableAudioFx: Boolean,
+        listener: DirectDisplayAudioListener,
+        callbackExecutor: Executor = DirectDisplayAudioMainThreadExecutor(),
+    ) : DirectDisplayAudioSink {
+        private val pipeline =
+            DirectDisplayAudioPipeline(
+                callbackExecutor,
+                listener,
+                AndroidAudioTrackBackendFactory(
+                    context.applicationContext,
+                    enableAudioFx,
+                ),
+            )
 
-    override fun start(): DirectDisplayAudioStartResult = pipeline.start()
+        override fun start(): DirectDisplayAudioStartResult = pipeline.start()
 
-    override fun submitPcmBlock(
-        pcm: ShortArray,
-        firstPcmSampleIndex: Long,
-    ): DirectDisplayAudioSubmitResult =
-        pipeline.submitPcmBlock(pcm, firstPcmSampleIndex)
+        override fun submitPcmBlock(
+            pcm: ShortArray,
+            firstPcmSampleIndex: Long,
+        ): DirectDisplayAudioSubmitResult = pipeline.submitPcmBlock(pcm, firstPcmSampleIndex)
 
-    /**
-     * Request shutdown and wait for the pipeline's bounded cleanup interval.
-     *
-     * <p>Queued PCM is overwritten before return. An in-progress platform write retains its exact
-     * array until that call returns, after which the worker overwrites it and releases AudioTrack.
-     */
-    override fun close() {
-        pipeline.close()
+        override fun resetForSessionReplacement(): DirectDisplayAudioReplacementResult = pipeline.resetForSessionReplacement()
+
+        /**
+         * Request shutdown and wait for the pipeline's bounded cleanup interval.
+         *
+         * <p>Queued PCM is overwritten before return. An in-progress platform write retains its exact
+         * array until that call returns, after which the worker overwrites it and releases AudioTrack.
+         */
+        override fun close() {
+            pipeline.close()
+        }
+
+        override val isShutdownComplete: Boolean
+            get() = pipeline.isShutdownComplete
     }
-
-    override val isShutdownComplete: Boolean
-        get() = pipeline.isShutdownComplete
-}
 
 /**
  * One AudioTrack construction attempt.
@@ -175,10 +178,12 @@ private class AndroidAudioTrackBackendFactory(
     @Suppress("DEPRECATION")
     private fun createTrack(candidate: AudioTrackCandidate): AudioTrack {
         val attributesBuilder =
-            AudioAttributes.Builder()
+            AudioAttributes
+                .Builder()
                 .setUsage(AudioAttributes.USAGE_GAME)
         val format =
-            AudioFormat.Builder()
+            AudioFormat
+                .Builder()
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(DirectDisplayAudioProfile.SAMPLE_RATE_HZ)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
@@ -187,7 +192,8 @@ private class AndroidAudioTrackBackendFactory(
             attributesBuilder.setFlags(AudioAttributes.FLAG_LOW_LATENCY)
         }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            AudioTrack.Builder()
+            AudioTrack
+                .Builder()
                 .setAudioFormat(format)
                 .setAudioAttributes(attributesBuilder.build())
                 .setTransferMode(AudioTrack.MODE_STREAM)

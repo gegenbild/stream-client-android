@@ -421,6 +421,12 @@ internal class RouteRacingStreamingSessionActor(
 
     override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = winnerActor()?.sendSessionReadyRequest(request)
 
+    override fun prepareSessionReplacement(successor: StartSessionRequest): Long? = winnerActor()?.prepareSessionReplacement(successor)
+
+    override fun commitSessionReplacement(successor: SessionReadyRequest): Long? = winnerActor()?.commitSessionReplacement(successor)
+
+    override fun cancelSessionReplacement(): Long? = winnerActor()?.cancelSessionReplacement()
+
     override fun requestIdr(): Long? = winnerActor()?.requestIdr()
 
     override fun requestFreshIdr(): Long? = winnerActor()?.requestFreshIdr()

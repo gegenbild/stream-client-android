@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.Arrays
+import java.util.IdentityHashMap
 import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.concurrent.Executor
@@ -278,6 +279,103 @@ sealed class StreamingSessionEvent {
     ) : StreamingSessionEvent()
 
     /**
+     * The Host retained one dormant successor while the predecessor keeps streaming.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property request Exact explicit successor request.
+     * @property response Exact prepared transaction and successor proposal.
+     */
+    class SessionReplacementPrepared(
+        val hostId: String,
+        val generation: Long,
+        val request: StartSessionRequest,
+        val response: PrepareSessionReplacementResponse,
+    ) : StreamingSessionEvent()
+
+    /** One non-success replacement preparation that left the predecessor active. */
+    class SessionReplacementPrepareRequestFailed(
+        val hostId: String,
+        val generation: Long,
+        val request: StartSessionRequest,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingSessionEvent()
+
+    /**
+     * The Host irreversibly promoted a prepared successor.
+     *
+     * @property hostId Canonical cryptographic Host UUID text.
+     * @property generation Process-local transport generation.
+     * @property predecessor Exact retired proposal.
+     * @property preparation Exact promoted transaction.
+     * @property request Exact accepted successor receive selection.
+     * @property correlationId Exact successful commit correlation.
+     * @property directInputReady Whether negotiated successor input is immediately usable.
+     */
+    class SessionReplacementCommitted(
+        val hostId: String,
+        val generation: Long,
+        val predecessor: StartSessionResponse,
+        val preparation: PrepareSessionReplacementResponse,
+        val request: SessionReadyRequest,
+        val correlationId: Long,
+        val directInputReady: Boolean,
+    ) : StreamingSessionEvent()
+
+    /** One non-success commit that retained the active predecessor. */
+    class SessionReplacementCommitRequestFailed(
+        val hostId: String,
+        val generation: Long,
+        val preparation: PrepareSessionReplacementResponse,
+        val request: SessionReadyRequest,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingSessionEvent()
+
+    /** One prepared successor cancelled without changing the predecessor. */
+    class SessionReplacementCancelled(
+        val hostId: String,
+        val generation: Long,
+        val preparation: PrepareSessionReplacementResponse,
+        val correlationId: Long,
+    ) : StreamingSessionEvent()
+
+    /** One rejected cancellation after which the predecessor remains active. */
+    class SessionReplacementCancelRequestFailed(
+        val hostId: String,
+        val generation: Long,
+        val preparation: PrepareSessionReplacementResponse,
+        val correlationId: Long,
+        val status: ProtocolV1FailureStatus,
+    ) : StreamingSessionEvent()
+
+    /** One local pre-commit rejection that did not interrupt the predecessor. */
+    class SessionReplacementFailedLocally(
+        val hostId: String,
+        val generation: Long,
+        val stage: SessionReplacementStage,
+        val request: StartSessionRequest,
+        val correlationId: Long,
+        val reason: SessionReplacementLocalFailureReason,
+    ) : StreamingSessionEvent()
+
+    /** One dormant successor whose Client commit-submission lifetime elapsed. */
+    class SessionReplacementExpired(
+        val hostId: String,
+        val generation: Long,
+        val request: StartSessionRequest,
+        val preparation: PrepareSessionReplacementResponse,
+    ) : StreamingSessionEvent()
+
+    /** Native Reliable Input Lane retirement exposed the committed successor sender. */
+    class SessionReplacementInputReady(
+        val hostId: String,
+        val generation: Long,
+        val sessionWireId: Long,
+    ) : StreamingSessionEvent()
+
+    /**
      * Strict successful REQUEST_IDR response for one current READY generation.
      *
      * @property hostId Canonical cryptographic Host UUID text.
@@ -524,6 +622,29 @@ interface StreamingSessionHandle : Closeable {
     fun sendSessionReadyRequest(request: SessionReadyRequest): Long?
 
     /**
+     * Prepare an explicit dormant successor on this same authenticated connection.
+     *
+     * @param successor Exact successor Display and Video request.
+     * @return Allocated correlation ID, or `null` on stale, lifecycle, state, or budget rejection.
+     */
+    fun prepareSessionReplacement(successor: StartSessionRequest): Long?
+
+    /**
+     * Commit the current prepared successor with an exact receive selection.
+     *
+     * @param successor Exact readiness selection matching the prepared proposal.
+     * @return Allocated correlation ID, or `null` on stale, expiry, state, or budget rejection.
+     */
+    fun commitSessionReplacement(successor: SessionReadyRequest): Long?
+
+    /**
+     * Cancel the current dormant successor while retaining the predecessor.
+     *
+     * @return Allocated correlation ID, or `null` when no cancellable transaction exists.
+     */
+    fun cancelSessionReplacement(): Long?
+
+    /**
      * Queue or join the coalesced IDR request for the exact current direct-display session.
      *
      * @return New or already-outstanding correlation ID, or `null` on stale, lifecycle, state, or
@@ -652,6 +773,15 @@ internal interface StreamingSessionActor : Closeable {
      * @return Allocated correlation ID, or `null` on bounded, state, or lifecycle rejection.
      */
     fun sendSessionReadyRequest(request: SessionReadyRequest): Long?
+
+    /** Queue preparation of one explicit dormant successor. */
+    fun prepareSessionReplacement(successor: StartSessionRequest): Long?
+
+    /** Queue commit of the current prepared successor. */
+    fun commitSessionReplacement(successor: SessionReadyRequest): Long?
+
+    /** Queue cancellation of the current dormant successor. */
+    fun cancelSessionReplacement(): Long?
 
     /**
      * Queue or join one coalesced IDR request.
@@ -827,12 +957,19 @@ internal class StreamingSessionRuntime(
         var actor: StreamingSessionActor? = null
         val callbackQueue = ArrayDeque<StreamingSessionEvent>()
         val sessionReadySendLock = Any()
+        val replacementSendLock = Any()
         var callbackDrainScheduled = false
         var pendingCallbackEvents = 0
         var pendingControlBytes = 0
         var pendingAudioPcmBlocks = 0
         var maximumPendingPayloadBytes = initialMaximumPendingPayloadBytes
         var selectedMediaPipelineBytes: Int? = null
+        var preparedMediaPipelineBytes: Int? = null
+        var budgetReductionEvent: StreamingSessionEvent? = null
+        var budgetReductionBytes: Int? = null
+        var postReductionPayloadBytes = 0
+        val postReductionPayloadCharges =
+            IdentityHashMap<StreamingSessionEvent, Int>()
         var acceptingCallbacks = true
     }
 
@@ -849,6 +986,14 @@ internal class StreamingSessionRuntime(
         override fun sendStartSessionRequest(request: StartSessionRequest): Long? = sendStartSessionRequestFromHandle(session, request)
 
         override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = sendSessionReadyRequestFromHandle(session, request)
+
+        override fun prepareSessionReplacement(successor: StartSessionRequest): Long? =
+            prepareSessionReplacementFromHandle(session, successor)
+
+        override fun commitSessionReplacement(successor: SessionReadyRequest): Long? =
+            commitSessionReplacementFromHandle(session, successor)
+
+        override fun cancelSessionReplacement(): Long? = cancelSessionReplacementFromHandle(session)
 
         override fun requestIdr(): Long? = requestIdrFromHandle(session)
 
@@ -1318,6 +1463,160 @@ internal class StreamingSessionRuntime(
                         )
                     }
 
+                    is StreamingConnectionEvent.SessionReplacementPrepared -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.SessionReplacementPrepared(
+                            session.key,
+                            event.generation,
+                            event.request,
+                            event.response,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.SessionReplacementPrepareRequestFailed -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.SessionReplacementPrepareRequestFailed(
+                            session.key,
+                            event.generation,
+                            event.request,
+                            event.correlationId,
+                            event.status,
+                        )
+                    }
+
+                    is StreamingConnectionEvent.SessionReplacementCommitted -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        val committed =
+                            StreamingSessionEvent.SessionReplacementCommitted(
+                                session.key,
+                                event.generation,
+                                event.predecessor,
+                                event.preparation,
+                                event.request,
+                                event.correlationId,
+                                event.directInputReady,
+                            )
+                        stageCommittedMediaBudgetReduction(session, committed)
+                        committed
+                    }
+
+                    is StreamingConnectionEvent.SessionReplacementCommitRequestFailed -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        val failed =
+                            StreamingSessionEvent.SessionReplacementCommitRequestFailed(
+                                session.key,
+                                event.generation,
+                                event.preparation,
+                                event.request,
+                                event.correlationId,
+                                event.status,
+                            )
+                        stagePredecessorMediaBudgetReduction(session, failed)
+                        failed
+                    }
+
+                    is StreamingConnectionEvent.SessionReplacementCancelled -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        val cancelled =
+                            StreamingSessionEvent.SessionReplacementCancelled(
+                                session.key,
+                                event.generation,
+                                event.preparation,
+                                event.correlationId,
+                            )
+                        stagePredecessorMediaBudgetReduction(session, cancelled)
+                        cancelled
+                    }
+
+                    is StreamingConnectionEvent.SessionReplacementCancelRequestFailed -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        val failed =
+                            StreamingSessionEvent.SessionReplacementCancelRequestFailed(
+                                session.key,
+                                event.generation,
+                                event.preparation,
+                                event.correlationId,
+                                event.status,
+                            )
+                        stagePredecessorMediaBudgetReduction(session, failed)
+                        failed
+                    }
+
+                    is StreamingConnectionEvent.SessionReplacementFailedLocally -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        val failed =
+                            StreamingSessionEvent.SessionReplacementFailedLocally(
+                                session.key,
+                                event.generation,
+                                event.stage,
+                                event.request,
+                                event.correlationId,
+                                event.reason,
+                            )
+                        if (event.stage == SessionReplacementStage.COMMIT) {
+                            stagePredecessorMediaBudgetReduction(session, failed)
+                        }
+                        failed
+                    }
+
+                    is StreamingConnectionEvent.SessionReplacementExpired -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        val expired =
+                            StreamingSessionEvent.SessionReplacementExpired(
+                                session.key,
+                                event.generation,
+                                event.request,
+                                event.preparation,
+                            )
+                        stagePredecessorMediaBudgetReduction(session, expired)
+                        expired
+                    }
+
+                    is StreamingConnectionEvent.SessionReplacementInputReady -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) {
+                            return
+                        }
+                        StreamingSessionEvent.SessionReplacementInputReady(
+                            session.key,
+                            event.generation,
+                            event.sessionWireId,
+                        )
+                    }
+
                     is StreamingConnectionEvent.RequestIdrSucceeded -> {
                         if (session.snapshot.state != StreamingSessionState.READY ||
                             session.snapshot.generation != event.generation
@@ -1446,6 +1745,67 @@ internal class StreamingSessionRuntime(
     }
 
     /**
+     * Keep the overlap budget until the committed callback has ordered the decoder handoff.
+     *
+     * @param session Exact runtime session.
+     * @param event Exact committed callback used as the reduction fence.
+     */
+    private fun stageCommittedMediaBudgetReduction(
+        session: Session,
+        event: StreamingSessionEvent.SessionReplacementCommitted,
+    ) {
+        synchronized(session) {
+            check(session.budgetReductionEvent == null) {
+                "Replacement committed before the prior budget fence drained"
+            }
+            check(
+                session.postReductionPayloadBytes == 0 &&
+                    session.postReductionPayloadCharges.isEmpty(),
+            ) {
+                "Replacement committed with stale post-fence accounting"
+            }
+            val successorPipelineBytes =
+                checkNotNull(session.preparedMediaPipelineBytes) {
+                    "Committed replacement lost its runtime media budget"
+                }
+            session.selectedMediaPipelineBytes = successorPipelineBytes
+            session.preparedMediaPipelineBytes = null
+            session.budgetReductionEvent = event
+            session.budgetReductionBytes = successorPipelineBytes
+        }
+    }
+
+    /**
+     * Keep the overlap budget until a pre-commit outcome is visible to the application.
+     *
+     * @param session Exact runtime session.
+     * @param event Exact rollback, cancellation, or expiry callback used as the reduction fence.
+     */
+    private fun stagePredecessorMediaBudgetReduction(
+        session: Session,
+        event: StreamingSessionEvent,
+    ) {
+        synchronized(session) {
+            check(session.budgetReductionEvent == null) {
+                "Replacement rollback arrived before the prior budget fence drained"
+            }
+            check(
+                session.postReductionPayloadBytes == 0 &&
+                    session.postReductionPayloadCharges.isEmpty(),
+            ) {
+                "Replacement rollback retained stale post-fence accounting"
+            }
+            val predecessorPipelineBytes =
+                checkNotNull(session.selectedMediaPipelineBytes) {
+                    "Replacement rollback lost its predecessor media budget"
+                }
+            session.preparedMediaPipelineBytes = null
+            session.budgetReductionEvent = event
+            session.budgetReductionBytes = predecessorPipelineBytes
+        }
+    }
+
+    /**
      * Convert actor start rejection into terminal failure and close before releasing the Host key.
      *
      * @param session Exact reserved session.
@@ -1564,22 +1924,7 @@ internal class StreamingSessionRuntime(
         session: Session,
         request: SessionReadyRequest,
     ): Long? {
-        val audioPipelineBytes =
-            if (
-                session.snapshot.negotiatedCapabilityBits and
-                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM != 0L
-            ) {
-                OpusAudioReceiveLimits.PIPELINE_BYTES
-            } else {
-                0
-            }
-        val selectedPipelineBytes =
-            Math.addExact(
-                VideoReceiveLimits.requiredPipelineBytes(
-                    request.maximumVideoAccessUnitBytes,
-                ),
-                audioPipelineBytes,
-            )
+        val selectedPipelineBytes = mediaPipelineBytes(session, request)
         if (selectedPipelineBytes > maximumPendingControlBytes) {
             return null
         }
@@ -1619,6 +1964,136 @@ internal class StreamingSessionRuntime(
             }
             correlationId
         }
+    }
+
+    /**
+     * Route one replacement preparation through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @param successor Exact explicit successor Display and Video request.
+     * @return Actor correlation ID, or `null` on stale, state, or lifecycle rejection.
+     */
+    private fun prepareSessionReplacementFromHandle(
+        session: Session,
+        successor: StartSessionRequest,
+    ): Long? =
+        synchronized(session.replacementSendLock) {
+            if (synchronized(session) { session.budgetReductionEvent != null }) {
+                return@synchronized null
+            }
+            val actor = currentReadyActor(session) ?: return@synchronized null
+            actor.prepareSessionReplacement(successor)
+        }
+
+    /**
+     * Raise callback ownership to active-plus-successor before replacement commit submission.
+     *
+     * <p>The combined budget remains until the committed callback reaches the application. This
+     * preserves ordering for successor media that overtakes the reliable commit response. Every
+     * pre-commit rejection restores the predecessor-only budget.
+     *
+     * @param session Session captured by the public handle.
+     * @param successor Exact prepared successor receive selection.
+     * @return Actor correlation ID, or `null` on stale, state, expiry, or bounded rejection.
+     */
+    private fun commitSessionReplacementFromHandle(
+        session: Session,
+        successor: SessionReadyRequest,
+    ): Long? {
+        val successorPipelineBytes = mediaPipelineBytes(session, successor)
+        return synchronized(session.replacementSendLock) replacement@{
+            val actor = currentReadyActor(session) ?: return@replacement null
+            val previousMaximum: Int
+            synchronized(session) {
+                val activePipelineBytes =
+                    session.selectedMediaPipelineBytes ?: return@replacement null
+                val combinedPipelineBytes =
+                    try {
+                        Math.addExact(activePipelineBytes, successorPipelineBytes)
+                    } catch (_: ArithmeticException) {
+                        return@replacement null
+                    }
+                if (!session.acceptingCallbacks ||
+                    session.preparedMediaPipelineBytes != null ||
+                    session.budgetReductionEvent != null ||
+                    combinedPipelineBytes > maximumPendingControlBytes ||
+                    session.pendingControlBytes > combinedPipelineBytes
+                ) {
+                    return@replacement null
+                }
+                previousMaximum = session.maximumPendingPayloadBytes
+                session.maximumPendingPayloadBytes = combinedPipelineBytes
+            }
+            val correlationId = actor.commitSessionReplacement(successor)
+            synchronized(session) {
+                if (correlationId == null) {
+                    session.maximumPendingPayloadBytes = previousMaximum
+                } else {
+                    session.preparedMediaPipelineBytes = successorPipelineBytes
+                }
+            }
+            correlationId
+        }
+    }
+
+    /**
+     * Route cancellation through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @return Actor correlation ID, or `null` on stale, state, or lifecycle rejection.
+     */
+    private fun cancelSessionReplacementFromHandle(session: Session): Long? =
+        synchronized(session.replacementSendLock) {
+            if (synchronized(session) { session.budgetReductionEvent != null }) {
+                return@synchronized null
+            }
+            val actor = currentReadyActor(session) ?: return@synchronized null
+            actor.cancelSessionReplacement()
+        }
+
+    /**
+     * Resolve the exact actor only while this handle still owns a READY runtime session.
+     *
+     * @param session Session captured by the public handle.
+     * @return Current actor, or `null` after replacement, terminal state, or close.
+     */
+    private fun currentReadyActor(session: Session): StreamingSessionActor? =
+        synchronized(this) {
+            if (sessions[session.key] !== session ||
+                session.snapshot.state != StreamingSessionState.READY
+            ) {
+                null
+            } else {
+                session.actor
+            }
+        }
+
+    /**
+     * Derive one generation's Video, optional Audio, and Control callback ownership budget.
+     *
+     * @param session Exact negotiated connection owner.
+     * @param request Exact generation receive selection.
+     * @return Required bounded callback bytes.
+     */
+    private fun mediaPipelineBytes(
+        session: Session,
+        request: SessionReadyRequest,
+    ): Int {
+        val audioPipelineBytes =
+            if (
+                session.snapshot.negotiatedCapabilityBits and
+                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM != 0L
+            ) {
+                OpusAudioReceiveLimits.PIPELINE_BYTES
+            } else {
+                0
+            }
+        return Math.addExact(
+            VideoReceiveLimits.requiredPipelineBytes(
+                request.maximumVideoAccessUnitBytes,
+            ),
+            audioPipelineBytes,
+        )
     }
 
     /**
@@ -1883,6 +2358,22 @@ internal class StreamingSessionRuntime(
                 } else {
                     val payloadBytes = callbackPayloadBytes(event)
                     val audioEvent = event as? StreamingSessionEvent.AudioPcmBlock
+                    val isPostReductionPayload =
+                        session.budgetReductionEvent != null &&
+                            session.budgetReductionEvent !== event &&
+                            payloadBytes > 0
+
+                    fun exceedsPostReductionBudget(): Boolean {
+                        if (!isPostReductionPayload) {
+                            return false
+                        }
+                        val reducedBytes =
+                            checkNotNull(session.budgetReductionBytes) {
+                                "Replacement budget fence lost its target"
+                            }
+                        return payloadBytes >
+                            reducedBytes - session.postReductionPayloadBytes
+                    }
                     val mustReplaceAudio =
                         audioEvent != null &&
                             (
@@ -1891,7 +2382,8 @@ internal class StreamingSessionRuntime(
                                     session.pendingCallbackEvents >= maximumPendingCallbackEvents ||
                                     payloadBytes >
                                     session.maximumPendingPayloadBytes -
-                                    session.pendingControlBytes
+                                    session.pendingControlBytes ||
+                                    exceedsPostReductionBudget()
                             )
                     if (mustReplaceAudio) {
                         discardNewestQueuedAudioCallback(session)
@@ -1904,7 +2396,8 @@ internal class StreamingSessionRuntime(
                         session.pendingCallbackEvents >= maximumPendingCallbackEvents ||
                         payloadBytes >
                         session.maximumPendingPayloadBytes -
-                        session.pendingControlBytes
+                        session.pendingControlBytes ||
+                        exceedsPostReductionBudget()
                     ) {
                         if (audioEvent == null) {
                             MailboxEnqueueResult.OVERFLOW
@@ -1915,6 +2408,17 @@ internal class StreamingSessionRuntime(
                         session.callbackQueue.addLast(event)
                         session.pendingCallbackEvents += 1
                         session.pendingControlBytes += payloadBytes
+                        if (isPostReductionPayload) {
+                            check(
+                                session.postReductionPayloadCharges.put(
+                                    event,
+                                    payloadBytes,
+                                ) == null,
+                            ) {
+                                "Replacement post-fence callback was charged twice"
+                            }
+                            session.postReductionPayloadBytes += payloadBytes
+                        }
                         if (audioEvent != null) {
                             session.pendingAudioPcmBlocks += 1
                         }
@@ -2010,6 +2514,11 @@ internal class StreamingSessionRuntime(
             }
             session.acceptingCallbacks = false
             clearQueuedCallbacks(session)
+            session.preparedMediaPipelineBytes = null
+            session.budgetReductionEvent = null
+            session.budgetReductionBytes = null
+            session.postReductionPayloadBytes = 0
+            session.postReductionPayloadCharges.clear()
             check(session.pendingCallbackEvents < maximumPendingCallbackEvents) {
                 "terminal callback reservation exceeds the event budget"
             }
@@ -2172,6 +2681,26 @@ internal class StreamingSessionRuntime(
                 synchronized(session) {
                     clearDeliveredCallback(event)
                     releaseCallbackBudget(session, event)
+                    if (session.budgetReductionEvent === event) {
+                        val reducedBytes =
+                            checkNotNull(session.budgetReductionBytes) {
+                                "Replacement budget fence lost its target"
+                            }
+                        check(session.pendingControlBytes <= reducedBytes) {
+                            "Replacement budget fence retained excess payload"
+                        }
+                        check(
+                            session.postReductionPayloadBytes ==
+                                session.pendingControlBytes,
+                        ) {
+                            "Replacement budget fence mixed predecessor and successor payload"
+                        }
+                        session.maximumPendingPayloadBytes = reducedBytes
+                        session.budgetReductionEvent = null
+                        session.budgetReductionBytes = null
+                        session.postReductionPayloadBytes = 0
+                        session.postReductionPayloadCharges.clear()
+                    }
                     if (fatalFailure != null) {
                         clearQueuedCallbacks(session)
                         session.callbackDrainScheduled = false
@@ -2237,6 +2766,9 @@ internal class StreamingSessionRuntime(
     ) {
         session.pendingCallbackEvents -= 1
         session.pendingControlBytes -= callbackPayloadBytes(event)
+        session.postReductionPayloadCharges.remove(event)?.let { chargedBytes ->
+            session.postReductionPayloadBytes -= chargedBytes
+        }
         if (event is StreamingSessionEvent.AudioPcmBlock) {
             session.pendingAudioPcmBlocks -= 1
         }
@@ -2248,6 +2780,9 @@ internal class StreamingSessionRuntime(
         }
         check(session.pendingAudioPcmBlocks >= 0) {
             "Streaming callback Audio block budget underflow"
+        }
+        check(session.postReductionPayloadBytes >= 0) {
+            "Streaming replacement post-fence byte budget underflow"
         }
     }
 
@@ -2279,23 +2814,29 @@ internal class StreamingSessionRuntime(
         const val MAXIMUM_PENDING_CALLBACK_EVENTS = 1_024
 
         /**
-         * Production media-aligned hard ceiling for queued-plus-executing Control and Media.
+         * Production ceiling for one active and one dormant replacement media generation.
          */
         val DEFAULT_MAXIMUM_PENDING_CONTROL_BYTES =
-            Math.addExact(
-                VideoReceiveLimits.requiredPipelineBytes(
-                    VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+            Math.multiplyExact(
+                Math.addExact(
+                    VideoReceiveLimits.requiredPipelineBytes(
+                        VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                    ),
+                    OpusAudioReceiveLimits.PIPELINE_BYTES,
                 ),
-                OpusAudioReceiveLimits.PIPELINE_BYTES,
+                2,
             )
 
-        /** Hard validation ceiling for a test- or production-selected payload budget. */
+        /** Hard ceiling for two maximum-size media generations during replacement. */
         val MAXIMUM_PENDING_CONTROL_BYTES =
-            Math.addExact(
-                VideoReceiveLimits.requiredPipelineBytes(
-                    VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
+            Math.multiplyExact(
+                Math.addExact(
+                    VideoReceiveLimits.requiredPipelineBytes(
+                        VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
+                    ),
+                    OpusAudioReceiveLimits.PIPELINE_BYTES,
                 ),
-                OpusAudioReceiveLimits.PIPELINE_BYTES,
+                2,
             )
     }
 }

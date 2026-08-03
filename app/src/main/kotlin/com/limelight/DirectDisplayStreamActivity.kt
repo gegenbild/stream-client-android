@@ -18,7 +18,9 @@ import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioFailure
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioListener
@@ -31,11 +33,14 @@ import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoder
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderFailure
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderLimits
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderListener
+import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementCommitResult
+import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementPrepareResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoSubmitResult
 import com.limelight.preferences.DirectDisplayPreferenceStore
 import com.limelight.preferences.DirectDisplaySettings
 import com.limelight.ui.StreamView
 import java.io.Closeable
+import java.util.Arrays
 
 /**
  * Exact media preferences prepared for one Direct Display Activity instance.
@@ -90,6 +95,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
     private lateinit var screenView: TextView
     private lateinit var videoSurface: StreamView
     private lateinit var overlayView: View
+    private lateinit var switchScreenButton: Button
     private val orientationPolicy = DirectDisplayStreamOrientationPolicy()
     private val touchMapper = DirectDisplayTouchMapper()
     private var gateway: PairedQuicHostsGateway? = null
@@ -104,6 +110,10 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
     private var activityStarted = false
     private var surfaceReady = false
     private var failureShown = false
+    private var screenPickerDialog: AlertDialog? = null
+    private var suppressScreenPickerDismiss = false
+    private var lastRenderedState: DirectDisplayStreamState? = null
+    private var lastReplacementFailure: DirectDisplayReplacementFailure? = null
 
     @Volatile
     private var activityDestroyed = false
@@ -144,6 +154,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
         screenView = findViewById(R.id.direct_display_stream_screen)
         videoSurface = findViewById(R.id.direct_display_stream_video)
         overlayView = findViewById(R.id.direct_display_stream_overlay)
+        switchScreenButton = findViewById(R.id.direct_display_stream_switch_screen)
         videoSurface.holder.addCallback(surfaceCallback)
         videoSurface.setOnTouchListener(::onVideoSurfaceTouch)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -166,6 +177,17 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
             )
             if (controller?.model?.state == DirectDisplayStreamState.STREAMING) {
                 overlayView.visibility = View.GONE
+            }
+        }
+        switchScreenButton.setOnClickListener {
+            cancelActiveTouches()
+            if (controller?.loadReplacementScreens() != true) {
+                Toast
+                    .makeText(
+                        this,
+                        R.string.direct_display_stream_switch_screen_failed_local,
+                        Toast.LENGTH_SHORT,
+                    ).show()
             }
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -284,9 +306,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                 DirectDisplayVideoDecoder(
                     surface,
                     object : DirectDisplayVideoDecoderListener {
-                        override fun onConfigurationReady(
-                            configuration: AcceptedVideoConfiguration,
-                        ) {
+                        override fun onConfigurationReady(configuration: AcceptedVideoConfiguration) {
                             createdAttemptGate.dispatch {
                                 attemptController?.onVideoConfigurationReady(configuration)
                             }
@@ -310,9 +330,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                             }
                         }
 
-                        override fun onTerminalFailure(
-                            failure: DirectDisplayVideoDecoderFailure,
-                        ) {
+                        override fun onTerminalFailure(failure: DirectDisplayVideoDecoderFailure) {
                             LimeLog.warning(
                                 "Direct display decoder failed: reason=${failure.reason}, " +
                                     "cause=${failure.cause?.javaClass?.simpleName ?: "none"}",
@@ -337,10 +355,15 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                 override val maximumAccessUnitBytes: Int =
                     decoderLimits.maximumAccessUnitBytes
 
-                override fun configure(
-                    configuration: AcceptedVideoConfiguration,
-                ): DirectDisplayVideoConfigureResult =
+                override fun configure(configuration: AcceptedVideoConfiguration): DirectDisplayVideoConfigureResult =
                     createdDecoder.configure(configuration)
+
+                override fun prepareReplacement(configuration: AcceptedVideoConfiguration): DirectDisplayVideoReplacementPrepareResult =
+                    createdDecoder.prepareReplacement(configuration)
+
+                override fun commitReplacement(): DirectDisplayVideoReplacementCommitResult = createdDecoder.commitReplacement()
+
+                override fun cancelReplacement(): Boolean = createdDecoder.cancelReplacement()
 
                 override fun submitAccessUnit(
                     accessUnit: ByteArray,
@@ -428,6 +451,10 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
      */
     private fun stopActiveStream() {
         cancelActiveTouches()
+        suppressScreenPickerDismiss = true
+        screenPickerDialog?.dismiss()
+        screenPickerDialog = null
+        suppressScreenPickerDismiss = false
         val activeAttemptGate = attemptGate
         attemptGate = null
         activeAttemptGate?.detach()
@@ -546,7 +573,9 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
             when (activeController.submitTouchUpdate(update)) {
                 DirectDisplayInputSubmitResult.ACCEPTED,
                 DirectDisplayInputSubmitResult.DROPPED,
-                -> Unit
+                -> {
+                    Unit
+                }
 
                 DirectDisplayInputSubmitResult.NOT_READY,
                 DirectDisplayInputSubmitResult.FAILED,
@@ -626,7 +655,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
             return
         }
         model.acceptedVideo?.let(::applyAcceptedVideoPresentation)
-        statusView.text =
+        statusView.text = replacementStatusText(model) ?: run {
             when (model.state) {
                 DirectDisplayStreamState.STOPPED -> {
                     getString(R.string.direct_display_stream_status_stopped)
@@ -667,6 +696,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                     )
                 }
             }
+        }
         screenView.visibility =
             if (model.screenLabel == null) {
                 View.GONE
@@ -680,12 +710,34 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                     it,
                 )
         }
-        overlayView.visibility =
-            if (model.state == DirectDisplayStreamState.STREAMING) {
-                View.GONE
-            } else {
-                View.VISIBLE
-            }
+        if (model.state != DirectDisplayStreamState.STREAMING) {
+            overlayView.visibility = View.VISIBLE
+        } else if (lastRenderedState != DirectDisplayStreamState.STREAMING) {
+            overlayView.visibility = View.GONE
+        }
+        switchScreenButton.isEnabled =
+            model.state == DirectDisplayStreamState.STREAMING &&
+            model.replacementState == DirectDisplayReplacementState.IDLE
+        if (
+            model.replacementState == DirectDisplayReplacementState.CHOOSING_SCREEN
+        ) {
+            showReplacementScreenPicker(model)
+        }
+        if (model.replacementFailure == null) {
+            lastReplacementFailure = null
+        } else if (lastReplacementFailure != model.replacementFailure) {
+            lastReplacementFailure = model.replacementFailure
+            Toast
+                .makeText(
+                    this,
+                    getString(
+                        R.string.direct_display_stream_switch_screen_failed,
+                        replacementFailureText(model.replacementFailure),
+                    ),
+                    Toast.LENGTH_LONG,
+                ).show()
+        }
+        lastRenderedState = model.state
         if (model.state == DirectDisplayStreamState.FAILED && !failureShown) {
             failureShown = true
             LimeLog.warning(
@@ -707,6 +759,153 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
     }
 
     /**
+     * Present a fresh in-stream screen catalog without assigning any video-surface gesture.
+     *
+     * @param model Immutable choosing state containing the exact fresh catalog.
+     */
+    private fun showReplacementScreenPicker(model: DirectDisplayStreamModel) {
+        if (screenPickerDialog != null || isFinishing || isDestroyed) {
+            return
+        }
+        val activeController = controller ?: return
+        val screens = model.replacementScreens
+        val labels =
+            screens
+                .map { screen ->
+                    val baseLabel =
+                        if (screen.metadataKnown) {
+                            getString(
+                                R.string.direct_display_stream_switch_screen_metadata,
+                                screen.label,
+                                screen.width,
+                                screen.height,
+                            )
+                        } else {
+                            screen.label
+                        }
+                    val displayId = screen.copyDisplayId()
+                    val active =
+                        try {
+                            activeController.isActiveScreen(displayId)
+                        } finally {
+                            Arrays.fill(displayId, 0.toByte())
+                        }
+                    if (active) {
+                        getString(
+                            R.string.direct_display_stream_switch_screen_current,
+                            baseLabel,
+                        )
+                    } else {
+                        baseLabel
+                    }
+                }.toTypedArray()
+        val builder =
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.direct_display_stream_switch_screen_title)
+                .setNegativeButton(android.R.string.cancel, null)
+        if (screens.isEmpty()) {
+            builder.setMessage(R.string.direct_display_stream_switch_screen_empty)
+        } else {
+            builder.setItems(labels) { _, which ->
+                val selected = screens.getOrNull(which) ?: return@setItems
+                val displayId = selected.copyDisplayId()
+                val accepted =
+                    try {
+                        activeController.replaceScreen(displayId)
+                    } finally {
+                        Arrays.fill(displayId, 0.toByte())
+                    }
+                if (accepted) {
+                    suppressScreenPickerDismiss = true
+                    overlayView.visibility = View.GONE
+                }
+            }
+        }
+        val dialog = builder.create()
+        dialog.setOnDismissListener {
+            screenPickerDialog = null
+            if (!suppressScreenPickerDismiss) {
+                controller?.dismissReplacementScreens()
+            }
+            suppressScreenPickerDismiss = false
+        }
+        screenPickerDialog = dialog
+        dialog.show()
+    }
+
+    /** Return replacement progress text while the predecessor remains available. */
+    private fun replacementStatusText(model: DirectDisplayStreamModel): String? =
+        when (model.replacementState) {
+            DirectDisplayReplacementState.IDLE,
+            DirectDisplayReplacementState.CHOOSING_SCREEN,
+            -> {
+                null
+            }
+
+            DirectDisplayReplacementState.LOADING_SCREENS -> {
+                getString(R.string.direct_display_stream_switch_screen_loading)
+            }
+
+            DirectDisplayReplacementState.PREPARING_SESSION -> {
+                getString(
+                    R.string.direct_display_stream_switch_screen_preparing,
+                    model.replacementScreenLabel
+                        ?: getString(R.string.direct_display_stream_title),
+                )
+            }
+
+            DirectDisplayReplacementState.COMMITTING_SESSION -> {
+                getString(
+                    R.string.direct_display_stream_switch_screen_committing,
+                    model.replacementScreenLabel
+                        ?: getString(R.string.direct_display_stream_title),
+                )
+            }
+
+            DirectDisplayReplacementState.CANCELLING_SESSION -> {
+                getString(R.string.direct_display_stream_switch_screen_cancelling)
+            }
+        }
+
+    /** Convert one nonterminal replacement failure to localized presentation text. */
+    private fun replacementFailureText(failure: DirectDisplayReplacementFailure): String =
+        when (failure) {
+            DirectDisplayReplacementFailure.DISPLAY_CATALOG_REJECTED -> {
+                getString(R.string.direct_display_stream_switch_screen_failed_catalog)
+            }
+
+            DirectDisplayReplacementFailure.SCREEN_UNAVAILABLE -> {
+                getString(R.string.direct_display_stream_switch_screen_failed_missing)
+            }
+
+            DirectDisplayReplacementFailure.PREPARE_REJECTED -> {
+                getString(R.string.direct_display_stream_switch_screen_failed_prepare)
+            }
+
+            DirectDisplayReplacementFailure.VIDEO_UNSUPPORTED -> {
+                getString(R.string.direct_display_stream_switch_screen_failed_video)
+            }
+
+            DirectDisplayReplacementFailure.COMMIT_REJECTED -> {
+                getString(R.string.direct_display_stream_switch_screen_failed_commit)
+            }
+
+            DirectDisplayReplacementFailure.EXPIRED -> {
+                getString(R.string.direct_display_stream_switch_screen_failed_expired)
+            }
+
+            DirectDisplayReplacementFailure.LOCAL_REQUEST_REJECTED,
+            DirectDisplayReplacementFailure.LOCAL_TRANSACTION_REJECTED,
+            -> {
+                getString(R.string.direct_display_stream_switch_screen_failed_local)
+            }
+
+            DirectDisplayReplacementFailure.PROTOCOL_FAILED -> {
+                getString(R.string.direct_display_stream_switch_screen_failed_protocol)
+            }
+        }
+
+    /**
      * Apply authenticated encoded dimensions only to local FIT layout and orientation policy.
      *
      * <p>The accepted object remains the immutable decoder and protocol contract. This method does
@@ -714,9 +913,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
      *
      * @param configuration Authenticated Host Video configuration.
      */
-    private fun applyAcceptedVideoPresentation(
-        configuration: AcceptedVideoConfiguration,
-    ) {
+    private fun applyAcceptedVideoPresentation(configuration: AcceptedVideoConfiguration) {
         videoSurface.setDesiredAspectRatio(
             configuration.width.toDouble() / configuration.height.toDouble(),
         )
@@ -758,9 +955,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
      *
      * @param orientation Desired local presentation orientation.
      */
-    private fun applyPresentationOrientation(
-        orientation: DirectDisplayPresentationOrientation,
-    ) {
+    private fun applyPresentationOrientation(orientation: DirectDisplayPresentationOrientation) {
         val activityOrientation =
             when (orientation) {
                 DirectDisplayPresentationOrientation.LANDSCAPE -> {

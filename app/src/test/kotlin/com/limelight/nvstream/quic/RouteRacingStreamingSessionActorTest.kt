@@ -807,6 +807,12 @@ class RouteRacingStreamingSessionActorTest {
 
         override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = 10
 
+        override fun prepareSessionReplacement(successor: StartSessionRequest): Long? = 13
+
+        override fun commitSessionReplacement(successor: SessionReadyRequest): Long? = 14
+
+        override fun cancelSessionReplacement(): Long? = 15
+
         override fun requestIdr(): Long? = 11
 
         override fun requestFreshIdr(): Long? = 12

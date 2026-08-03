@@ -6,22 +6,22 @@ import androidx.lifecycle.ViewModelStore
 import com.limelight.nvstream.quic.PairedHostEndpoint
 import com.limelight.nvstream.quic.SessionReadyRequest
 import com.limelight.nvstream.quic.StartSessionRequest
+import com.limelight.nvstream.quic.StreamingRouteCoordinates
 import com.limelight.nvstream.quic.StreamingSessionEvent
 import com.limelight.nvstream.quic.StreamingSessionHandle
 import com.limelight.nvstream.quic.StreamingSessionListener
-import com.limelight.nvstream.quic.StreamingRouteCoordinates
 import com.limelight.nvstream.quic.StreamingSessionSnapshot
 import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
-import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Exercises configuration retention and exact Picker Connection ownership in the Screen Picker
@@ -37,7 +37,12 @@ class PairedQuicHostsViewModelTest {
             fixture.viewModel.enterForeground()
 
             assertEquals(1, fixture.gateway.listCalls.get())
-            assertEquals(HOST_ID_TEXT, fixture.viewModel.models.value.hosts.single().hostId)
+            assertEquals(
+                HOST_ID_TEXT,
+                fixture.viewModel.models.value.hosts
+                    .single()
+                    .hostId,
+            )
         } finally {
             fixture.store.clear()
         }
@@ -135,12 +140,16 @@ class PairedQuicHostsViewModelTest {
             assertEquals(1, fixture.handle.closeCalls.get())
             assertEquals(
                 PairedQuicHostConnectionState.IDLE,
-                fixture.viewModel.models.value.hosts.single().connectionState,
+                fixture.viewModel.models.value.hosts
+                    .single()
+                    .connectionState,
             )
             fixture.gateway.emitReady()
             assertEquals(
                 PairedQuicHostConnectionState.IDLE,
-                fixture.viewModel.models.value.hosts.single().connectionState,
+                fixture.viewModel.models.value.hosts
+                    .single()
+                    .connectionState,
             )
         } finally {
             fixture.store.clear()
@@ -165,7 +174,9 @@ class PairedQuicHostsViewModelTest {
             assertEquals(1, fixture.handle.closeCalls.get())
             assertEquals(
                 PairedQuicHostConnectionState.IDLE,
-                fixture.viewModel.models.value.hosts.single().connectionState,
+                fixture.viewModel.models.value.hosts
+                    .single()
+                    .connectionState,
             )
             assertEquals(1, fixture.gateway.listCalls.get())
 
@@ -282,15 +293,20 @@ class PairedQuicHostsViewModelTest {
 
         override fun sendSessionReadyRequest(request: SessionReadyRequest): Long? = null
 
+        override fun prepareSessionReplacement(successor: StartSessionRequest): Long? = null
+
+        override fun commitSessionReplacement(successor: SessionReadyRequest): Long? = null
+
+        override fun cancelSessionReplacement(): Long? = null
+
         override fun requestIdr(): Long? = null
 
         override fun requestFreshIdr(): Long? = null
 
         override fun confirmVideoRecovery(frameId: Long): Boolean = false
 
-        override fun sendDirectDisplayTouch(
-            update: DirectDisplayTouchUpdate,
-        ): DirectDisplayInputSubmitResult = DirectDisplayInputSubmitResult.NOT_READY
+        override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
+            DirectDisplayInputSubmitResult.NOT_READY
 
         override fun sendPingResponse(
             correlationId: Long,

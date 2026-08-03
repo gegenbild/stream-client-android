@@ -4,12 +4,6 @@ import com.limelight.nvstream.quic.AcceptedVideoConfiguration
 import com.limelight.nvstream.quic.QuicVideoChroma
 import com.limelight.nvstream.quic.QuicVideoCodec
 import com.limelight.nvstream.quic.QuicVideoDynamicRange
-import java.util.ArrayDeque
-import java.util.Collections
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executor
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -17,6 +11,12 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.ArrayDeque
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * JVM coverage for the Android-independent direct-display Video pipeline.
@@ -225,6 +225,105 @@ class DirectDisplayVideoPipelineTest {
     }
 
     @Test
+    fun preparedReplacementColdSwitchesOneBackendAndScopesCallbacks() {
+        val callbacks = RecordingListener()
+        val factory = FakeBackendFactory()
+        val pipeline = pipeline(factory, callbacks)
+        val predecessor = acceptedVideo(codecConfigurationGeneration = 7)
+        val successor =
+            acceptedVideo(
+                width = 2560,
+                height = 1440,
+                bitrateKbps = 28_000,
+                codecConfigurationGeneration = 8,
+            )
+        try {
+            assertEquals(
+                DirectDisplayVideoConfigureResult.ACCEPTED,
+                pipeline.configure(predecessor),
+            )
+            awaitCondition { callbacks.configurations.size == 1 }
+            assertSame(predecessor, callbacks.configurations.single())
+
+            assertEquals(
+                DirectDisplayVideoReplacementPrepareResult.PREPARED,
+                pipeline.prepareReplacement(successor),
+            )
+            assertEquals(
+                DirectDisplayVideoReplacementPrepareResult.UNCHANGED,
+                pipeline.prepareReplacement(successor),
+            )
+            assertEquals(1, factory.createCount.get())
+            assertEquals(
+                DirectDisplayVideoSubmitResult.ACCEPTED,
+                pipeline.submitAccessUnit(accessUnit(), 1, true, 7),
+            )
+            factory.backend.awaitSubmissions(1)
+
+            val predecessorRelease = factory.surfaceReleaseCallbacks.single()
+            assertEquals(
+                DirectDisplayVideoReplacementCommitResult.COMMITTED,
+                pipeline.commitReplacement(),
+            )
+            awaitCondition {
+                factory.createCount.get() == 2 && callbacks.configurations.size == 2
+            }
+            assertEquals(1, factory.backend.closeCount.get())
+            assertSame(successor, callbacks.configurations.last())
+
+            predecessorRelease(2)
+            assertTrue(callbacks.releasedToSurfaceFrames.isEmpty())
+            assertEquals(
+                DirectDisplayVideoSubmitResult.ACCEPTED,
+                pipeline.submitAccessUnit(accessUnit(), 1, true, 8),
+            )
+            factory.replacementBackend.awaitSubmissions(1)
+            factory.releaseToSurface(1)
+            assertEquals(listOf(1L), callbacks.releasedToSurfaceFrames)
+            assertEquals(
+                DirectDisplayVideoReplacementCommitResult.NOT_PREPARED,
+                pipeline.commitReplacement(),
+            )
+        } finally {
+            pipeline.close()
+        }
+        assertEquals(1, factory.replacementBackend.closeCount.get())
+    }
+
+    @Test
+    fun rejectedOrCancelledReplacementLeavesPredecessorUntouched() {
+        val factory = FakeBackendFactory()
+        val pipeline = pipeline(factory)
+        try {
+            pipeline.configure(acceptedVideo())
+            assertTrue(factory.created.await(2, TimeUnit.SECONDS))
+            assertEquals(
+                DirectDisplayVideoReplacementPrepareResult.UNSUPPORTED,
+                pipeline.prepareReplacement(acceptedVideo(codec = QuicVideoCodec.HEVC)),
+            )
+            assertEquals(
+                DirectDisplayVideoReplacementPrepareResult.PREPARED,
+                pipeline.prepareReplacement(acceptedVideo(codecConfigurationGeneration = 8)),
+            )
+            assertEquals(
+                DirectDisplayVideoReplacementPrepareResult.CONFLICT,
+                pipeline.prepareReplacement(acceptedVideo(codecConfigurationGeneration = 9)),
+            )
+            assertTrue(pipeline.cancelReplacement())
+            assertFalse(pipeline.cancelReplacement())
+            assertEquals(1, factory.createCount.get())
+            assertEquals(0, factory.backend.closeCount.get())
+            assertEquals(
+                DirectDisplayVideoSubmitResult.ACCEPTED,
+                pipeline.submitAccessUnit(accessUnit(), 1, true, 7),
+            )
+            factory.backend.awaitSubmissions(1)
+        } finally {
+            pipeline.close()
+        }
+    }
+
+    @Test
     fun configurationReadyQueuedAcrossCloseIsSuppressed() {
         val callbackExecutor = ManualExecutor()
         val callbacks = RecordingListener()
@@ -368,7 +467,12 @@ class DirectDisplayVideoPipelineTest {
             }
             assertEquals(listOf(2L), factory.backend.submittedFrameIds)
             assertTrue(factory.backend.submittedKeyFrames.single())
-            assertEquals(5, factory.backend.submittedBytes.single()[4].toInt() and 0x1f)
+            assertEquals(
+                5,
+                factory.backend.submittedBytes
+                    .single()[4]
+                    .toInt() and 0x1f,
+            )
         } finally {
             pipeline.close()
         }
@@ -974,19 +1078,11 @@ class DirectDisplayVideoPipelineTest {
     fun listenerAndCallbackExecutorFailuresDoNotEscapeOwnershipCode() {
         val throwingListener =
             object : DirectDisplayVideoDecoderListener {
-                override fun onConfigurationReady(
-                    configuration: AcceptedVideoConfiguration,
-                ) {
-                    throw IllegalStateException("listener")
-                }
+                override fun onConfigurationReady(configuration: AcceptedVideoConfiguration): Unit = throw IllegalStateException("listener")
 
-                override fun onFirstFrameRendered(frameId: Long) {
-                    throw IllegalStateException("listener")
-                }
+                override fun onFirstFrameRendered(frameId: Long): Unit = throw IllegalStateException("listener")
 
-                override fun onTerminalFailure(failure: DirectDisplayVideoDecoderFailure) {
-                    throw IllegalStateException("listener")
-                }
+                override fun onTerminalFailure(failure: DirectDisplayVideoDecoderFailure): Unit = throw IllegalStateException("listener")
             }
         val factory = FakeBackendFactory()
         val pipeline = pipeline(factory, throwingListener)
@@ -1108,12 +1204,17 @@ class DirectDisplayVideoPipelineTest {
         private val createFailure: Throwable? = null,
     ) : DirectDisplayVideoBackendFactory {
         val backend = FakeBackend()
+        val replacementBackend = FakeBackend()
         val created = CountDownLatch(1)
         val createCount = AtomicInteger()
         val formats: MutableList<DirectDisplayVideoFormat> =
             Collections.synchronizedList(ArrayList())
+        val surfaceReleaseCallbacks: MutableList<(Long) -> Unit> =
+            Collections.synchronizedList(ArrayList())
+
         @Volatile
         private var surfaceReleaseCallback: ((Long) -> Unit)? = null
+
         @Volatile
         private var renderCallback: ((Long) -> Unit)? = null
 
@@ -1122,14 +1223,15 @@ class DirectDisplayVideoPipelineTest {
             onFrameReleasedToSurface: (Long) -> Unit,
             onFrameRendered: (Long) -> Unit,
         ): DirectDisplayVideoBackend {
-            createCount.incrementAndGet()
+            val createdIndex = createCount.getAndIncrement()
             createGate?.await(2, TimeUnit.SECONDS)
             createFailure?.let { throw it }
             formats.add(format)
             surfaceReleaseCallback = onFrameReleasedToSurface
             renderCallback = onFrameRendered
+            surfaceReleaseCallbacks.add(onFrameReleasedToSurface)
             created.countDown()
-            return backend
+            return if (createdIndex == 0) backend else replacementBackend
         }
 
         fun render(frameId: Long) {
@@ -1153,12 +1255,16 @@ class DirectDisplayVideoPipelineTest {
         val closeCount = AtomicInteger()
         val tryAgain = AtomicInteger()
         val firstSubmit = CountDownLatch(1)
+
         @Volatile
         var submitFailure: Throwable? = null
+
         @Volatile
         var drainFailure: Throwable? = null
+
         @Volatile
         var lastOfferedBytes: ByteArray? = null
+
         @Volatile
         var submitGate: CountDownLatch? = null
 
@@ -1166,9 +1272,7 @@ class DirectDisplayVideoPipelineTest {
             flushCount.incrementAndGet()
         }
 
-        override fun submit(
-            frame: DirectDisplayVideoFrame,
-        ): DirectDisplayVideoBackendSubmitResult {
+        override fun submit(frame: DirectDisplayVideoFrame): DirectDisplayVideoBackendSubmitResult {
             submitAttempts.incrementAndGet()
             lastOfferedBytes = frame.bytes
             firstSubmit.countDown()
@@ -1225,7 +1329,10 @@ class DirectDisplayVideoPipelineTest {
             bitDepth: Int = 8,
             chroma: QuicVideoChroma = QuicVideoChroma.YUV420,
             dynamicRange: QuicVideoDynamicRange = QuicVideoDynamicRange.SDR,
+            width: Int = 1920,
+            height: Int = 1080,
             bitrateKbps: Long = 20_000,
+            codecConfigurationGeneration: Long = 7,
         ): AcceptedVideoConfiguration =
             AcceptedVideoConfiguration(
                 codec,
@@ -1233,13 +1340,13 @@ class DirectDisplayVideoPipelineTest {
                 bitDepth,
                 chroma,
                 dynamicRange,
-                1920,
-                1080,
+                width,
+                height,
                 60,
                 1,
                 bitrateKbps,
                 0,
-                7,
+                codecConfigurationGeneration,
                 0,
                 0,
             )
