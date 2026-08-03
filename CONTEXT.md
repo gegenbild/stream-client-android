@@ -51,3 +51,29 @@ _Avoid_: Game stream, application stream, Desktop stream
 **Stream Session**:
 A connection-scoped Host resource that owns one selected screen and its media and input lanes.
 _Avoid_: Application session, game session
+
+**Stream Session Replacement**:
+A connection-scoped transaction that prepares one Successor Session while its Predecessor Session continues streaming,
+then commits exactly one as the connection's active Stream Session. Cancellation, expiry, or any failure before the
+Replacement Commit Point leaves the predecessor unchanged.
+_Avoid_: Retarget session, switch a session's screen, reconnect
+
+**Predecessor Session**:
+The active Stream Session and Direct Display Stream retained while another explicitly selected screen is prepared.
+_Avoid_: Old screen, fallback stream
+
+**Successor Session**:
+The dormant Stream Session and independent media/input generation prepared for a new Screen Selection. It becomes
+active only at the Replacement Commit Point and never changes its selected screen.
+_Avoid_: New screen, pending retarget
+
+**Replacement Commit Point**:
+The serialized, irreversible promotion of a prepared Successor Session that retires the Predecessor Session. Failures
+before this point preserve the predecessor; failures after it recover or end the successor without reviving the old
+session.
+_Avoid_: Screen tap, request submission, first decoded frame
+
+**Media Pipeline Generation**:
+The session-bound video receiver, decoder, Audio receiver, renderer, recovery, and bounded-buffer ownership used by one
+Stream Session. Generations never combine packets, frames, PCM, or callbacks from different session wire IDs.
+_Avoid_: Connection decoder, reusable stream state
