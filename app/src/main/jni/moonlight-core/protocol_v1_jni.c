@@ -92,6 +92,34 @@
    MOONLIGHT_PROTOCOL_V1_START_SESSION_RESPONSE_PAYLOAD_SIZE)
 
 /**
+ * @brief Smallest complete preface-free START_SESSION request.
+ */
+#define START_SESSION_REQUEST_FRAME_MIN                                        \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_START_SESSION_REQUEST_PAYLOAD_MIN)
+
+/**
+ * @brief Largest complete preface-free START_SESSION request.
+ */
+#define START_SESSION_REQUEST_FRAME_MAX                                        \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_START_SESSION_REQUEST_PAYLOAD_MAX)
+
+/**
+ * @brief Exact complete preface-free SESSION_READY request.
+ */
+#define SESSION_READY_REQUEST_FRAME_SIZE                                       \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_SESSION_READY_REQUEST_PAYLOAD_SIZE)
+
+/**
+ * @brief Exact complete successful replacement preparation response.
+ */
+#define PREPARE_SESSION_REPLACEMENT_RESPONSE_FRAME_SIZE                        \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_PREPARE_SESSION_REPLACEMENT_RESPONSE_PAYLOAD_SIZE)
+
+/**
  * @brief Exact complete preface-free successful REQUEST_IDR response.
  */
 #define REQUEST_IDR_RESPONSE_FRAME_SIZE                                        \
@@ -454,6 +482,221 @@ static jbyteArray create_byte_array(JNIEnv *env, const uint8_t *source,
 }
 
 /**
+ * @brief Decode one canonical standalone START_SESSION request for nested
+ * reuse.
+ *
+ * @param env JNI environment.
+ * @param frame_input Complete preface-free START_SESSION request frame.
+ * @param correlation_id Exact outer replacement request correlation.
+ * @param request Receives the decoded immutable-schema request.
+ * @return True when the complete frame and payload are canonical.
+ */
+static bool decode_embedded_start_session_request(
+    JNIEnv *env, jbyteArray frame_input, uint64_t correlation_id,
+    MoonlightProtocolV1StartSessionRequest *request) {
+  uint8_t frame[START_SESSION_REQUEST_FRAME_MAX];
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolV1StartSessionRequest decoded;
+  size_t frame_size = 0;
+  MoonlightProtocolResult result;
+  bool accepted = false;
+  memset(frame, 0, sizeof(frame));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(&decoded, 0, sizeof(decoded));
+
+  if (!copy_bounded(env, frame_input, frame, sizeof(frame), &frame_size,
+                    "successor START_SESSION frame exceeds protocol limits")) {
+    goto cleanup;
+  }
+  if (frame_size < START_SESSION_REQUEST_FRAME_MIN) {
+    throw_illegal_argument(
+        env, "successor START_SESSION frame is below protocol limits");
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      frame, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, &envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "successor START_SESSION envelope", result);
+    goto cleanup;
+  }
+  if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_START_SESSION ||
+      envelope.flags != 0 ||
+      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id != correlation_id ||
+      envelope.payload_length !=
+          frame_size - MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
+    throw_illegal_argument(
+        env,
+        "successor START_SESSION frame does not match replacement request");
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeStartSessionRequest(
+      frame + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      envelope.payload_length, &decoded);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "successor START_SESSION payload", result);
+    goto cleanup;
+  }
+  *request = decoded;
+  accepted = true;
+
+cleanup:
+  secure_clear(&decoded, sizeof(decoded));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(frame, sizeof(frame));
+  return accepted;
+}
+
+/**
+ * @brief Decode one canonical standalone SESSION_READY request for nested
+ * reuse.
+ *
+ * @param env JNI environment.
+ * @param frame_input Complete preface-free SESSION_READY request frame.
+ * @param correlation_id Exact outer replacement request correlation.
+ * @param request Receives the decoded immutable-schema request.
+ * @return True when the complete frame and payload are canonical.
+ */
+static bool decode_embedded_session_ready_request(
+    JNIEnv *env, jbyteArray frame_input, uint64_t correlation_id,
+    MoonlightProtocolV1SessionReadyRequest *request) {
+  uint8_t frame[SESSION_READY_REQUEST_FRAME_SIZE];
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolV1SessionReadyRequest decoded;
+  MoonlightProtocolResult result;
+  bool accepted = false;
+  memset(frame, 0, sizeof(frame));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(&decoded, 0, sizeof(decoded));
+
+  if (!copy_exact(env, frame_input, frame, sizeof(frame),
+                  "successor SESSION_READY frame has the wrong size")) {
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      frame, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, &envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "successor SESSION_READY envelope", result);
+    goto cleanup;
+  }
+  if (envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_SESSION_READY ||
+      envelope.flags != 0 ||
+      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id != correlation_id ||
+      envelope.payload_length !=
+          MOONLIGHT_PROTOCOL_V1_SESSION_READY_REQUEST_PAYLOAD_SIZE) {
+    throw_illegal_argument(
+        env,
+        "successor SESSION_READY frame does not match replacement request");
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodeSessionReadyRequest(
+      frame + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_SESSION_READY_REQUEST_PAYLOAD_SIZE, &decoded);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "successor SESSION_READY payload", result);
+    goto cleanup;
+  }
+  *request = decoded;
+  accepted = true;
+
+cleanup:
+  secure_clear(&decoded, sizeof(decoded));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(frame, sizeof(frame));
+  return accepted;
+}
+
+/**
+ * @brief Construct one immutable Kotlin START_SESSION response from native
+ * data.
+ *
+ * @param env JNI environment.
+ * @param correlation_id Positive owning Control request correlation.
+ * @param response Strict decoded response record.
+ * @return New Kotlin response, or null with an exception pending.
+ */
+static jobject create_start_session_response(
+    JNIEnv *env, uint64_t correlation_id,
+    const MoonlightProtocolV1StartSessionResponse *response) {
+  jclass video_class = NULL;
+  jclass response_class = NULL;
+  jmethodID video_constructor = NULL;
+  jmethodID response_constructor = NULL;
+  jbyteArray session_id = NULL;
+  jobject video = NULL;
+  jobject output = NULL;
+
+  video_class = (*env)->FindClass(
+      env, "com/limelight/nvstream/quic/AcceptedVideoConfiguration");
+  if (video_class == NULL) {
+    goto cleanup;
+  }
+  response_class = (*env)->FindClass(
+      env, "com/limelight/nvstream/quic/StartSessionResponse");
+  if (response_class == NULL) {
+    goto cleanup;
+  }
+  video_constructor =
+      (*env)->GetMethodID(env, video_class, "<init>", "(IIIIIIIJJJIJII)V");
+  if (video_constructor == NULL) {
+    goto cleanup;
+  }
+  response_constructor = (*env)->GetMethodID(
+      env, response_class, "<init>",
+      "(J[BJJIILcom/limelight/nvstream/quic/AcceptedVideoConfiguration;)V");
+  if (response_constructor == NULL) {
+    goto cleanup;
+  }
+  session_id = create_byte_array(env, response->session_id,
+                                 sizeof(response->session_id));
+  if (session_id == NULL) {
+    goto cleanup;
+  }
+  video = (*env)->NewObject(
+      env, video_class, video_constructor, (jint)response->video.codec,
+      (jint)response->video.profile, (jint)response->video.bit_depth,
+      (jint)response->video.chroma, (jint)response->video.dynamic_range,
+      (jint)response->video.width, (jint)response->video.height,
+      (jlong)response->video.frame_rate_numerator,
+      (jlong)response->video.frame_rate_denominator,
+      (jlong)response->video.bitrate_kbps,
+      (jint)response->video.initial_fec_percentage,
+      (jlong)response->video.codec_configuration_generation,
+      (jint)response->video.minimum_fec_percentage,
+      (jint)response->video.maximum_fec_percentage);
+  if (video == NULL) {
+    goto cleanup;
+  }
+  output = (*env)->NewObject(
+      env, response_class, response_constructor, (jlong)correlation_id,
+      session_id, (jlong)response->session_wire_id,
+      (jlong)response->media_epoch, (jint)response->maximum_complete_datagram,
+      (jint)response->maximum_video_shard, video);
+  if (output == NULL && !(*env)->ExceptionCheck(env)) {
+    throw_illegal_state(env,
+                        "Unable to construct decoded START_SESSION response");
+  }
+
+cleanup:
+  if (video != NULL) {
+    (*env)->DeleteLocalRef(env, video);
+  }
+  if (session_id != NULL) {
+    (*env)->DeleteLocalRef(env, session_id);
+  }
+  if (response_class != NULL) {
+    (*env)->DeleteLocalRef(env, response_class);
+  }
+  if (video_class != NULL) {
+    (*env)->DeleteLocalRef(env, video_class);
+  }
+  return output;
+}
+
+/**
  * @brief Encodes one fixed-type empty post-READY Client Control request.
  *
  * @param env JNI environment.
@@ -677,6 +920,198 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadySessionRea
   }
   output = encode_post_ready_control_frame(
       env, MOONLIGHT_PROTOCOL_V1_MESSAGE_SESSION_READY, 0,
+      (uint64_t)correlation_id, payload, payload_size);
+
+cleanup:
+  secure_clear(payload, sizeof(payload));
+  secure_clear(&request, sizeof(request));
+  return output;
+}
+
+/**
+ * @brief Encode one strict post-READY replacement preparation request.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param correlation_id Positive non-reserved Client correlation identifier.
+ * @param predecessor_session_id_input Exact active predecessor UUID.
+ * @param predecessor_session_wire_id Exact active predecessor wire identifier.
+ * @param successor_frame_input Canonical standalone START_SESSION request.
+ * @return Owned preface-free frame, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyPrepareSessionReplacementRequest(
+    JNIEnv *env, jclass clazz, jlong correlation_id,
+    jbyteArray predecessor_session_id_input, jlong predecessor_session_wire_id,
+    jbyteArray successor_frame_input) {
+  MoonlightProtocolV1PrepareSessionReplacementRequest request;
+  uint8_t payload
+      [MOONLIGHT_PROTOCOL_V1_PREPARE_SESSION_REPLACEMENT_REQUEST_PAYLOAD_MAX];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  memset(payload, 0, sizeof(payload));
+
+  if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+    throw_illegal_argument(
+        env,
+        "correlationId must be positive and greater than reserved IDs 1 and 2");
+    goto cleanup;
+  }
+  if (!copy_exact(env, predecessor_session_id_input,
+                  request.predecessor_session_id,
+                  sizeof(request.predecessor_session_id),
+                  "predecessorSessionId must contain exactly 16 bytes")) {
+    goto cleanup;
+  }
+  if (predecessor_session_wire_id <= 0 ||
+      (uint64_t)predecessor_session_wire_id > UINT32_MAX) {
+    throw_illegal_argument(
+        env,
+        "predecessorSessionWireId must be a nonzero unsigned 32-bit value");
+    goto cleanup;
+  }
+  request.predecessor_session_wire_id = (uint32_t)predecessor_session_wire_id;
+  if (!decode_embedded_start_session_request(env, successor_frame_input,
+                                             (uint64_t)correlation_id,
+                                             &request.successor)) {
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1EncodePrepareSessionReplacementRequest(
+      &request, payload, sizeof(payload), &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "PREPARE_SESSION_REPLACEMENT request payload",
+                          result);
+    goto cleanup;
+  }
+  output = encode_post_ready_control_frame(
+      env, MOONLIGHT_PROTOCOL_V1_MESSAGE_PREPARE_SESSION_REPLACEMENT, 0,
+      (uint64_t)correlation_id, payload, payload_size);
+
+cleanup:
+  secure_clear(payload, sizeof(payload));
+  secure_clear(&request, sizeof(request));
+  return output;
+}
+
+/**
+ * @brief Encode one strict post-READY replacement commit request.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param correlation_id Positive non-reserved Client correlation identifier.
+ * @param replacement_id_input Exact prepared replacement UUID.
+ * @param predecessor_session_id_input Exact active predecessor UUID.
+ * @param successor_frame_input Canonical standalone SESSION_READY request.
+ * @return Owned preface-free frame, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyCommitSessionReplacementRequest(
+    JNIEnv *env, jclass clazz, jlong correlation_id,
+    jbyteArray replacement_id_input, jbyteArray predecessor_session_id_input,
+    jbyteArray successor_frame_input) {
+  MoonlightProtocolV1CommitSessionReplacementRequest request;
+  uint8_t payload
+      [MOONLIGHT_PROTOCOL_V1_COMMIT_SESSION_REPLACEMENT_REQUEST_PAYLOAD_SIZE];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  memset(payload, 0, sizeof(payload));
+
+  if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+    throw_illegal_argument(
+        env,
+        "correlationId must be positive and greater than reserved IDs 1 and 2");
+    goto cleanup;
+  }
+  if (!copy_exact(env, replacement_id_input, request.replacement_id,
+                  sizeof(request.replacement_id),
+                  "replacementId must contain exactly 16 bytes") ||
+      !copy_exact(env, predecessor_session_id_input,
+                  request.predecessor_session_id,
+                  sizeof(request.predecessor_session_id),
+                  "predecessorSessionId must contain exactly 16 bytes")) {
+    goto cleanup;
+  }
+  if (!decode_embedded_session_ready_request(env, successor_frame_input,
+                                             (uint64_t)correlation_id,
+                                             &request.successor)) {
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1EncodeCommitSessionReplacementRequest(
+      &request, payload, sizeof(payload), &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "COMMIT_SESSION_REPLACEMENT request payload",
+                          result);
+    goto cleanup;
+  }
+  output = encode_post_ready_control_frame(
+      env, MOONLIGHT_PROTOCOL_V1_MESSAGE_COMMIT_SESSION_REPLACEMENT, 0,
+      (uint64_t)correlation_id, payload, payload_size);
+
+cleanup:
+  secure_clear(payload, sizeof(payload));
+  secure_clear(&request, sizeof(request));
+  return output;
+}
+
+/**
+ * @brief Encode one strict post-READY replacement cancellation request.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param correlation_id Positive non-reserved Client correlation identifier.
+ * @param replacement_id_input Exact prepared replacement UUID.
+ * @param predecessor_session_id_input Exact active predecessor UUID.
+ * @param successor_session_id_input Exact dormant successor UUID.
+ * @return Owned preface-free frame, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyCancelSessionReplacementRequest(
+    JNIEnv *env, jclass clazz, jlong correlation_id,
+    jbyteArray replacement_id_input, jbyteArray predecessor_session_id_input,
+    jbyteArray successor_session_id_input) {
+  MoonlightProtocolV1CancelSessionReplacementRequest request;
+  uint8_t payload
+      [MOONLIGHT_PROTOCOL_V1_CANCEL_SESSION_REPLACEMENT_REQUEST_PAYLOAD_SIZE];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&request, 0, sizeof(request));
+  memset(payload, 0, sizeof(payload));
+
+  if (correlation_id < POST_READY_CORRELATION_ID_MIN) {
+    throw_illegal_argument(
+        env,
+        "correlationId must be positive and greater than reserved IDs 1 and 2");
+    goto cleanup;
+  }
+  if (!copy_exact(env, replacement_id_input, request.replacement_id,
+                  sizeof(request.replacement_id),
+                  "replacementId must contain exactly 16 bytes") ||
+      !copy_exact(env, predecessor_session_id_input,
+                  request.predecessor_session_id,
+                  sizeof(request.predecessor_session_id),
+                  "predecessorSessionId must contain exactly 16 bytes") ||
+      !copy_exact(env, successor_session_id_input, request.successor_session_id,
+                  sizeof(request.successor_session_id),
+                  "successorSessionId must contain exactly 16 bytes")) {
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1EncodeCancelSessionReplacementRequest(
+      &request, payload, sizeof(payload), &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "CANCEL_SESSION_REPLACEMENT request payload",
+                          result);
+    goto cleanup;
+  }
+  output = encode_post_ready_control_frame(
+      env, MOONLIGHT_PROTOCOL_V1_MESSAGE_CANCEL_SESSION_REPLACEMENT, 0,
       (uint64_t)correlation_id, payload, payload_size);
 
 cleanup:
@@ -1742,12 +2177,6 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyStartSessi
   MoonlightProtocolV1MessageEnvelope envelope;
   MoonlightProtocolV1StartSessionResponse response;
   MoonlightProtocolResult result;
-  jclass video_class = NULL;
-  jclass response_class = NULL;
-  jmethodID video_constructor = NULL;
-  jmethodID response_constructor = NULL;
-  jbyteArray session_id = NULL;
-  jobject video = NULL;
   jobject output = NULL;
   (void)clazz;
   memset(response_bytes, 0, sizeof(response_bytes));
@@ -1786,69 +2215,115 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyStartSessi
     goto cleanup;
   }
 
-  video_class = (*env)->FindClass(
-      env, "com/limelight/nvstream/quic/AcceptedVideoConfiguration");
-  if (video_class == NULL) {
+  output =
+      create_start_session_response(env, envelope.correlation_id, &response);
+
+cleanup:
+  secure_clear(&response, sizeof(response));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(response_bytes, sizeof(response_bytes));
+  return output;
+}
+
+/**
+ * @brief Decode one complete successful replacement preparation response.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param response_bytes_input Complete preface-free response frame.
+ * @return Immutable Kotlin preparation response, or null with an exception
+ * pending.
+ */
+JNIEXPORT jobject JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodePostReadyPrepareSessionReplacementResponse(
+    JNIEnv *env, jclass clazz, jbyteArray response_bytes_input) {
+  uint8_t response_bytes[PREPARE_SESSION_REPLACEMENT_RESPONSE_FRAME_SIZE];
+  MoonlightProtocolV1MessageEnvelope envelope;
+  MoonlightProtocolV1PrepareSessionReplacementResponse response;
+  MoonlightProtocolResult result;
+  jclass response_class = NULL;
+  jmethodID response_constructor = NULL;
+  jbyteArray replacement_id = NULL;
+  jobject successor = NULL;
+  jobject output = NULL;
+  (void)clazz;
+  memset(response_bytes, 0, sizeof(response_bytes));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(&response, 0, sizeof(response));
+
+  if (!copy_exact(env, response_bytes_input, response_bytes,
+                  sizeof(response_bytes),
+                  "PREPARE_SESSION_REPLACEMENT response has the wrong size")) {
     goto cleanup;
   }
+  result = MoonlightProtocolV1DecodeMessageEnvelope(
+      response_bytes, MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX, &envelope);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "PREPARE_SESSION_REPLACEMENT response envelope",
+                          result);
+    goto cleanup;
+  }
+  if (envelope.message_type !=
+          MOONLIGHT_PROTOCOL_V1_MESSAGE_PREPARE_SESSION_REPLACEMENT ||
+      envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_RESPONSE ||
+      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
+      envelope.correlation_id < (uint64_t)POST_READY_CORRELATION_ID_MIN ||
+      envelope.correlation_id > (uint64_t)INT64_MAX ||
+      envelope.payload_length !=
+          MOONLIGHT_PROTOCOL_V1_PREPARE_SESSION_REPLACEMENT_RESPONSE_PAYLOAD_SIZE) {
+    throw_illegal_argument(env, "PREPARE_SESSION_REPLACEMENT response does not "
+                                "match a post-READY request");
+    goto cleanup;
+  }
+  result = MoonlightProtocolV1DecodePrepareSessionReplacementResponse(
+      response_bytes + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_PREPARE_SESSION_REPLACEMENT_RESPONSE_PAYLOAD_SIZE,
+      &response);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "PREPARE_SESSION_REPLACEMENT response payload",
+                          result);
+    goto cleanup;
+  }
+
   response_class = (*env)->FindClass(
-      env, "com/limelight/nvstream/quic/StartSessionResponse");
+      env, "com/limelight/nvstream/quic/PrepareSessionReplacementResponse");
   if (response_class == NULL) {
-    goto cleanup;
-  }
-  video_constructor =
-      (*env)->GetMethodID(env, video_class, "<init>", "(IIIIIIIJJJIJII)V");
-  if (video_constructor == NULL) {
     goto cleanup;
   }
   response_constructor = (*env)->GetMethodID(
       env, response_class, "<init>",
-      "(J[BJJIILcom/limelight/nvstream/quic/AcceptedVideoConfiguration;)V");
+      "(J[BLcom/limelight/nvstream/quic/StartSessionResponse;J)V");
   if (response_constructor == NULL) {
     goto cleanup;
   }
-  session_id =
-      create_byte_array(env, response.session_id, sizeof(response.session_id));
-  if (session_id == NULL) {
+  replacement_id = create_byte_array(env, response.replacement_id,
+                                     sizeof(response.replacement_id));
+  if (replacement_id == NULL) {
     goto cleanup;
   }
-  video = (*env)->NewObject(
-      env, video_class, video_constructor, (jint)response.video.codec,
-      (jint)response.video.profile, (jint)response.video.bit_depth,
-      (jint)response.video.chroma, (jint)response.video.dynamic_range,
-      (jint)response.video.width, (jint)response.video.height,
-      (jlong)response.video.frame_rate_numerator,
-      (jlong)response.video.frame_rate_denominator,
-      (jlong)response.video.bitrate_kbps,
-      (jint)response.video.initial_fec_percentage,
-      (jlong)response.video.codec_configuration_generation,
-      (jint)response.video.minimum_fec_percentage,
-      (jint)response.video.maximum_fec_percentage);
-  if (video == NULL) {
+  successor = create_start_session_response(env, envelope.correlation_id,
+                                            &response.successor);
+  if (successor == NULL) {
     goto cleanup;
   }
   output = (*env)->NewObject(
       env, response_class, response_constructor, (jlong)envelope.correlation_id,
-      session_id, (jlong)response.session_wire_id, (jlong)response.media_epoch,
-      (jint)response.maximum_complete_datagram,
-      (jint)response.maximum_video_shard, video);
+      replacement_id, successor, (jlong)response.commit_lifetime_milliseconds);
   if (output == NULL && !(*env)->ExceptionCheck(env)) {
-    throw_illegal_state(env,
-                        "Unable to construct decoded START_SESSION response");
+    throw_illegal_state(
+        env, "Unable to construct decoded replacement preparation response");
   }
 
 cleanup:
-  if (video != NULL) {
-    (*env)->DeleteLocalRef(env, video);
+  if (successor != NULL) {
+    (*env)->DeleteLocalRef(env, successor);
   }
-  if (session_id != NULL) {
-    (*env)->DeleteLocalRef(env, session_id);
+  if (replacement_id != NULL) {
+    (*env)->DeleteLocalRef(env, replacement_id);
   }
   if (response_class != NULL) {
     (*env)->DeleteLocalRef(env, response_class);
-  }
-  if (video_class != NULL) {
-    (*env)->DeleteLocalRef(env, video_class);
   }
   secure_clear(&response, sizeof(response));
   secure_clear(&envelope, sizeof(envelope));

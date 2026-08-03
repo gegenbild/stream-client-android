@@ -8,9 +8,13 @@ import static org.junit.Assert.fail;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration;
+import com.limelight.nvstream.quic.CancelSessionReplacementRequest;
+import com.limelight.nvstream.quic.CommitSessionReplacementRequest;
 import com.limelight.nvstream.quic.DisplayCatalogSnapshot;
 import com.limelight.nvstream.quic.HostInfoResponse;
 import com.limelight.nvstream.quic.HostSecurityBinding;
+import com.limelight.nvstream.quic.PrepareSessionReplacementRequest;
+import com.limelight.nvstream.quic.PrepareSessionReplacementResponse;
 import com.limelight.nvstream.quic.QuicDisplayTarget;
 import com.limelight.nvstream.quic.QuicVideoChroma;
 import com.limelight.nvstream.quic.QuicVideoCodec;
@@ -455,6 +459,145 @@ public final class ProtocolV1BridgeInstrumentedTest {
     }
 
     /**
+     * Verifies replacement requests reuse the exact standalone START_SESSION and SESSION_READY
+     * payload schemas while binding every transaction identity.
+     */
+    @Test
+    public void replacementRequestEncodingIsCanonical() {
+        byte[] predecessorId = sequence(1);
+        StartSessionRequest successor = new StartSessionRequest(
+                sequence(33),
+                7,
+                1920,
+                1080,
+                60,
+                1,
+                20000,
+                Arrays.asList(QuicVideoCodec.H264),
+                QuicVideoDynamicRange.SDR,
+                QuicVideoChroma.YUV420);
+        PrepareSessionReplacementRequest prepare =
+                new PrepareSessionReplacementRequest(predecessorId, 0x11223344L, successor);
+        byte[] standaloneStart =
+                ProtocolV1Bridge.encodePostReadyStartSessionRequest(7, successor);
+        byte[] preparePayload = ByteBuffer.allocate(168)
+                .put(tlv(1, predecessorId))
+                .put(tlv(2, scalarInt(0x11223344)))
+                .put(tlv(3, Arrays.copyOfRange(standaloneStart, 24, standaloneStart.length)))
+                .array();
+        assertArrayEquals(
+                controlFrame(
+                        ProtocolV1Bridge.MESSAGE_PREPARE_SESSION_REPLACEMENT,
+                        0,
+                        0,
+                        7,
+                        preparePayload),
+                ProtocolV1Bridge.encodePostReadyPrepareSessionReplacementRequest(7, prepare));
+
+        byte[] replacementId = sequence(65);
+        byte[] successorId = sequence(97);
+        SessionReadyRequest ready = new SessionReadyRequest(
+                successorId,
+                0x55667788L,
+                1,
+                1200,
+                1152,
+                8 * 1024 * 1024);
+        CommitSessionReplacementRequest commit =
+                new CommitSessionReplacementRequest(replacementId, predecessorId, ready);
+        byte[] standaloneReady =
+                ProtocolV1Bridge.encodePostReadySessionReadyRequest(8, ready);
+        byte[] commitPayload = ByteBuffer.allocate(136)
+                .put(tlv(1, replacementId))
+                .put(tlv(2, predecessorId))
+                .put(tlv(3, Arrays.copyOfRange(standaloneReady, 24, standaloneReady.length)))
+                .array();
+        assertArrayEquals(
+                controlFrame(
+                        ProtocolV1Bridge.MESSAGE_COMMIT_SESSION_REPLACEMENT,
+                        0,
+                        0,
+                        8,
+                        commitPayload),
+                ProtocolV1Bridge.encodePostReadyCommitSessionReplacementRequest(8, commit));
+
+        CancelSessionReplacementRequest cancel = new CancelSessionReplacementRequest(
+                replacementId,
+                predecessorId,
+                successorId);
+        byte[] cancelPayload = ByteBuffer.allocate(72)
+                .put(tlv(1, replacementId))
+                .put(tlv(2, predecessorId))
+                .put(tlv(3, successorId))
+                .array();
+        assertArrayEquals(
+                controlFrame(
+                        ProtocolV1Bridge.MESSAGE_CANCEL_SESSION_REPLACEMENT,
+                        0,
+                        0,
+                        9,
+                        cancelPayload),
+                ProtocolV1Bridge.encodePostReadyCancelSessionReplacementRequest(9, cancel));
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyPrepareSessionReplacementRequest(2, prepare));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyCommitSessionReplacementRequest(8, null));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodePostReadyCancelSessionReplacementRequest(9, null));
+    }
+
+    /**
+     * Verifies replacement preparation decodes one strict nested successor and bounded lifetime.
+     */
+    @Test
+    public void replacementPreparationResponseDecodeIsStrict() {
+        byte[] replacementId = sequence(1);
+        byte[] sessionId = sequence(33);
+        byte[] successorPayload = ByteBuffer.allocate(218)
+                .put(tlv(1, sessionId))
+                .put(tlv(2, scalarInt(0x11223344)))
+                .put(tlv(3, scalarInt(1)))
+                .put(tlv(4, scalarShort(1200)))
+                .put(tlv(5, scalarShort(1152)))
+                .put(tlv(6, acceptedH264VideoPayload()))
+                .array();
+        byte[] payload = ByteBuffer.allocate(262)
+                .put(tlv(1, replacementId))
+                .put(tlv(2, successorPayload))
+                .put(tlv(3, scalarInt(15000)))
+                .array();
+        byte[] frame = controlFrame(
+                ProtocolV1Bridge.MESSAGE_PREPARE_SESSION_REPLACEMENT,
+                1,
+                0,
+                11,
+                payload);
+
+        PrepareSessionReplacementResponse response =
+                ProtocolV1Bridge.decodePostReadyPrepareSessionReplacementResponse(frame);
+        assertEquals(11, response.getCorrelationId());
+        assertArrayEquals(replacementId, response.copyReplacementId());
+        assertEquals(15000, response.getCommitLifetimeMillis());
+        assertArrayEquals(sessionId, response.getSuccessor().copySessionId());
+        assertEquals(0x11223344L, response.getSuccessor().getSessionWireId());
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyPrepareSessionReplacementResponse(null));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyPrepareSessionReplacementResponse(
+                        Arrays.copyOf(frame, frame.length - 1)));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.decodePostReadyPrepareSessionReplacementResponse(
+                        controlFrame(
+                                ProtocolV1Bridge.MESSAGE_PREPARE_SESSION_REPLACEMENT,
+                                1,
+                                0,
+                                2,
+                                payload)));
+    }
+
+    /**
      * Verifies a complete successful START_SESSION response is decoded through the shared native
      * session codec into immutable typed values and malformed envelopes fail closed.
      */
@@ -579,6 +722,35 @@ public final class ProtocolV1BridgeInstrumentedTest {
                                 0,
                                 5,
                                 tlv(1, new byte[]{3}))));
+    }
+
+    /** Returns one deterministic nonzero 16-byte opaque identifier. */
+    private static byte[] sequence(int firstValue) {
+        byte[] value = new byte[16];
+        for (int index = 0; index < value.length; ++index) {
+            value[index] = (byte) (firstValue + index);
+        }
+        return value;
+    }
+
+    /** Returns one canonical accepted initial-profile H.264 record. */
+    private static byte[] acceptedH264VideoPayload() {
+        return ByteBuffer.allocate(142)
+                .put(tlv(1, scalarShort(QuicVideoCodec.H264.getWireValue())))
+                .put(tlv(2, scalarShort(100)))
+                .put(tlv(3, new byte[]{8}))
+                .put(tlv(4, new byte[]{(byte) QuicVideoChroma.YUV420.getWireValue()}))
+                .put(tlv(5, new byte[]{(byte) QuicVideoDynamicRange.SDR.getWireValue()}))
+                .put(tlv(6, scalarShort(1920)))
+                .put(tlv(7, scalarShort(1080)))
+                .put(tlv(8, scalarInt(60000)))
+                .put(tlv(9, scalarInt(1001)))
+                .put(tlv(10, scalarInt(15000)))
+                .put(tlv(11, new byte[]{5}))
+                .put(tlv(12, scalarInt(1)))
+                .put(tlv(13, new byte[]{0}))
+                .put(tlv(14, new byte[]{40}))
+                .array();
     }
 
     private static byte[] tlv(int fieldId, byte[] value) {

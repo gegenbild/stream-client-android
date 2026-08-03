@@ -1,9 +1,13 @@
 package com.limelight.nvstream.jni;
 
 import com.limelight.nvstream.quic.CredentialScheme;
+import com.limelight.nvstream.quic.CancelSessionReplacementRequest;
+import com.limelight.nvstream.quic.CommitSessionReplacementRequest;
 import com.limelight.nvstream.quic.DisplayCatalogSnapshot;
 import com.limelight.nvstream.quic.HostInfoResponse;
 import com.limelight.nvstream.quic.PairingAdmissionResponse;
+import com.limelight.nvstream.quic.PrepareSessionReplacementRequest;
+import com.limelight.nvstream.quic.PrepareSessionReplacementResponse;
 import com.limelight.nvstream.quic.QuicVideoCodec;
 import com.limelight.nvstream.quic.RequestIdrRequest;
 import com.limelight.nvstream.quic.RequestIdrResponse;
@@ -62,6 +66,21 @@ public final class ProtocolV1Bridge {
      * Protocol-v1 SESSION_READY request/response message type.
      */
     public static final int MESSAGE_SESSION_READY = 0x0321;
+
+    /**
+     * Protocol-v1 PREPARE_SESSION_REPLACEMENT request/response message type.
+     */
+    public static final int MESSAGE_PREPARE_SESSION_REPLACEMENT = 0x0324;
+
+    /**
+     * Protocol-v1 COMMIT_SESSION_REPLACEMENT request/response message type.
+     */
+    public static final int MESSAGE_COMMIT_SESSION_REPLACEMENT = 0x0325;
+
+    /**
+     * Protocol-v1 CANCEL_SESSION_REPLACEMENT request/response message type.
+     */
+    public static final int MESSAGE_CANCEL_SESSION_REPLACEMENT = 0x0326;
 
     /**
      * Protocol-v1 REQUEST_IDR request/response message type.
@@ -498,6 +517,136 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode one strict post-READY replacement preparation request.
+     *
+     * <p>The successor is first canonicalized through the standalone START_SESSION encoder. The
+     * native replacement codec validates that complete frame again and embeds only its exact
+     * decoded request record, preventing the two schemas from drifting.
+     *
+     * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
+     * @param request Immutable active-predecessor and successor request.
+     * @return One complete canonical PREPARE_SESSION_REPLACEMENT request frame.
+     * @throws IllegalArgumentException If either input or the shared replacement schema is invalid.
+     */
+    public static byte[] encodePostReadyPrepareSessionReplacementRequest(
+            long correlationId,
+            PrepareSessionReplacementRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        byte[] predecessorSessionId = request.copyPredecessorSessionId();
+        byte[] successorFrame =
+                encodePostReadyStartSessionRequest(correlationId, request.getSuccessor());
+        try {
+            byte[] encoded = nativeEncodePostReadyPrepareSessionReplacementRequest(
+                    correlationId,
+                    predecessorSessionId,
+                    request.getPredecessorSessionWireId(),
+                    successorFrame);
+            if (encoded == null) {
+                throw new IllegalStateException(
+                        "Native protocol-v1 PREPARE_SESSION_REPLACEMENT encoder returned no result");
+            }
+            return encoded;
+        } finally {
+            Arrays.fill(predecessorSessionId, (byte) 0);
+            Arrays.fill(successorFrame, (byte) 0);
+        }
+    }
+
+    /**
+     * Decode one complete successful replacement preparation response.
+     *
+     * @param responseBytes Complete preface-free response frame.
+     * @return Immutable replacement identity, dormant successor proposal, and commit lifetime.
+     * @throws IllegalArgumentException If the frame, envelope, payload, or nested proposal is invalid.
+     */
+    public static PrepareSessionReplacementResponse
+            decodePostReadyPrepareSessionReplacementResponse(byte[] responseBytes) {
+        PrepareSessionReplacementResponse decoded =
+                nativeDecodePostReadyPrepareSessionReplacementResponse(responseBytes);
+        if (decoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 PREPARE_SESSION_REPLACEMENT decoder returned no result");
+        }
+        return decoded;
+    }
+
+    /**
+     * Encode one strict post-READY replacement commit request.
+     *
+     * <p>The successor readiness record is canonicalized and revalidated through the standalone
+     * SESSION_READY schema before native embeds it in the commit payload.
+     *
+     * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
+     * @param request Immutable exact prepared transaction and successor readiness selection.
+     * @return One complete canonical COMMIT_SESSION_REPLACEMENT request frame.
+     * @throws IllegalArgumentException If either input or the shared replacement schema is invalid.
+     */
+    public static byte[] encodePostReadyCommitSessionReplacementRequest(
+            long correlationId,
+            CommitSessionReplacementRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        byte[] replacementId = request.copyReplacementId();
+        byte[] predecessorSessionId = request.copyPredecessorSessionId();
+        byte[] successorFrame =
+                encodePostReadySessionReadyRequest(correlationId, request.getSuccessor());
+        try {
+            byte[] encoded = nativeEncodePostReadyCommitSessionReplacementRequest(
+                    correlationId,
+                    replacementId,
+                    predecessorSessionId,
+                    successorFrame);
+            if (encoded == null) {
+                throw new IllegalStateException(
+                        "Native protocol-v1 COMMIT_SESSION_REPLACEMENT encoder returned no result");
+            }
+            return encoded;
+        } finally {
+            Arrays.fill(replacementId, (byte) 0);
+            Arrays.fill(predecessorSessionId, (byte) 0);
+            Arrays.fill(successorFrame, (byte) 0);
+        }
+    }
+
+    /**
+     * Encode one strict post-READY replacement cancellation request.
+     *
+     * @param correlationId Positive Client request correlation greater than reserved IDs 1 and 2.
+     * @param request Immutable exact prepared transaction identities.
+     * @return One complete canonical CANCEL_SESSION_REPLACEMENT request frame.
+     * @throws IllegalArgumentException If either input or the shared replacement schema is invalid.
+     */
+    public static byte[] encodePostReadyCancelSessionReplacementRequest(
+            long correlationId,
+            CancelSessionReplacementRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        byte[] replacementId = request.copyReplacementId();
+        byte[] predecessorSessionId = request.copyPredecessorSessionId();
+        byte[] successorSessionId = request.copySuccessorSessionId();
+        try {
+            byte[] encoded = nativeEncodePostReadyCancelSessionReplacementRequest(
+                    correlationId,
+                    replacementId,
+                    predecessorSessionId,
+                    successorSessionId);
+            if (encoded == null) {
+                throw new IllegalStateException(
+                        "Native protocol-v1 CANCEL_SESSION_REPLACEMENT encoder returned no result");
+            }
+            return encoded;
+        } finally {
+            Arrays.fill(replacementId, (byte) 0);
+            Arrays.fill(predecessorSessionId, (byte) 0);
+            Arrays.fill(successorSessionId, (byte) 0);
+        }
+    }
+
+    /**
      * Encode one strict post-READY REQUEST_IDR request.
      *
      * <p>The shared native session codec owns every TLV field and the complete preface-free
@@ -793,6 +942,27 @@ public final class ProtocolV1Bridge {
             int completeDatagram,
             int videoShard,
             int maximumVideoAccessUnitBytes);
+
+    private static native byte[] nativeEncodePostReadyPrepareSessionReplacementRequest(
+            long correlationId,
+            byte[] predecessorSessionId,
+            long predecessorSessionWireId,
+            byte[] successorStartSessionFrame);
+
+    private static native PrepareSessionReplacementResponse
+            nativeDecodePostReadyPrepareSessionReplacementResponse(byte[] responseBytes);
+
+    private static native byte[] nativeEncodePostReadyCommitSessionReplacementRequest(
+            long correlationId,
+            byte[] replacementId,
+            byte[] predecessorSessionId,
+            byte[] successorSessionReadyFrame);
+
+    private static native byte[] nativeEncodePostReadyCancelSessionReplacementRequest(
+            long correlationId,
+            byte[] replacementId,
+            byte[] predecessorSessionId,
+            byte[] successorSessionId);
 
     private static native byte[] nativeEncodePostReadyRequestIdrRequest(
             long correlationId,

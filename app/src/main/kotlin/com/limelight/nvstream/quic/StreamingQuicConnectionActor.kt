@@ -404,6 +404,65 @@ interface StreamingControlCodec {
         )
 
     /**
+     * Encode one strict replacement preparation request.
+     *
+     * @param correlationId Client correlation ID greater than reserved IDs 1 and 2.
+     * @param request Exact active predecessor and explicit successor request.
+     * @return Newly owned, preface-free PREPARE_SESSION_REPLACEMENT frame.
+     */
+    fun encodePrepareSessionReplacementRequest(
+        correlationId: Long,
+        request: PrepareSessionReplacementRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyPrepareSessionReplacementRequest(
+            correlationId,
+            request,
+        )
+
+    /**
+     * Decode one strict successful replacement preparation response.
+     *
+     * @param responseFrame Exact preface-free response envelope and payload.
+     * @return Immutable prepared replacement and dormant successor proposal.
+     */
+    fun decodePrepareSessionReplacementResponse(
+        responseFrame: ByteArray,
+    ): PrepareSessionReplacementResponse =
+        ProtocolV1Bridge.decodePostReadyPrepareSessionReplacementResponse(responseFrame)
+
+    /**
+     * Encode one strict replacement commit request.
+     *
+     * @param correlationId Client correlation ID greater than reserved IDs 1 and 2.
+     * @param request Exact prepared transaction and successor readiness selection.
+     * @return Newly owned, preface-free COMMIT_SESSION_REPLACEMENT frame.
+     */
+    fun encodeCommitSessionReplacementRequest(
+        correlationId: Long,
+        request: CommitSessionReplacementRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyCommitSessionReplacementRequest(
+            correlationId,
+            request,
+        )
+
+    /**
+     * Encode one strict replacement cancellation request.
+     *
+     * @param correlationId Client correlation ID greater than reserved IDs 1 and 2.
+     * @param request Exact prepared transaction identity triple.
+     * @return Newly owned, preface-free CANCEL_SESSION_REPLACEMENT frame.
+     */
+    fun encodeCancelSessionReplacementRequest(
+        correlationId: Long,
+        request: CancelSessionReplacementRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyCancelSessionReplacementRequest(
+            correlationId,
+            request,
+        )
+
+    /**
      * Encode one strict REQUEST_IDR request.
      *
      * @param correlationId Client correlation ID greater than reserved IDs 1 and 2.
@@ -487,6 +546,38 @@ class NativeStreamingControlCodec : StreamingControlCodec {
         request: SessionReadyRequest,
     ): ByteArray =
         ProtocolV1Bridge.encodePostReadySessionReadyRequest(
+            correlationId,
+            request,
+        )
+
+    override fun encodePrepareSessionReplacementRequest(
+        correlationId: Long,
+        request: PrepareSessionReplacementRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyPrepareSessionReplacementRequest(
+            correlationId,
+            request,
+        )
+
+    override fun decodePrepareSessionReplacementResponse(
+        responseFrame: ByteArray,
+    ): PrepareSessionReplacementResponse =
+        ProtocolV1Bridge.decodePostReadyPrepareSessionReplacementResponse(responseFrame)
+
+    override fun encodeCommitSessionReplacementRequest(
+        correlationId: Long,
+        request: CommitSessionReplacementRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyCommitSessionReplacementRequest(
+            correlationId,
+            request,
+        )
+
+    override fun encodeCancelSessionReplacementRequest(
+        correlationId: Long,
+        request: CancelSessionReplacementRequest,
+    ): ByteArray =
+        ProtocolV1Bridge.encodePostReadyCancelSessionReplacementRequest(
             correlationId,
             request,
         )
