@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Narrow native operations used by [NativeQuicTransport].
@@ -106,6 +107,15 @@ internal interface NativeQuicBindings {
     ): Boolean
 
     /**
+     * Fence one predecessor input binding and begin its successor transition.
+     */
+    fun replaceDirectInputSender(
+        handle: Long,
+        predecessorSessionWireId: Long,
+        config: DirectInputSendConfig,
+    ): Int
+
+    /**
      * Submit one preface-free Reliable Input notification.
      */
     fun sendDirectInputReliable(
@@ -133,6 +143,32 @@ internal interface NativeQuicBindings {
      * Release the Java owner's reference to the native context.
      */
     fun release(handle: Long)
+}
+
+/** One atomically published Kotlin-side Reliable Input sender lifecycle. */
+private sealed interface InputSenderState {
+    /** No Stream Session has installed an input sender. */
+    data object Unconfigured : InputSenderState
+
+    /**
+     * One Stream Session can submit both reliable edges and real-time moves.
+     *
+     * @property sessionWireId Exact active Stream Session wire identifier.
+     */
+    class Ready(
+        val sessionWireId: Long,
+    ) : InputSenderState
+
+    /**
+     * The predecessor is fenced while its native lane retires for one successor.
+     *
+     * @property predecessor Exact prior state restored if native rejects the transition.
+     * @property successorSessionWireId Exact fresh successor wire identifier.
+     */
+    class Retiring(
+        val predecessor: Ready,
+        val successorSessionWireId: Long,
+    ) : InputSenderState
 }
 
 /**
@@ -181,8 +217,8 @@ class NativeQuicTransport internal constructor(
     private val terminalDeliveryClaimed = AtomicBoolean(false)
     private val startAttempted = AtomicBoolean(false)
     private val promotionSucceeded = AtomicBoolean(false)
-    private val inputSenderConfigured = AtomicBoolean(false)
-    private val realtimeInputEnabled = AtomicBoolean(false)
+    private val inputSenderState =
+        AtomicReference<InputSenderState>(InputSenderState.Unconfigured)
     private val opusAudioReceiverConfigured = AtomicBoolean(false)
     private val maximumVideoAccessUnitBytes = AtomicInteger(0)
     private val nativeCallLock = Any()
@@ -234,6 +270,7 @@ class NativeQuicTransport internal constructor(
                 outboundSendBudget::complete,
                 maximumVideoAccessUnitBytes::get,
                 opusAudioReceiverConfigured::get,
+                ::completeInputSenderTransition,
                 listenerDeliveryLock,
                 { terminalDeliveryClaimed.compareAndSet(false, true) },
             )
@@ -446,17 +483,74 @@ class NativeQuicTransport internal constructor(
     override fun configureDirectInputSender(config: DirectInputSendConfig): Boolean =
         synchronized(nativeCallLock) {
             if (!promotionSucceeded.get() ||
-                inputSenderConfigured.get() ||
+                inputSenderState.get() !is InputSenderState.Unconfigured ||
                 !isGenerationActive(generation)
             ) {
                 false
             } else {
                 val accepted = bindings.configureDirectInputSender(handle, config)
                 if (accepted) {
-                    realtimeInputEnabled.set(config.realtimeInputEnabled)
-                    inputSenderConfigured.set(true)
+                    inputSenderState.set(InputSenderState.Ready(config.sessionWireId))
                 }
                 accepted && isGenerationActive(generation)
+            }
+        }
+
+    override fun replaceDirectInputSender(
+        predecessorSessionWireId: Long,
+        config: DirectInputSendConfig,
+    ): DirectInputSenderTransition =
+        synchronized(nativeCallLock) {
+            val predecessor = inputSenderState.get() as? InputSenderState.Ready
+            if (!promotionSucceeded.get() ||
+                predecessorSessionWireId !in 1..UNSIGNED_INT_MAX ||
+                predecessor?.sessionWireId != predecessorSessionWireId ||
+                config.sessionWireId == predecessorSessionWireId ||
+                !isGenerationActive(generation)
+            ) {
+                return@synchronized DirectInputSenderTransition.REJECTED
+            }
+
+            val retiring = InputSenderState.Retiring(predecessor, config.sessionWireId)
+            if (!inputSenderState.compareAndSet(predecessor, retiring)) {
+                return@synchronized DirectInputSenderTransition.REJECTED
+            }
+            val nativeTransition =
+                bindings.replaceDirectInputSender(
+                    handle,
+                    predecessorSessionWireId,
+                    config,
+                )
+            when (nativeTransition) {
+                NATIVE_INPUT_TRANSITION_READY -> {
+                    if (completeInputSenderTransition(config.sessionWireId)) {
+                        if (isGenerationActive(generation)) {
+                            DirectInputSenderTransition.READY
+                        } else {
+                            DirectInputSenderTransition.REJECTED
+                        }
+                    } else {
+                        failClosedAfterProtocolCallbackFailure()
+                        DirectInputSenderTransition.REJECTED
+                    }
+                }
+
+                NATIVE_INPUT_TRANSITION_RETIRING -> {
+                    if (isGenerationActive(generation)) {
+                        DirectInputSenderTransition.RETIRING
+                    } else {
+                        DirectInputSenderTransition.REJECTED
+                    }
+                }
+
+                else -> {
+                    if (!inputSenderState.compareAndSet(retiring, predecessor) &&
+                        isGenerationActive(generation)
+                    ) {
+                        failClosedAfterProtocolCallbackFailure()
+                    }
+                    DirectInputSenderTransition.REJECTED
+                }
             }
         }
 
@@ -464,14 +558,16 @@ class NativeQuicTransport internal constructor(
         require(frame.size == RELIABLE_TOUCH_EDGE_FRAME_BYTES) {
             "frame must contain one exact $RELIABLE_TOUCH_EDGE_FRAME_BYTES-byte TOUCH_EDGE notification"
         }
-        if (!inputSenderConfigured.get() || !isGenerationActive(generation)) {
+        if (inputSenderState.get() !is InputSenderState.Ready ||
+            !isGenerationActive(generation)
+        ) {
             return false
         }
         val owned = frame.clone()
         return try {
             synchronized(nativeCallLock) {
                 isGenerationActive(generation) &&
-                    inputSenderConfigured.get() &&
+                    inputSenderState.get() is InputSenderState.Ready &&
                     bindings.sendDirectInputReliable(handle, owned)
             }
         } finally {
@@ -483,8 +579,7 @@ class NativeQuicTransport internal constructor(
         require(datagram.size == TOUCH_MOVE_DATAGRAM_BYTES) {
             "datagram must contain one exact $TOUCH_MOVE_DATAGRAM_BYTES-byte TOUCH_MOVE record"
         }
-        if (!inputSenderConfigured.get() ||
-            !realtimeInputEnabled.get() ||
+        if (inputSenderState.get() !is InputSenderState.Ready ||
             !isGenerationActive(generation)
         ) {
             return false
@@ -493,8 +588,7 @@ class NativeQuicTransport internal constructor(
         return try {
             synchronized(nativeCallLock) {
                 isGenerationActive(generation) &&
-                    inputSenderConfigured.get() &&
-                    realtimeInputEnabled.get() &&
+                    inputSenderState.get() is InputSenderState.Ready &&
                     bindings.sendDirectInputDatagram(handle, owned)
             }
         } finally {
@@ -534,6 +628,24 @@ class NativeQuicTransport internal constructor(
         callbackGeneration == generation &&
             activeGeneration.get() == callbackGeneration &&
             !closeStarted.get()
+
+    /**
+     * Atomically expose one successor input binding completed by native lane retirement.
+     *
+     * <p>This method intentionally uses only atomics because MsQuic may complete retirement on a
+     * callback thread while the initiating JNI call still owns [nativeCallLock].
+     *
+     * @param sessionWireId Exact pending successor wire identifier.
+     * @return Whether this call completed the sole pending transition.
+     */
+    private fun completeInputSenderTransition(sessionWireId: Long): Boolean {
+        if (sessionWireId !in 1..UNSIGNED_INT_MAX) {
+            return false
+        }
+        val retiring = inputSenderState.get() as? InputSenderState.Retiring ?: return false
+        return retiring.successorSessionWireId == sessionWireId &&
+            inputSenderState.compareAndSet(retiring, InputSenderState.Ready(sessionWireId))
+    }
 
     /**
      * Retain the largest callback-level media validation limits ever installed.
@@ -757,6 +869,7 @@ class NativeQuicTransport internal constructor(
         private val onSendComplete: (Long) -> Boolean,
         private val maximumVideoAccessUnitBytes: () -> Int,
         private val isOpusAudioReceiverConfigured: () -> Boolean,
+        private val completeInputSenderTransition: (Long) -> Boolean,
         private val listenerDeliveryLock: Any,
         private val claimTerminalDelivery: () -> Boolean,
     ) {
@@ -1090,6 +1203,34 @@ class NativeQuicTransport internal constructor(
         }
 
         /**
+         * Publish asynchronous readiness of a successor per-session input sender.
+         *
+         * @param sessionWireId Exact pending successor Stream Session wire identifier.
+         * @param eventSeq Native-assigned sequence shared with every event type.
+         * @return Whether the exact transition and bounded dispatcher accepted the event.
+         */
+        @Suppress("unused")
+        fun onDirectInputSenderReady(
+            sessionWireId: Long,
+            eventSeq: Long,
+        ): Boolean {
+            if (isOwnerCloseStarted()) {
+                return true
+            }
+            if (!completeInputSenderTransition(sessionWireId)) {
+                onProtocolFailure()
+                return false
+            }
+            return submit(
+                QuicTransportEvent.DirectInputSenderReady(
+                    generation,
+                    eventSeq,
+                    sessionWireId,
+                ),
+            )
+        }
+
+        /**
          * Submit completion of one reliable-stream send.
          *
          * @param tag Opaque caller tag.
@@ -1344,6 +1485,8 @@ class NativeQuicTransport internal constructor(
         const val SHA256_BYTES = 32
         const val FIRST_EVENT_SEQUENCE = 1L
         const val INVALID_GENERATION = 0L
+        const val NATIVE_INPUT_TRANSITION_READY = 1
+        const val NATIVE_INPUT_TRANSITION_RETIRING = 2
         const val DEFAULT_APP_CODE = 0x1000L
         const val PROTOCOL_FAILURE_APP_CODE = 0x1001L
         const val RESOURCE_LIMIT_APP_CODE = 0x1004L
@@ -1452,6 +1595,14 @@ class NativeQuicTransport internal constructor(
             sessionWireId: Long,
             realtimeInputEnabled: Boolean,
         ): Boolean
+
+        @JvmStatic
+        private external fun nativeReplaceDirectInputSender(
+            handle: Long,
+            predecessorSessionWireId: Long,
+            successorSessionWireId: Long,
+            realtimeInputEnabled: Boolean,
+        ): Int
 
         @JvmStatic
         private external fun nativeSendDirectInputReliable(
@@ -1568,6 +1719,18 @@ class NativeQuicTransport internal constructor(
             ): Boolean =
                 nativeConfigureDirectInputSender(
                     handle,
+                    config.sessionWireId,
+                    config.realtimeInputEnabled,
+                )
+
+            override fun replaceDirectInputSender(
+                handle: Long,
+                predecessorSessionWireId: Long,
+                config: DirectInputSendConfig,
+            ): Int =
+                nativeReplaceDirectInputSender(
+                    handle,
+                    predecessorSessionWireId,
                     config.sessionWireId,
                     config.realtimeInputEnabled,
                 )

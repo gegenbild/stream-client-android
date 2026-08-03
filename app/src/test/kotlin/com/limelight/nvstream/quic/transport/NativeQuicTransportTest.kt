@@ -1426,6 +1426,171 @@ class NativeQuicTransportTest {
     }
 
     /**
+     * Verifies synchronous replacement preserves the predecessor on rejection and publishes the
+     * successor only when native reports that no Reliable Input Lane needed retirement.
+     */
+    @Test
+    fun directInputSynchronousReplacementIsAtomic() {
+        val bindings = FakeNativeQuicBindings()
+        val transport = NativeQuicTransport({}, bindings)
+        val reliable = patternedBytes(72, 1)
+        try {
+            assertTrue(transport.start(validConfig()))
+            assertTrue(transport.promote())
+            assertTrue(transport.configureDirectInputSender(DirectInputSendConfig(7, true)))
+
+            bindings.directInputReplacementResult = 0
+            assertEquals(
+                DirectInputSenderTransition.REJECTED,
+                transport.replaceDirectInputSender(7, DirectInputSendConfig(8, true)),
+            )
+            assertEquals(7L, bindings.lastDirectInputPredecessorSessionWireId)
+            assertTrue(transport.sendDirectInputReliable(reliable))
+
+            bindings.directInputReplacementResult = 1
+            assertEquals(
+                DirectInputSenderTransition.READY,
+                transport.replaceDirectInputSender(7, DirectInputSendConfig(8, true)),
+            )
+            assertTrue(transport.sendDirectInputReliable(reliable))
+            assertEquals(
+                DirectInputSenderTransition.REJECTED,
+                transport.replaceDirectInputSender(7, DirectInputSendConfig(9, true)),
+            )
+            assertEquals(2, bindings.directInputReplacementCalls)
+        } finally {
+            transport.close()
+        }
+    }
+
+    /**
+     * Verifies an opened predecessor fences all input until the exact native retirement callback
+     * publishes its successor generation.
+     */
+    @Test
+    fun directInputAsynchronousReplacementFencesUntilReady() {
+        val bindings = FakeNativeQuicBindings()
+        val ready = AtomicReference<QuicTransportEvent.DirectInputSenderReady>()
+        val delivered = CountDownLatch(1)
+        val transport =
+            NativeQuicTransport(
+                {
+                    if (it is QuicTransportEvent.DirectInputSenderReady) {
+                        ready.set(it)
+                        delivered.countDown()
+                    }
+                },
+                bindings,
+            )
+        val reliable = patternedBytes(72, 1)
+        val move = patternedBytes(40, 11)
+        try {
+            assertTrue(transport.start(validConfig()))
+            assertTrue(transport.promote())
+            assertTrue(transport.configureDirectInputSender(DirectInputSendConfig(7, true)))
+            bindings.directInputReplacementResult = 2
+
+            assertEquals(
+                DirectInputSenderTransition.RETIRING,
+                transport.replaceDirectInputSender(7, DirectInputSendConfig(8, true)),
+            )
+            assertFalse(transport.sendDirectInputReliable(reliable))
+            assertFalse(transport.sendDirectInputDatagram(move))
+            assertTrue(bindings.callback.onDirectInputSenderReady(8, 1))
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+            assertEquals(8L, ready.get().sessionWireId)
+            assertEquals(1L, ready.get().eventSeq)
+            assertTrue(transport.sendDirectInputReliable(reliable))
+            assertTrue(transport.sendDirectInputDatagram(move))
+        } finally {
+            transport.close()
+        }
+    }
+
+    /**
+     * Verifies a native retirement callback can complete on another thread while the initiating
+     * JNI call still owns the transport's public-call lock.
+     */
+    @Test
+    fun directInputRetirementCallbackDoesNotWaitForNativeCall() {
+        val bindings = FakeNativeQuicBindings()
+        val callbackReturned = CountDownLatch(1)
+        val delivered = CountDownLatch(1)
+        val transport =
+            NativeQuicTransport(
+                {
+                    if (it is QuicTransportEvent.DirectInputSenderReady) {
+                        delivered.countDown()
+                    }
+                },
+                bindings,
+            )
+        try {
+            assertTrue(transport.start(validConfig()))
+            assertTrue(transport.promote())
+            assertTrue(transport.configureDirectInputSender(DirectInputSendConfig(7, true)))
+            bindings.directInputReplacementResult = 2
+            bindings.directInputReplacementAction = {
+                val callbackThread =
+                    Thread {
+                        assertTrue(bindings.callback.onDirectInputSenderReady(8, 1))
+                        callbackReturned.countDown()
+                    }
+                callbackThread.start()
+                assertTrue(
+                    "retirement callback must not wait for the initiating native call",
+                    callbackReturned.await(2, TimeUnit.SECONDS),
+                )
+                callbackThread.join(5_000)
+                assertFalse(callbackThread.isAlive)
+            }
+
+            assertEquals(
+                DirectInputSenderTransition.RETIRING,
+                transport.replaceDirectInputSender(7, DirectInputSendConfig(8, true)),
+            )
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+            assertTrue(transport.sendDirectInputReliable(patternedBytes(72, 1)))
+        } finally {
+            transport.close()
+        }
+    }
+
+    /** Verifies a stale or mismatched native lane transition fails the transport closed. */
+    @Test
+    fun directInputReplacementRejectsMismatchedReadyCallback() {
+        val bindings = FakeNativeQuicBindings()
+        val terminal = AtomicReference<QuicTransportEvent.Closed>()
+        val transport =
+            NativeQuicTransport(
+                {
+                    if (it is QuicTransportEvent.Closed) {
+                        terminal.set(it)
+                    }
+                },
+                bindings,
+            )
+        try {
+            assertTrue(transport.start(validConfig()))
+            assertTrue(transport.promote())
+            assertTrue(transport.configureDirectInputSender(DirectInputSendConfig(7, true)))
+            bindings.directInputReplacementResult = 2
+            assertEquals(
+                DirectInputSenderTransition.RETIRING,
+                transport.replaceDirectInputSender(7, DirectInputSendConfig(8, true)),
+            )
+
+            assertFalse(bindings.callback.onDirectInputSenderReady(9, 1))
+            assertEquals(QuicNativeStatus.PROTOCOL_FAILURE, terminal.get().status)
+            assertEquals(0x1001L, terminal.get().appCode)
+            assertEquals(1, bindings.closeCalls.get())
+            assertEquals(1, bindings.releaseCalls.get())
+        } finally {
+            transport.close()
+        }
+    }
+
+    /**
      * Verifies exact touch records are copied for native ownership, cleared after the synchronous
      * call, and rejected at both adjacent size boundaries.
      */
@@ -1950,6 +2115,10 @@ class NativeQuicTransportTest {
         var lastCancelledMediaWireId = 0L
         var audioResetCalls = 0
         var lastDirectInputConfig: DirectInputSendConfig? = null
+        var lastDirectInputPredecessorSessionWireId = 0L
+        var directInputReplacementResult = 0
+        var directInputReplacementCalls = 0
+        var directInputReplacementAction: (() -> Unit)? = null
         var lastReliableInputReference: ByteArray? = null
         var lastInputDatagramReference: ByteArray? = null
         var directInputConfigureAccepted = true
@@ -2064,6 +2233,19 @@ class NativeQuicTransportTest {
             assertEquals(0x12345678L, handle)
             lastDirectInputConfig = config
             return directInputConfigureAccepted
+        }
+
+        override fun replaceDirectInputSender(
+            handle: Long,
+            predecessorSessionWireId: Long,
+            config: DirectInputSendConfig,
+        ): Int {
+            assertEquals(0x12345678L, handle)
+            lastDirectInputPredecessorSessionWireId = predecessorSessionWireId
+            lastDirectInputConfig = config
+            ++directInputReplacementCalls
+            directInputReplacementAction?.invoke()
+            return directInputReplacementResult
         }
 
         override fun sendDirectInputReliable(

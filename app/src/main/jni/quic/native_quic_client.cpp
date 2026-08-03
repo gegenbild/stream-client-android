@@ -62,8 +62,16 @@ constexpr std::int32_t STATUS_PROTOCOL_FAILURE =
     -4; ///< Protocol invariant violation.
 constexpr std::int32_t STATUS_CANCELLED =
     -5; ///< Send cancelled during shutdown.
+constexpr std::int32_t INPUT_TRANSITION_REJECTED =
+    0; ///< Input replacement left the predecessor unchanged.
+constexpr std::int32_t INPUT_TRANSITION_READY =
+    1; ///< Successor input binding became ready synchronously.
+constexpr std::int32_t INPUT_TRANSITION_RETIRING =
+    2; ///< Predecessor lane retirement will complete asynchronously.
 constexpr std::uint64_t MAX_QUIC_APPLICATION_CODE =
     (std::uint64_t{1} << 62) - 1; ///< RFC 9000 variable-length integer ceiling.
+constexpr std::uint64_t MAX_QUIC_STREAM_ID =
+    MAX_QUIC_APPLICATION_CODE; ///< Largest RFC 9000 stream identifier.
 constexpr std::uint64_t APP_CODE_NONE =
     0; ///< No protocol-v1 application close reason.
 constexpr std::uint64_t APP_CODE_NORMAL =
@@ -189,6 +197,7 @@ struct callback_methods_t {
                                        ///< long)`.
   jmethodID audio_pcm_block{};   ///< `onAudioPcmBlock(short[], long, long, int,
                                  ///< int, long)`.
+  jmethodID input_sender_ready{}; ///< `onDirectInputSenderReady(long, long)`.
   jmethodID send_complete{};     ///< `onStream0SendComplete(long, int, long)`.
   jmethodID closed{};            ///< `onClosed(int, long, long)`.
 };
@@ -1206,8 +1215,8 @@ public:
     std::lock_guard lg{state_lock_};
     if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
         cleanup_started_ || close_requested_ || session_wire_id == 0 ||
-        input_sender_configured_ || !realtime_input_enabled ||
-        !datagram_send_enabled_ ||
+        input_sender_configured_ || pending_input_session_wire_id_ != 0 ||
+        !realtime_input_enabled || !datagram_send_enabled_ ||
         datagram_max_send_length_ < MAX_INPUT_DATAGRAM_BYTES) {
       return false;
     }
@@ -1215,6 +1224,79 @@ public:
     realtime_input_enabled_ = realtime_input_enabled;
     input_sender_configured_ = true;
     return true;
+  }
+
+  /**
+   * @brief Fence one predecessor input generation and bind its successor.
+   *
+   * <p>An unopened predecessor requires no QUIC retirement and is replaced
+   * synchronously. An opened Reliable Input Lane is gracefully finished; its
+   * SHUTDOWN_COMPLETE callback binds the successor and publishes readiness.
+   *
+   * @param predecessor_session_wire_id Exact active predecessor identifier.
+   * @param successor_session_wire_id Exact fresh successor identifier.
+   * @param realtime_input_enabled Whether the successor negotiated the atomic
+   * reliable-edge and real-time-move capability pair.
+   * @return Rejected, ready, or retiring stable transition value.
+   */
+  std::int32_t
+  replace_direct_input_sender(std::uint32_t predecessor_session_wire_id,
+                              std::uint32_t successor_session_wire_id,
+                              bool realtime_input_enabled) noexcept {
+    if (predecessor_session_wire_id == 0 || successor_session_wire_id == 0 ||
+        predecessor_session_wire_id == successor_session_wire_id ||
+        !realtime_input_enabled) {
+      return INPUT_TRANSITION_REJECTED;
+    }
+
+    std::lock_guard send_lg{send_lock_};
+    const QUIC_API_TABLE *api = nullptr;
+    HQUIC stream = nullptr;
+    {
+      std::lock_guard state_lg{state_lock_};
+      if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
+          cleanup_started_ || close_requested_ || !api_ ||
+          !input_sender_configured_ ||
+          input_session_wire_id_ != predecessor_session_wire_id ||
+          pending_input_session_wire_id_ != 0 || !datagram_send_enabled_ ||
+          datagram_max_send_length_ < MAX_INPUT_DATAGRAM_BYTES) {
+        return INPUT_TRANSITION_REJECTED;
+      }
+      if (!input_stream_) {
+        if (input_stream_opened_) {
+          return INPUT_TRANSITION_REJECTED;
+        }
+        input_session_wire_id_ = successor_session_wire_id;
+        input_preface_submitted_ = false;
+        realtime_input_enabled_ = true;
+        return INPUT_TRANSITION_READY;
+      }
+
+      api = api_;
+      stream = input_stream_;
+      pending_input_session_wire_id_ = successor_session_wire_id;
+      input_sender_configured_ = false;
+      realtime_input_enabled_ = false;
+      ++active_native_calls_;
+    }
+    native_call_release_t release{*this};
+
+    const QUIC_STATUS status =
+        api->StreamShutdown(stream, QUIC_STREAM_SHUTDOWN_FLAG_GRACEFUL, 0);
+    if (!QUIC_FAILED(status)) {
+      return INPUT_TRANSITION_RETIRING;
+    }
+
+    {
+      std::lock_guard state_lg{state_lock_};
+      if (!cleanup_started_ && !close_requested_ && input_stream_ == stream &&
+          pending_input_session_wire_id_ == successor_session_wire_id) {
+        pending_input_session_wire_id_ = 0;
+        input_sender_configured_ = true;
+        realtime_input_enabled_ = true;
+      }
+    }
+    return INPUT_TRANSITION_REJECTED;
   }
 
   /**
@@ -1269,6 +1351,7 @@ public:
         } else {
           input_stream_ = opened;
           input_stream_opened_ = true;
+          active_input_stream_id_ = next_input_stream_id_;
           stream = opened;
         }
       }
@@ -2331,6 +2414,37 @@ private:
   }
 
   /**
+   * @brief Publish readiness of one successor per-session input sender.
+   *
+   * @param session_wire_id Exact successor Stream Session wire identifier.
+   * @return Whether the bounded CallbackProxy accepted the transition event.
+   */
+  bool dispatch_input_sender_ready(std::uint32_t session_wire_id) noexcept {
+    scoped_jni_env_t scope{vm_};
+    JNIEnv *const env = scope.get();
+    if (!env || session_wire_id == 0) {
+      return false;
+    }
+
+    bool accepted = false;
+    {
+      std::lock_guard<std::recursive_mutex> callback_lg{callback_lock_};
+      if (!closed_dispatched_) {
+        const jlong sequence = next_event_sequence_++;
+        accepted =
+            env->CallBooleanMethod(callback_, methods_.input_sender_ready,
+                                   static_cast<jlong>(session_wire_id),
+                                   sequence) == JNI_TRUE;
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          accepted = false;
+        }
+      }
+    }
+    return accepted;
+  }
+
+  /**
    * @brief Dispatch one terminal send ownership event.
    *
    * @param tag Opaque caller tag.
@@ -3012,12 +3126,19 @@ private:
   QUIC_STATUS on_input_stream_event(HQUIC stream,
                                     QUIC_STREAM_EVENT &event) noexcept {
     switch (event.Type) {
-    case QUIC_STREAM_EVENT_START_COMPLETE:
-      if (QUIC_FAILED(event.START_COMPLETE.Status) ||
-          event.START_COMPLETE.ID != 2) {
+    case QUIC_STREAM_EVENT_START_COMPLETE: {
+      bool invalid = false;
+      {
+        std::lock_guard lg{state_lock_};
+        invalid = input_stream_ != stream ||
+                  QUIC_FAILED(event.START_COMPLETE.Status) ||
+                  active_input_stream_id_ == 0 ||
+                  event.START_COMPLETE.ID != active_input_stream_id_;
+      }
+      if (invalid) {
         begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
       }
-      break;
+    } break;
 
     case QUIC_STREAM_EVENT_SEND_COMPLETE: {
       std::unique_ptr<send_context_t> context{
@@ -3028,39 +3149,84 @@ private:
       }
       release_outbound_send(context->reserved_bytes);
       if (event.SEND_COMPLETE.Canceled) {
-        bool connection_closing = false;
+        bool cancellation_expected = false;
         {
           std::lock_guard lg{state_lock_};
-          connection_closing = close_requested_ || cleanup_started_;
+          cancellation_expected = close_requested_ || cleanup_started_ ||
+                                  pending_input_session_wire_id_ != 0;
         }
-        if (!connection_closing) {
+        if (!cancellation_expected) {
           begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
         }
       }
     } break;
 
-    case QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED:
-      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      break;
+    case QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED: {
+      bool retiring = false;
+      {
+        std::lock_guard lg{state_lock_};
+        retiring =
+            input_stream_ == stream && pending_input_session_wire_id_ != 0;
+      }
+      if (!retiring) {
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+      }
+    } break;
 
     case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE: {
       bool shutdown_connection = false;
+      bool close_retired_stream = false;
+      bool replacement_exhausted = false;
+      std::uint32_t successor_session_wire_id = 0;
+      const QUIC_API_TABLE *api = nullptr;
       {
         std::lock_guard lg{state_lock_};
         if (!cleanup_started_) {
-          if (input_stream_ == stream) {
-            input_stream_ = nullptr;
-          }
-          if (!retired_input_stream_) {
-            retired_input_stream_ = stream;
-          } else if (retired_input_stream_ != stream &&
-                     close_status_ == STATUS_SUCCESS) {
-            close_status_ = STATUS_PROTOCOL_FAILURE;
-            close_app_code_ = APP_CODE_PROTOCOL_FAILURE;
-          }
-          shutdown_connection =
+          const bool replacement_retirement =
+              input_stream_ == stream && pending_input_session_wire_id_ != 0 &&
               !close_requested_ && !event.SHUTDOWN_COMPLETE.ConnectionShutdown;
+          if (replacement_retirement && api_ &&
+              active_input_stream_id_ <= MAX_QUIC_STREAM_ID - 4) {
+            successor_session_wire_id = pending_input_session_wire_id_;
+            pending_input_session_wire_id_ = 0;
+            input_stream_ = nullptr;
+            input_stream_opened_ = false;
+            input_preface_submitted_ = false;
+            next_input_stream_id_ = active_input_stream_id_ + 4;
+            active_input_stream_id_ = 0;
+            input_session_wire_id_ = successor_session_wire_id;
+            input_sender_configured_ = true;
+            realtime_input_enabled_ = true;
+            api = api_;
+            close_retired_stream = api != nullptr;
+          } else if (replacement_retirement) {
+            replacement_exhausted = true;
+          } else {
+            if (input_stream_ == stream) {
+              input_stream_ = nullptr;
+              active_input_stream_id_ = 0;
+            }
+            if (!retired_input_stream_) {
+              retired_input_stream_ = stream;
+            } else if (retired_input_stream_ != stream &&
+                       close_status_ == STATUS_SUCCESS) {
+              close_status_ = STATUS_PROTOCOL_FAILURE;
+              close_app_code_ = APP_CODE_PROTOCOL_FAILURE;
+            }
+            shutdown_connection = !close_requested_ &&
+                                  !event.SHUTDOWN_COMPLETE.ConnectionShutdown;
+          }
         }
+      }
+      if (close_retired_stream) {
+        api->StreamClose(stream);
+      }
+      if (successor_session_wire_id != 0 &&
+          !dispatch_input_sender_ready(successor_session_wire_id)) {
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
+      }
+      if (replacement_exhausted) {
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
       }
       if (shutdown_connection) {
         begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
@@ -3217,6 +3383,12 @@ private:
       stream0_next_receive_offset_{}; ///< Next expected ordered receive offset.
   std::uint32_t
       input_session_wire_id_{}; ///< Exact configured direct-display session.
+  std::uint32_t pending_input_session_wire_id_{}; ///< Successor awaiting
+                                                  ///< predecessor lane retire.
+  std::uint64_t next_input_stream_id_{2};  ///< Next protocol Reliable Input
+                                           ///< client-unidirectional lane ID.
+  std::uint64_t active_input_stream_id_{}; ///< Open lane's exact QUIC stream
+                                           ///< identifier before retirement.
   std::uint64_t next_event_sequence_{
       1}; ///< Shared strictly increasing Java event sequence.
   std::size_t active_native_calls_{}; ///< Public calls that cleanup must drain.
@@ -3458,15 +3630,17 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
       env->GetMethodID(callback_class, "onVideoAccessUnit", "([BJZJJJ)Z"),
       env->GetMethodID(callback_class, "onVideoRecoveryRequired", "(JIJ)Z"),
       env->GetMethodID(callback_class, "onAudioPcmBlock", "([SJJIIJ)Z"),
+      env->GetMethodID(callback_class, "onDirectInputSenderReady", "(JJ)Z"),
       env->GetMethodID(callback_class, "onStream0SendComplete", "(JIJ)Z"),
       env->GetMethodID(callback_class, "onClosed", "(IJJ)Z"),
   };
   env->DeleteLocalRef(callback_class);
   if (env->ExceptionCheck() || !methods.verify_certificate ||
       !methods.handshake || !methods.stream_data ||
-      !methods.resumption_ticket ||
-      !methods.video_access_unit || !methods.video_recovery_required ||
-      !methods.audio_pcm_block || !methods.send_complete || !methods.closed) {
+      !methods.resumption_ticket || !methods.video_access_unit ||
+      !methods.video_recovery_required || !methods.audio_pcm_block ||
+      !methods.input_sender_ready || !methods.send_complete ||
+      !methods.closed) {
     return 0;
   }
 
@@ -3858,6 +4032,44 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeConfigureDi
                            realtime_input_enabled == JNI_TRUE)
              ? JNI_TRUE
              : JNI_FALSE;
+}
+
+/**
+ * @brief Fence one predecessor Reliable Input Lane and bind its successor.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param predecessor_session_wire_id Exact active predecessor identifier.
+ * @param successor_session_wire_id Exact fresh successor identifier.
+ * @param realtime_input_enabled Whether the successor negotiated the atomic
+ * reliable-edge and real-time-move capability pair.
+ * @return Zero when rejected, one when synchronously ready, or two while the
+ * predecessor lane retires asynchronously.
+ */
+extern "C" JNIEXPORT jint JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeReplaceDirectInputSender(
+    JNIEnv *env, jclass clazz, jlong handle, jlong predecessor_session_wire_id,
+    jlong successor_session_wire_id, jboolean realtime_input_enabled) {
+  (void)env;
+  (void)clazz;
+  using namespace artemis::quic;
+  constexpr jlong MAX_UNSIGNED_INT =
+      static_cast<jlong>(std::numeric_limits<std::uint32_t>::max());
+  if (predecessor_session_wire_id <= 0 ||
+      predecessor_session_wire_id > MAX_UNSIGNED_INT ||
+      successor_session_wire_id <= 0 ||
+      successor_session_wire_id > MAX_UNSIGNED_INT ||
+      predecessor_session_wire_id == successor_session_wire_id ||
+      realtime_input_enabled != JNI_TRUE) {
+    return INPUT_TRANSITION_REJECTED;
+  }
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  return connection
+             ? connection->replace_direct_input_sender(
+                   static_cast<std::uint32_t>(predecessor_session_wire_id),
+                   static_cast<std::uint32_t>(successor_session_wire_id), true)
+             : INPUT_TRANSITION_REJECTED;
 }
 
 /**

@@ -1224,6 +1224,10 @@ internal class StreamingQuicConnectionActor
                 val sessionWireId: Long,
             ) : OwnedTransportEvent()
 
+            class DirectInputSenderReady(
+                val sessionWireId: Long,
+            ) : OwnedTransportEvent()
+
             class Closed(
                 val status: Int,
                 val appCode: Long,
@@ -1253,6 +1257,7 @@ internal class StreamingQuicConnectionActor
                     }
 
                     is VideoRecoveryRequired,
+                    is DirectInputSenderReady,
                     is SendComplete,
                     is Closed,
                     -> {
@@ -2264,6 +2269,10 @@ internal class StreamingQuicConnectionActor
                         OwnedTransportEvent.VideoRecoveryRequired(event.sessionWireId)
                     }
 
+                    is QuicTransportEvent.DirectInputSenderReady -> {
+                        OwnedTransportEvent.DirectInputSenderReady(event.sessionWireId)
+                    }
+
                     is QuicTransportEvent.VideoAccessUnit -> {
                         val byteCount = event.ownedByteCount
                         if (!tryReserveOwnedVideoBytes(byteCount)) {
@@ -2423,6 +2432,10 @@ internal class StreamingQuicConnectionActor
 
                 is OwnedTransportEvent.VideoRecoveryRequired -> {
                     handleVideoRecoveryRequired(event)
+                }
+
+                is OwnedTransportEvent.DirectInputSenderReady -> {
+                    fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
                 }
 
                 is OwnedTransportEvent.SendComplete -> {

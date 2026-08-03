@@ -441,6 +441,20 @@ class DirectInputSendConfig(
 }
 
 /**
+ * Result of beginning one per-Stream-Session Reliable Input sender transition.
+ */
+enum class DirectInputSenderTransition {
+    /** Native rejected the request and retained the predecessor sender unchanged. */
+    REJECTED,
+
+    /** No lane was open, so the successor sender became usable synchronously. */
+    READY,
+
+    /** The predecessor lane is retiring; readiness will arrive as a transport event. */
+    RETIRING,
+}
+
+/**
  * Instance-owned QUIC connection transport.
  *
  * <p>Implementations serialize callbacks but do not implement pairing, Client Proof, or the
@@ -559,6 +573,22 @@ interface QuicTransport : Closeable {
      * @return Whether the sender became active exactly once.
      */
     fun configureDirectInputSender(config: DirectInputSendConfig): Boolean
+
+    /**
+     * Fence one exact predecessor sender and bind a fresh successor input generation.
+     *
+     * <p>If the predecessor never opened its Reliable Input Lane, native can replace the binding
+     * synchronously. Otherwise it gracefully retires the old lane before enabling a fresh lane
+     * with the next client-unidirectional stream ID. No input send is accepted while retiring.
+     *
+     * @param predecessorSessionWireId Exact currently active predecessor wire identifier.
+     * @param config Exact successor session identity and real-time input capability.
+     * @return Rejected, synchronously ready, or asynchronously retiring disposition.
+     */
+    fun replaceDirectInputSender(
+        predecessorSessionWireId: Long,
+        config: DirectInputSendConfig,
+    ): DirectInputSenderTransition = DirectInputSenderTransition.REJECTED
 
     /**
      * Send one complete preface-free INPUT_RELIABLE notification.
@@ -872,6 +902,22 @@ sealed class QuicTransportEvent(
                 synchronized(this) {
                     Math.multiplyExact(pcmValues.size, Short.SIZE_BYTES)
                 }
+    }
+
+    /**
+     * One asynchronously retired predecessor Reliable Input Lane exposed its successor sender.
+     *
+     * @property sessionWireId Exact successor Stream Session wire identifier now ready for input.
+     */
+    class DirectInputSenderReady internal constructor(
+        generation: Long,
+        eventSeq: Long,
+        val sessionWireId: Long,
+    ) : QuicTransportEvent(generation, eventSeq) {
+        override fun clear() = Unit
+
+        override val ownedByteCount: Int
+            get() = 0
     }
 
     /**

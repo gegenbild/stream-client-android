@@ -957,6 +957,7 @@ class PairingQuicConnectionActor
                 event is QuicTransportEvent.VideoAccessUnit ||
                 event is QuicTransportEvent.VideoRecoveryRequired ||
                 event is QuicTransportEvent.AudioPcmBlock ||
+                event is QuicTransportEvent.DirectInputSenderReady ||
                 event is QuicTransportEvent.ResumptionTicket ||
                 (event is QuicTransportEvent.HandshakeComplete && event.resumed)
             ) {
@@ -1004,6 +1005,10 @@ class PairingQuicConnectionActor
 
                     is QuicTransportEvent.AudioPcmBlock -> {
                         error("Audio event passed the Pairing profile guard")
+                    }
+
+                    is QuicTransportEvent.DirectInputSenderReady -> {
+                        error("input sender event passed the Pairing profile guard")
                     }
 
                     is QuicTransportEvent.ResumptionTicket -> {
