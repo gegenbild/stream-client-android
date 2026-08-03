@@ -1141,25 +1141,84 @@ class NativeQuicTransportTest {
         val bindings = FakeNativeQuicBindings()
         val transport = NativeQuicTransport({}, bindings)
         val config =
-            H264VideoReceiveConfig(
-                sessionWireId = 0xffff_ffffL,
-                mediaEpoch = 1,
-                completeDatagram = 552,
-                videoShard = 512,
-                codecConfigurationGeneration = 0xffff_ffffL,
-                maximumVideoAccessUnitBytes = VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+            MediaReceiveGenerationConfig(
+                H264VideoReceiveConfig(
+                    sessionWireId = 0xffff_ffffL,
+                    mediaEpoch = 1,
+                    completeDatagram = 552,
+                    videoShard = 512,
+                    codecConfigurationGeneration = 0xffff_ffffL,
+                    maximumVideoAccessUnitBytes = VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                ),
+                audio = null,
             )
         try {
-            assertFalse(transport.configureH264VideoReceiver(config))
+            assertFalse(transport.installInitialMediaReceiveGeneration(config))
             assertTrue(transport.start(validConfig()))
-            assertFalse(transport.configureH264VideoReceiver(config))
+            assertFalse(transport.installInitialMediaReceiveGeneration(config))
             assertTrue(transport.promote())
-            assertTrue(transport.configureH264VideoReceiver(config))
-            assertEquals(config, bindings.lastVideoConfig)
+            assertTrue(transport.installInitialMediaReceiveGeneration(config))
+            assertEquals(config.video, bindings.lastVideoConfig)
         } finally {
             transport.close()
         }
-        assertFalse(transport.configureH264VideoReceiver(config))
+        assertFalse(transport.installInitialMediaReceiveGeneration(config))
+    }
+
+    /**
+     * Verifies one prepared slot can be promoted or cancelled only by its exact successor wire ID.
+     */
+    @Test
+    fun mediaReceiveGenerationTransitionsAreExactAndBounded() {
+        val bindings = FakeNativeQuicBindings()
+        val transport = NativeQuicTransport({}, bindings)
+        val initial = mediaConfig(sessionWireId = 1)
+        val successor = mediaConfig(sessionWireId = 2, audioEnabled = true)
+        val nextSuccessor = mediaConfig(sessionWireId = 3)
+        try {
+            assertTrue(transport.start(validConfig()))
+            assertTrue(transport.promote())
+            assertFalse(transport.prepareMediaReceiveGeneration(successor))
+            assertTrue(transport.installInitialMediaReceiveGeneration(initial))
+
+            assertFalse(transport.prepareMediaReceiveGeneration(initial))
+            assertTrue(transport.prepareMediaReceiveGeneration(successor))
+            assertEquals(successor, bindings.lastPreparedMediaConfig)
+            assertFalse(transport.prepareMediaReceiveGeneration(nextSuccessor))
+            assertFalse(transport.promotePreparedMediaReceiveGeneration(3))
+            assertFalse(transport.cancelPreparedMediaReceiveGeneration(3))
+
+            assertTrue(transport.promotePreparedMediaReceiveGeneration(2))
+            assertEquals(2L, bindings.lastPromotedMediaWireId)
+            assertFalse(transport.promotePreparedMediaReceiveGeneration(2))
+            assertFalse(transport.resetActiveMediaReceiveGeneration(1))
+            assertTrue(transport.resetActiveMediaReceiveGeneration(2))
+
+            assertTrue(transport.prepareMediaReceiveGeneration(nextSuccessor))
+            assertTrue(transport.cancelPreparedMediaReceiveGeneration(3))
+            assertEquals(3L, bindings.lastCancelledMediaWireId)
+            assertFalse(transport.cancelPreparedMediaReceiveGeneration(3))
+        } finally {
+            transport.close()
+        }
+    }
+
+    /** Verifies an atomic media generation cannot combine different Audio and Video selections. */
+    @Test
+    fun mediaReceiveGenerationRequiresOneWireIdentityAndDatagramLimit() {
+        val video = mediaConfig(sessionWireId = 1).video
+        try {
+            MediaReceiveGenerationConfig(video, OpusAudioReceiveConfig(2, 552))
+            fail("different Audio session should be rejected")
+        } catch (_: IllegalArgumentException) {
+            // Expected before any partial generation can reach JNI.
+        }
+        try {
+            MediaReceiveGenerationConfig(video, OpusAudioReceiveConfig(1, 1200))
+            fail("different Audio DATAGRAM selection should be rejected")
+        } catch (_: IllegalArgumentException) {
+            // Expected before any partial generation can reach JNI.
+        }
     }
 
     /**
@@ -1281,23 +1340,35 @@ class NativeQuicTransportTest {
     fun opusAudioReceiverConfigurationAndResetAreBounded() {
         val bindings = FakeNativeQuicBindings()
         val transport = NativeQuicTransport({}, bindings)
-        val config = OpusAudioReceiveConfig(0xffff_ffffL, 1200)
+        val audio = OpusAudioReceiveConfig(0xffff_ffffL, 1200)
+        val config =
+            MediaReceiveGenerationConfig(
+                H264VideoReceiveConfig(
+                    sessionWireId = 0xffff_ffffL,
+                    mediaEpoch = 1,
+                    completeDatagram = 1200,
+                    videoShard = 1152,
+                    codecConfigurationGeneration = 1,
+                    maximumVideoAccessUnitBytes = VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                ),
+                audio,
+            )
         try {
-            assertFalse(transport.configureOpusAudioReceiver(config))
-            assertFalse(transport.resetOpusAudioReceiver())
+            assertFalse(transport.installInitialMediaReceiveGeneration(config))
+            assertFalse(transport.resetActiveMediaReceiveGeneration(config.sessionWireId))
             assertTrue(transport.start(validConfig()))
-            assertFalse(transport.configureOpusAudioReceiver(config))
+            assertFalse(transport.installInitialMediaReceiveGeneration(config))
             assertTrue(transport.promote())
-            assertTrue(transport.configureOpusAudioReceiver(config))
-            assertEquals(config, bindings.lastAudioConfig)
-            assertEquals(1150, config.maximumPacketBytes)
-            assertFalse(transport.configureOpusAudioReceiver(config))
-            assertTrue(transport.resetOpusAudioReceiver())
+            assertTrue(transport.installInitialMediaReceiveGeneration(config))
+            assertEquals(audio, bindings.lastAudioConfig)
+            assertEquals(1150, audio.maximumPacketBytes)
+            assertFalse(transport.installInitialMediaReceiveGeneration(config))
+            assertTrue(transport.resetActiveMediaReceiveGeneration(config.sessionWireId))
             assertEquals(1, bindings.audioResetCalls)
         } finally {
             transport.close()
         }
-        assertFalse(transport.resetOpusAudioReceiver())
+        assertFalse(transport.resetActiveMediaReceiveGeneration(config.sessionWireId))
     }
 
     /** Verifies the aligned Audio coding-capacity and Opus packet ceilings. */
@@ -1436,24 +1507,36 @@ class NativeQuicTransportTest {
             assertTrue(transport.start(validConfig()))
             assertTrue(transport.promote())
             assertTrue(
-                transport.configureOpusAudioReceiver(
-                    OpusAudioReceiveConfig(1, 1200),
+                transport.installInitialMediaReceiveGeneration(
+                    MediaReceiveGenerationConfig(
+                        H264VideoReceiveConfig(
+                            sessionWireId = 1,
+                            mediaEpoch = 1,
+                            completeDatagram = 1200,
+                            videoShard = 1152,
+                            codecConfigurationGeneration = 1,
+                            maximumVideoAccessUnitBytes =
+                                VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+                        ),
+                        OpusAudioReceiveConfig(1, 1200),
+                    ),
                 ),
             )
-            assertTrue(bindings.callback.onAudioPcmBlock(pcm, 960, 2, 1, 1))
+            assertTrue(bindings.callback.onAudioPcmBlock(pcm, 1, 960, 2, 1, 1))
             assertTrue(delivered.await(5, TimeUnit.SECONDS))
             assertArrayEquals(
                 ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { it.toShort() },
                 copied.get(),
             )
             assertEquals(960L, retained.get().firstPcmSampleIndex)
+            assertEquals(1L, retained.get().sessionWireId)
             assertEquals(2, retained.get().recoveredPacketCount)
             assertEquals(1, retained.get().concealedPacketCount)
             assertTrue(waitUntil { retained.get().copyInterleavedPcm().all { it == 0.toShort() } })
             assertTrue(waitUntil { pcm.all { it == 0.toShort() } })
 
             val malformed = ShortArray(OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK) { 7 }
-            assertFalse(bindings.callback.onAudioPcmBlock(malformed, 1920, 3, 2, 2))
+            assertFalse(bindings.callback.onAudioPcmBlock(malformed, 1, 1920, 3, 2, 2))
             assertArrayEquals(ShortArray(malformed.size), malformed)
             assertEquals(1, bindings.closeCalls.get())
             assertEquals(1, bindings.releaseCalls.get())
@@ -1497,10 +1580,10 @@ class NativeQuicTransportTest {
             )
         try {
             configureVideoTransport(transport)
-            assertTrue(bindings.callback.onVideoRecoveryRequired(1, 1))
-            assertTrue(bindings.callback.onVideoRecoveryRequired(2, 2))
-            assertTrue(bindings.callback.onVideoRecoveryRequired(3, 3))
-            assertTrue(bindings.callback.onVideoRecoveryRequired(4, 4))
+            assertTrue(bindings.callback.onVideoRecoveryRequired(1, 1, 1))
+            assertTrue(bindings.callback.onVideoRecoveryRequired(1, 2, 2))
+            assertTrue(bindings.callback.onVideoRecoveryRequired(1, 3, 3))
+            assertTrue(bindings.callback.onVideoRecoveryRequired(1, 4, 4))
             assertTrue(recoveryDelivered.await(5, TimeUnit.SECONDS))
             assertEquals(
                 listOf(
@@ -1512,7 +1595,7 @@ class NativeQuicTransportTest {
                 recoveries,
             )
 
-            assertFalse(bindings.callback.onVideoRecoveryRequired(5, 5))
+            assertFalse(bindings.callback.onVideoRecoveryRequired(1, 5, 5))
             assertTrue(terminalDelivered.await(5, TimeUnit.SECONDS))
             assertEquals(5L, terminal.get().eventSeq)
             assertEquals(QuicNativeStatus.PROTOCOL_FAILURE, terminal.get().status)
@@ -1551,6 +1634,7 @@ class NativeQuicTransportTest {
             assertTrue(
                 bindings.callback.onVideoAccessUnit(
                     accessUnit,
+                    1,
                     true,
                     0x7fff_ffff,
                     0xffff_ffffL,
@@ -1560,6 +1644,7 @@ class NativeQuicTransportTest {
             assertTrue(delivered.await(5, TimeUnit.SECONDS))
             assertArrayEquals(byteArrayOf(0, 0, 0, 1, 0x67, 0x01), copied.get())
             assertEquals(0x7fff_ffffL, retainedEvent.get().frameId)
+            assertEquals(1L, retainedEvent.get().sessionWireId)
             assertEquals(0xffff_ffffL, retainedEvent.get().codecConfigurationGeneration)
             assertTrue(retainedEvent.get().keyFrame)
             assertTrue(waitUntilCleared { retainedEvent.get().copyAccessUnit() })
@@ -1583,6 +1668,7 @@ class NativeQuicTransportTest {
             assertFalse(
                 bindings.callback.onVideoAccessUnit(
                     accessUnit,
+                    1,
                     false,
                     0,
                     1,
@@ -1635,6 +1721,7 @@ class NativeQuicTransportTest {
             assertTrue(
                 bindings.callback.onVideoAccessUnit(
                     accessUnit.clone(),
+                    1,
                     true,
                     1,
                     1,
@@ -1644,6 +1731,7 @@ class NativeQuicTransportTest {
             assertTrue(
                 bindings.callback.onVideoAccessUnit(
                     accessUnit.clone(),
+                    1,
                     false,
                     2,
                     1,
@@ -1729,6 +1817,7 @@ class NativeQuicTransportTest {
             assertTrue(
                 bindings.callback.onVideoAccessUnit(
                     maximumVideo1,
+                    1,
                     true,
                     1,
                     1,
@@ -1738,6 +1827,7 @@ class NativeQuicTransportTest {
             assertTrue(
                 bindings.callback.onVideoAccessUnit(
                     maximumVideo2,
+                    1,
                     false,
                     2,
                     1,
@@ -1767,18 +1857,38 @@ class NativeQuicTransportTest {
         assertTrue(transport.start(validConfig()))
         assertTrue(transport.promote())
         assertTrue(
-            transport.configureH264VideoReceiver(
-                H264VideoReceiveConfig(
-                    sessionWireId = 1,
-                    mediaEpoch = 1,
-                    completeDatagram = 552,
-                    videoShard = 512,
-                    codecConfigurationGeneration = 1,
-                    maximumVideoAccessUnitBytes = maximumVideoAccessUnitBytes,
+            transport.installInitialMediaReceiveGeneration(
+                MediaReceiveGenerationConfig(
+                    H264VideoReceiveConfig(
+                        sessionWireId = 1,
+                        mediaEpoch = 1,
+                        completeDatagram = 552,
+                        videoShard = 512,
+                        codecConfigurationGeneration = 1,
+                        maximumVideoAccessUnitBytes = maximumVideoAccessUnitBytes,
+                    ),
+                    audio = null,
                 ),
             ),
         )
     }
+
+    /** Builds one exact test receive generation with optional fixed-profile Audio. */
+    private fun mediaConfig(
+        sessionWireId: Long,
+        audioEnabled: Boolean = false,
+    ): MediaReceiveGenerationConfig =
+        MediaReceiveGenerationConfig(
+            H264VideoReceiveConfig(
+                sessionWireId = sessionWireId,
+                mediaEpoch = 1,
+                completeDatagram = 552,
+                videoShard = 512,
+                codecConfigurationGeneration = 1,
+                maximumVideoAccessUnitBytes = VideoReceiveLimits.DEFAULT_ACCESS_UNIT_BYTES,
+            ),
+            if (audioEnabled) OpusAudioReceiveConfig(sessionWireId, 552) else null,
+        )
 
     private fun validConfig(): QuicTransportConfig =
         QuicTransportConfig(
@@ -1835,6 +1945,9 @@ class NativeQuicTransportTest {
         var lastTag = 0L
         var lastVideoConfig: H264VideoReceiveConfig? = null
         var lastAudioConfig: OpusAudioReceiveConfig? = null
+        var lastPreparedMediaConfig: MediaReceiveGenerationConfig? = null
+        var lastPromotedMediaWireId = 0L
+        var lastCancelledMediaWireId = 0L
         var audioResetCalls = 0
         var lastDirectInputConfig: DirectInputSendConfig? = null
         var lastReliableInputReference: ByteArray? = null
@@ -1898,25 +2011,47 @@ class NativeQuicTransportTest {
             return true
         }
 
-        override fun configureH264VideoReceiver(
+        override fun installInitialMediaReceiveGeneration(
             handle: Long,
-            config: H264VideoReceiveConfig,
+            config: MediaReceiveGenerationConfig,
         ): Boolean {
             assertEquals(0x12345678L, handle)
-            lastVideoConfig = config
+            lastVideoConfig = config.video
+            lastAudioConfig = config.audio
             return true
         }
 
-        override fun configureOpusAudioReceiver(
+        override fun prepareMediaReceiveGeneration(
             handle: Long,
-            config: OpusAudioReceiveConfig,
+            config: MediaReceiveGenerationConfig,
         ): Boolean {
             assertEquals(0x12345678L, handle)
-            lastAudioConfig = config
+            lastPreparedMediaConfig = config
             return true
         }
 
-        override fun resetOpusAudioReceiver(handle: Long): Boolean {
+        override fun promotePreparedMediaReceiveGeneration(
+            handle: Long,
+            sessionWireId: Long,
+        ): Boolean {
+            assertEquals(0x12345678L, handle)
+            lastPromotedMediaWireId = sessionWireId
+            return true
+        }
+
+        override fun cancelPreparedMediaReceiveGeneration(
+            handle: Long,
+            sessionWireId: Long,
+        ): Boolean {
+            assertEquals(0x12345678L, handle)
+            lastCancelledMediaWireId = sessionWireId
+            return true
+        }
+
+        override fun resetActiveMediaReceiveGeneration(
+            handle: Long,
+            sessionWireId: Long,
+        ): Boolean {
             assertEquals(0x12345678L, handle)
             ++audioResetCalls
             return true

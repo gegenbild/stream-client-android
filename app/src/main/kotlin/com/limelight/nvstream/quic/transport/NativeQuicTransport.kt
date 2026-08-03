@@ -58,25 +58,44 @@ internal interface NativeQuicBindings {
     fun promote(handle: Long): Boolean
 
     /**
-     * Install one exact initial-profile H.264 receive context.
+     * Atomically install the first Stream Session receive generation.
      */
-    fun configureH264VideoReceiver(
+    fun installInitialMediaReceiveGeneration(
         handle: Long,
-        config: H264VideoReceiveConfig,
+        config: MediaReceiveGenerationConfig,
     ): Boolean
 
     /**
-     * Install one exact fixed-profile Opus Audio receive context.
+     * Atomically install one dormant successor receive generation.
      */
-    fun configureOpusAudioReceiver(
+    fun prepareMediaReceiveGeneration(
         handle: Long,
-        config: OpusAudioReceiveConfig,
+        config: MediaReceiveGenerationConfig,
     ): Boolean
 
     /**
-     * Reset one configured Opus Audio receiver and its decode timeline.
+     * Promote the exact prepared successor receive generation.
      */
-    fun resetOpusAudioReceiver(handle: Long): Boolean
+    fun promotePreparedMediaReceiveGeneration(
+        handle: Long,
+        sessionWireId: Long,
+    ): Boolean
+
+    /**
+     * Cancel the exact prepared successor receive generation.
+     */
+    fun cancelPreparedMediaReceiveGeneration(
+        handle: Long,
+        sessionWireId: Long,
+    ): Boolean
+
+    /**
+     * Reset retained Video, Audio, and decode state in the exact active generation.
+     */
+    fun resetActiveMediaReceiveGeneration(
+        handle: Long,
+        sessionWireId: Long,
+    ): Boolean
 
     /**
      * Bind one active direct-display input sender after SESSION_READY.
@@ -129,8 +148,8 @@ internal interface NativeQuicBindings {
  *
  * @param listener Serialized event consumer.
  * @param eventQueueCapacity Maximum queued events in addition to the currently running callback.
- * @param eventByteBudget Initial byte-array payload retained by running and queued callbacks. Video
- * receiver configuration raises it, when necessary, to the shared two-frame negotiated bound.
+ * @param eventByteBudget Initial byte-array payload retained by running and queued callbacks. Media
+ * generation installation raises it, when necessary, to the active-plus-prepared native windows.
  */
 class NativeQuicTransport internal constructor(
     listener: QuicTransportListener,
@@ -176,6 +195,8 @@ class NativeQuicTransport internal constructor(
         )
     private val callbackProxy: CallbackProxy
     private val handle: Long
+    private var activeMediaReceiveGeneration: MediaReceiveGenerationConfig? = null
+    private var preparedMediaReceiveGeneration: MediaReceiveGenerationConfig? = null
 
     override val generation: Long
 
@@ -343,48 +364,83 @@ class NativeQuicTransport internal constructor(
             }
         }
 
-    override fun configureH264VideoReceiver(config: H264VideoReceiveConfig): Boolean =
-        synchronized(nativeCallLock) {
-            if (!promotionSucceeded.get() || !isGenerationActive(generation)) {
-                false
-            } else {
-                raiseMediaEventByteBudget(config.maximumVideoAccessUnitBytes)
-                maximumVideoAccessUnitBytes.set(config.maximumVideoAccessUnitBytes)
-                val accepted = bindings.configureH264VideoReceiver(handle, config)
-                if (!accepted) {
-                    maximumVideoAccessUnitBytes.compareAndSet(
-                        config.maximumVideoAccessUnitBytes,
-                        0,
-                    )
-                }
-                accepted && isGenerationActive(generation)
-            }
-        }
-
-    override fun configureOpusAudioReceiver(config: OpusAudioReceiveConfig): Boolean =
+    override fun installInitialMediaReceiveGeneration(
+        config: MediaReceiveGenerationConfig,
+    ): Boolean =
         synchronized(nativeCallLock) {
             if (!promotionSucceeded.get() ||
-                opusAudioReceiverConfigured.get() ||
+                activeMediaReceiveGeneration != null ||
+                preparedMediaReceiveGeneration != null ||
                 !isGenerationActive(generation)
             ) {
                 false
             } else {
-                raiseMediaEventByteBudget(maximumVideoAccessUnitBytes.get(), includeAudio = true)
-                opusAudioReceiverConfigured.set(true)
-                val accepted = bindings.configureOpusAudioReceiver(handle, config)
-                if (!accepted) {
-                    opusAudioReceiverConfigured.set(false)
+                raiseMediaEventByteBudget(config, null)
+                noteConfiguredMediaLimits(config)
+                val accepted = bindings.installInitialMediaReceiveGeneration(handle, config)
+                if (accepted) {
+                    activeMediaReceiveGeneration = config
                 }
                 accepted && isGenerationActive(generation)
             }
         }
 
-    override fun resetOpusAudioReceiver(): Boolean =
+    override fun prepareMediaReceiveGeneration(
+        config: MediaReceiveGenerationConfig,
+    ): Boolean =
+        synchronized(nativeCallLock) {
+            if (!promotionSucceeded.get() ||
+                activeMediaReceiveGeneration == null ||
+                preparedMediaReceiveGeneration != null ||
+                activeMediaReceiveGeneration?.sessionWireId == config.sessionWireId ||
+                !isGenerationActive(generation)
+            ) {
+                false
+            } else {
+                raiseMediaEventByteBudget(activeMediaReceiveGeneration, config)
+                noteConfiguredMediaLimits(config)
+                val accepted = bindings.prepareMediaReceiveGeneration(handle, config)
+                if (accepted) {
+                    preparedMediaReceiveGeneration = config
+                }
+                accepted && isGenerationActive(generation)
+            }
+        }
+
+    override fun promotePreparedMediaReceiveGeneration(sessionWireId: Long): Boolean =
         synchronized(nativeCallLock) {
             promotionSucceeded.get() &&
-                opusAudioReceiverConfigured.get() &&
+                sessionWireId in 1..UNSIGNED_INT_MAX &&
+                preparedMediaReceiveGeneration?.sessionWireId == sessionWireId &&
                 isGenerationActive(generation) &&
-                bindings.resetOpusAudioReceiver(handle)
+                bindings.promotePreparedMediaReceiveGeneration(handle, sessionWireId) &&
+                run {
+                    activeMediaReceiveGeneration = preparedMediaReceiveGeneration
+                    preparedMediaReceiveGeneration = null
+                    true
+                }
+        }
+
+    override fun cancelPreparedMediaReceiveGeneration(sessionWireId: Long): Boolean =
+        synchronized(nativeCallLock) {
+            promotionSucceeded.get() &&
+                sessionWireId in 1..UNSIGNED_INT_MAX &&
+                preparedMediaReceiveGeneration?.sessionWireId == sessionWireId &&
+                isGenerationActive(generation) &&
+                bindings.cancelPreparedMediaReceiveGeneration(handle, sessionWireId) &&
+                run {
+                    preparedMediaReceiveGeneration = null
+                    true
+                }
+        }
+
+    override fun resetActiveMediaReceiveGeneration(sessionWireId: Long): Boolean =
+        synchronized(nativeCallLock) {
+            promotionSucceeded.get() &&
+                sessionWireId in 1..UNSIGNED_INT_MAX &&
+                activeMediaReceiveGeneration?.sessionWireId == sessionWireId &&
+                isGenerationActive(generation) &&
+                bindings.resetActiveMediaReceiveGeneration(handle, sessionWireId)
         }
 
     override fun configureDirectInputSender(config: DirectInputSendConfig): Boolean =
@@ -480,28 +536,47 @@ class NativeQuicTransport internal constructor(
             !closeStarted.get()
 
     /**
-     * Raise the serialized callback budget to hold all configured native media windows.
+     * Retain the largest callback-level media validation limits ever installed.
      *
-     * @param maximumAccessUnitBytes Active Video ceiling, or zero when Video is not configured.
-     * @param includeAudio Whether the fixed two-block Audio window must be included immediately.
+     * <p>Limits intentionally do not shrink at cancellation or retirement: a callback sequenced
+     * before that transition may still be crossing the JNI boundary with its exact wire ID.
+     *
+     * @param config Newly installed active or prepared generation.
+     */
+    private fun noteConfiguredMediaLimits(config: MediaReceiveGenerationConfig) {
+        maximumVideoAccessUnitBytes.updateAndGet { current ->
+            maxOf(current, config.video.maximumVideoAccessUnitBytes)
+        }
+        if (config.audio != null) {
+            opusAudioReceiverConfigured.set(true)
+        }
+    }
+
+    /**
+     * Raise the callback budget for one active and at most one prepared native media window.
+     *
+     * @param active Active receive generation, or `null` before initial installation.
+     * @param prepared Prepared successor generation, or `null` outside replacement preparation.
      */
     private fun raiseMediaEventByteBudget(
-        maximumAccessUnitBytes: Int,
-        includeAudio: Boolean = opusAudioReceiverConfigured.get(),
+        active: MediaReceiveGenerationConfig?,
+        prepared: MediaReceiveGenerationConfig?,
     ) {
-        val videoBytes =
-            if (maximumAccessUnitBytes == 0) {
-                VideoReceiveLimits.CONTROL_CALLBACK_HEADROOM_BYTES
-            } else {
-                VideoReceiveLimits.requiredPipelineBytes(maximumAccessUnitBytes)
+        var bytes = VideoReceiveLimits.CONTROL_CALLBACK_HEADROOM_BYTES
+        listOfNotNull(active, prepared).forEach { config ->
+            bytes =
+                Math.addExact(
+                    bytes,
+                    Math.multiplyExact(
+                        config.video.maximumVideoAccessUnitBytes,
+                        VideoReceiveLimits.MAXIMUM_IN_FLIGHT_FRAMES,
+                    ),
+                )
+            if (config.audio != null) {
+                bytes = Math.addExact(bytes, OpusAudioReceiveLimits.PIPELINE_BYTES)
             }
-        val audioBytes =
-            if (includeAudio) {
-                OpusAudioReceiveLimits.PIPELINE_BYTES
-            } else {
-                0
-            }
-        callbackByteBudget.raiseMaximum(Math.addExact(videoBytes, audioBytes).toLong())
+        }
+        callbackByteBudget.raiseMaximum(bytes.toLong())
     }
 
     /**
@@ -858,6 +933,7 @@ class NativeQuicTransport internal constructor(
          * Submit one complete native-reassembled H.264 Annex-B access unit.
          *
          * @param accessUnit Nonempty access-unit bytes; ownership transfers to this method.
+         * @param sessionWireId Exact native receive generation that produced the unit.
          * @param keyFrame Whether the complete frame is independently decodable.
          * @param frameId Nonzero protocol frame identifier.
          * @param codecConfigurationGeneration Exact nonzero active configuration generation.
@@ -867,6 +943,7 @@ class NativeQuicTransport internal constructor(
         @Suppress("unused")
         fun onVideoAccessUnit(
             accessUnit: ByteArray,
+            sessionWireId: Long,
             keyFrame: Boolean,
             frameId: Long,
             codecConfigurationGeneration: Long,
@@ -880,6 +957,7 @@ class NativeQuicTransport internal constructor(
                     accessUnit.isEmpty() ||
                     configuredMaximum == 0 ||
                     accessUnit.size > configuredMaximum ||
+                    sessionWireId !in 1..UNSIGNED_INT_MAX ||
                     frameId !in 1..MAX_VIDEO_FRAME_ID ||
                     codecConfigurationGeneration !in 1..UNSIGNED_INT_MAX
                 ) {
@@ -895,6 +973,7 @@ class NativeQuicTransport internal constructor(
                             generation,
                             eventSeq,
                             accessUnit,
+                            sessionWireId,
                             keyFrame,
                             frameId,
                             codecConfigurationGeneration,
@@ -915,18 +994,21 @@ class NativeQuicTransport internal constructor(
         /**
          * Submit a one-shot native Video reassembly recovery notification.
          *
+         * @param sessionWireId Exact native receive generation requiring recovery.
          * @param reason Stable native [QuicVideoRecoveryReason] value.
          * @param eventSeq Native-assigned connection event sequence.
          * @return Whether the bounded Kotlin dispatcher accepted the event.
          */
         @Suppress("unused")
         fun onVideoRecoveryRequired(
+            sessionWireId: Long,
             reason: Int,
             eventSeq: Long,
         ): Boolean {
             val resolvedReason = QuicVideoRecoveryReason.fromNativeValue(reason)
             if (
                 resolvedReason == null ||
+                sessionWireId !in 1..UNSIGNED_INT_MAX ||
                 maximumVideoAccessUnitBytes() == 0
             ) {
                 onProtocolFailure()
@@ -939,6 +1021,7 @@ class NativeQuicTransport internal constructor(
                 QuicTransportEvent.VideoRecoveryRequired(
                     generation,
                     eventSeq,
+                    sessionWireId,
                     resolvedReason,
                 ),
             )
@@ -948,6 +1031,7 @@ class NativeQuicTransport internal constructor(
          * Submit one complete fixed-profile Opus decode result.
          *
          * @param interleavedPcm Exact 48 kHz signed stereo PCM; ownership transfers here.
+         * @param sessionWireId Exact native receive generation that produced the block.
          * @param firstPcmSampleIndex Aligned first per-channel sample represented by the block.
          * @param recoveredPacketCount Number of four packets reconstructed from Audio parity.
          * @param concealedPacketCount Number of four intervals produced with Opus PLC.
@@ -957,6 +1041,7 @@ class NativeQuicTransport internal constructor(
         @Suppress("unused")
         fun onAudioPcmBlock(
             interleavedPcm: ShortArray,
+            sessionWireId: Long,
             firstPcmSampleIndex: Long,
             recoveredPacketCount: Int,
             concealedPacketCount: Int,
@@ -967,6 +1052,7 @@ class NativeQuicTransport internal constructor(
             try {
                 if (!isOpusAudioReceiverConfigured() ||
                     interleavedPcm.size != OpusAudioReceiveLimits.PCM_VALUES_PER_BLOCK ||
+                    sessionWireId !in 1..UNSIGNED_INT_MAX ||
                     firstPcmSampleIndex < 0 ||
                     firstPcmSampleIndex % OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL != 0L ||
                     recoveredPacketCount !in 0..AUDIO_PACKETS_PER_BLOCK ||
@@ -985,6 +1071,7 @@ class NativeQuicTransport internal constructor(
                             generation,
                             eventSeq,
                             interleavedPcm,
+                            sessionWireId,
                             firstPcmSampleIndex,
                             recoveredPacketCount,
                             concealedPacketCount,
@@ -1231,8 +1318,18 @@ class NativeQuicTransport internal constructor(
             )
         const val MIN_EVENT_BYTE_BUDGET = 64
         val MAX_EVENT_BYTE_BUDGET =
-            VideoReceiveLimits.requiredPipelineBytes(
-                VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
+            Math.addExact(
+                VideoReceiveLimits.CONTROL_CALLBACK_HEADROOM_BYTES,
+                Math.multiplyExact(
+                    2,
+                    Math.addExact(
+                        Math.multiplyExact(
+                            VideoReceiveLimits.MAXIMUM_ACCESS_UNIT_BYTES,
+                            VideoReceiveLimits.MAXIMUM_IN_FLIGHT_FRAMES,
+                        ),
+                        OpusAudioReceiveLimits.PIPELINE_BYTES,
+                    ),
+                ),
             )
         const val MAX_STREAM_CALLBACK_BYTES = 64 * 1024
         const val MAX_RESUMPTION_TICKET_BYTES = 16 * 1024
@@ -1306,7 +1403,7 @@ class NativeQuicTransport internal constructor(
         private external fun nativePromote(handle: Long): Boolean
 
         @JvmStatic
-        private external fun nativeConfigureH264VideoReceiver(
+        private external fun nativeInstallInitialMediaReceiveGeneration(
             handle: Long,
             sessionWireId: Long,
             mediaEpoch: Long,
@@ -1314,18 +1411,40 @@ class NativeQuicTransport internal constructor(
             videoShard: Int,
             codecConfigurationGeneration: Long,
             maximumVideoAccessUnitBytes: Int,
+            audioEnabled: Boolean,
+            maximumAudioPacketBytes: Int,
         ): Boolean
 
         @JvmStatic
-        private external fun nativeConfigureOpusAudioReceiver(
+        private external fun nativePrepareMediaReceiveGeneration(
             handle: Long,
             sessionWireId: Long,
+            mediaEpoch: Long,
             completeDatagram: Int,
-            maximumPacketBytes: Int,
+            videoShard: Int,
+            codecConfigurationGeneration: Long,
+            maximumVideoAccessUnitBytes: Int,
+            audioEnabled: Boolean,
+            maximumAudioPacketBytes: Int,
         ): Boolean
 
         @JvmStatic
-        private external fun nativeResetOpusAudioReceiver(handle: Long): Boolean
+        private external fun nativePromotePreparedMediaReceiveGeneration(
+            handle: Long,
+            sessionWireId: Long,
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativeCancelPreparedMediaReceiveGeneration(
+            handle: Long,
+            sessionWireId: Long,
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativeResetActiveMediaReceiveGeneration(
+            handle: Long,
+            sessionWireId: Long,
+        ): Boolean
 
         @JvmStatic
         private external fun nativeConfigureDirectInputSender(
@@ -1396,32 +1515,52 @@ class NativeQuicTransport internal constructor(
 
             override fun promote(handle: Long): Boolean = nativePromote(handle)
 
-            override fun configureH264VideoReceiver(
+            override fun installInitialMediaReceiveGeneration(
                 handle: Long,
-                config: H264VideoReceiveConfig,
+                config: MediaReceiveGenerationConfig,
             ): Boolean =
-                nativeConfigureH264VideoReceiver(
+                nativeInstallInitialMediaReceiveGeneration(
                     handle,
-                    config.sessionWireId,
-                    config.mediaEpoch,
-                    config.completeDatagram,
-                    config.videoShard,
-                    config.codecConfigurationGeneration,
-                    config.maximumVideoAccessUnitBytes,
+                    config.video.sessionWireId,
+                    config.video.mediaEpoch,
+                    config.video.completeDatagram,
+                    config.video.videoShard,
+                    config.video.codecConfigurationGeneration,
+                    config.video.maximumVideoAccessUnitBytes,
+                    config.audio != null,
+                    config.audio?.maximumPacketBytes ?: 0,
                 )
 
-            override fun configureOpusAudioReceiver(
+            override fun prepareMediaReceiveGeneration(
                 handle: Long,
-                config: OpusAudioReceiveConfig,
+                config: MediaReceiveGenerationConfig,
             ): Boolean =
-                nativeConfigureOpusAudioReceiver(
+                nativePrepareMediaReceiveGeneration(
                     handle,
-                    config.sessionWireId,
-                    config.completeDatagram,
-                    config.maximumPacketBytes,
+                    config.video.sessionWireId,
+                    config.video.mediaEpoch,
+                    config.video.completeDatagram,
+                    config.video.videoShard,
+                    config.video.codecConfigurationGeneration,
+                    config.video.maximumVideoAccessUnitBytes,
+                    config.audio != null,
+                    config.audio?.maximumPacketBytes ?: 0,
                 )
 
-            override fun resetOpusAudioReceiver(handle: Long): Boolean = nativeResetOpusAudioReceiver(handle)
+            override fun promotePreparedMediaReceiveGeneration(
+                handle: Long,
+                sessionWireId: Long,
+            ): Boolean = nativePromotePreparedMediaReceiveGeneration(handle, sessionWireId)
+
+            override fun cancelPreparedMediaReceiveGeneration(
+                handle: Long,
+                sessionWireId: Long,
+            ): Boolean = nativeCancelPreparedMediaReceiveGeneration(handle, sessionWireId)
+
+            override fun resetActiveMediaReceiveGeneration(
+                handle: Long,
+                sessionWireId: Long,
+            ): Boolean = nativeResetActiveMediaReceiveGeneration(handle, sessionWireId)
 
             override fun configureDirectInputSender(
                 handle: Long,

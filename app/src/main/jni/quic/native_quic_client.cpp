@@ -82,6 +82,8 @@ constexpr std::size_t MAX_RESUMPTION_TICKET_BYTES =
     16 * 1024; ///< Volatile opaque client ticket copy ceiling.
 constexpr std::size_t MAX_NATIVE_HANDLES =
     64; ///< Process-wide Java-owned connection cap.
+constexpr std::size_t MAX_RETIRED_MEDIA_GENERATIONS =
+    8; ///< Bounded stale-DATAGRAM wire-ID retirement fence.
 constexpr std::size_t MAX_RELIABLE_INPUT_FRAME_BYTES =
     MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
     MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE; ///< Exact preface-free
@@ -141,6 +143,37 @@ enum class receive_result_e {
 };
 
 /**
+ * @brief Owns every native receive object for one immutable Stream Session.
+ */
+struct media_receive_generation_t {
+  std::uint32_t session_wire_id{}; ///< Exact nonzero generation selector.
+  std::unique_ptr<video_reassembler_t>
+      video; ///< Independent bounded Video reassembly state.
+  std::unique_ptr<audio_receiver_t>
+      audio; ///< Independent Opus/FEC state when Audio is negotiated.
+
+  /**
+   * @brief Drop all retained media while preserving the immutable generation.
+   */
+  void reset() noexcept {
+    video->reset();
+    if (audio) {
+      audio->reset();
+    }
+  }
+};
+
+/**
+ * @brief Classifies a DATAGRAM's receive-generation selector.
+ */
+enum class media_generation_route_e {
+  active,   ///< Route into the currently published predecessor or successor.
+  prepared, ///< Route into the dormant successor before correlated commit.
+  retired,  ///< Silently drop against a bounded retirement tombstone.
+  unknown,  ///< Fail closed because no known generation owns the selector.
+};
+
+/**
  * @brief Cached callback method identifiers for one CallbackProxy class.
  */
 struct callback_methods_t {
@@ -150,12 +183,12 @@ struct callback_methods_t {
   jmethodID resumption_ticket{}; ///< `onResumptionTicket(byte[], long)`.
   jmethodID
       stream_data{}; ///< `onStream0Data(long, byte[], boolean, boolean, long)`.
-  jmethodID video_access_unit{}; ///< `onVideoAccessUnit(byte[], boolean, long,
-                                 ///< long, long)`.
-  jmethodID
-      video_recovery_required{}; ///< `onVideoRecoveryRequired(int, long)`.
-  jmethodID audio_pcm_block{};   ///< `onAudioPcmBlock(short[], long, int, int,
-                                 ///< long)`.
+  jmethodID video_access_unit{}; ///< `onVideoAccessUnit(byte[], long, boolean,
+                                 ///< long, long, long)`.
+  jmethodID video_recovery_required{}; ///< `onVideoRecoveryRequired(long, int,
+                                       ///< long)`.
+  jmethodID audio_pcm_block{};   ///< `onAudioPcmBlock(short[], long, long, int,
+                                 ///< int, long)`.
   jmethodID send_complete{};     ///< `onStream0SendComplete(long, int, long)`.
   jmethodID closed{};            ///< `onClosed(int, long, long)`.
 };
@@ -1010,118 +1043,153 @@ public:
   }
 
   /**
-   * @brief Atomically install one exact initial-profile H.264 receiver.
+   * @brief Atomically install the first Stream Session receive generation.
    *
    * @param session_wire_id Exact nonzero Stream Session wire identifier.
    * @param media_epoch Exact nonzero active Media Epoch.
    * @param complete_datagram Exact selected complete-DATAGRAM limit.
-   * @param video_shard Exact selected coding-shard size.
+   * @param video_shard Exact selected Video coding-shard size.
    * @param codec_generation Exact nonzero H.264 configuration generation.
-   * @param maximum_access_unit_bytes Exact Client-selected complete access-unit
-   * ceiling.
-   * @return Whether the receiver became active exactly once after promotion.
+   * @param maximum_access_unit_bytes Exact Client-selected access-unit ceiling.
+   * @param audio_enabled Whether this generation owns fixed-profile Opus Audio.
+   * @param maximum_audio_packet_bytes Exact selected Opus packet ceiling, or
+   * zero when Audio is disabled.
+   * @return Whether the complete generation became active exactly once.
    */
-  bool configure_h264_video_receiver(
+  bool install_initial_media_receive_generation(
       std::uint32_t session_wire_id, std::uint32_t media_epoch,
       std::uint16_t complete_datagram, std::uint16_t video_shard,
-      std::uint32_t codec_generation,
-      std::uint32_t maximum_access_unit_bytes) noexcept {
-    auto receiver = video_reassembler_t::create({
-        .context =
-            {
-                .session_wire_id = session_wire_id,
-                .media_epoch = media_epoch,
-                .complete_datagram_limit = complete_datagram,
-                .coding_shard_bytes = video_shard,
-                .enabled_channels =
-                    MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_DATA,
-                .reference_recovery_enabled = false,
-            },
-        .codec_configuration_generation = codec_generation,
-        .maximum_access_unit_bytes = maximum_access_unit_bytes,
-    });
-    if (!receiver) {
+      std::uint32_t codec_generation, std::uint32_t maximum_access_unit_bytes,
+      bool audio_enabled, std::uint16_t maximum_audio_packet_bytes) noexcept {
+    auto generation = create_media_receive_generation(
+        session_wire_id, media_epoch, complete_datagram, video_shard,
+        codec_generation, maximum_access_unit_bytes, audio_enabled,
+        maximum_audio_packet_bytes);
+    if (!generation) {
       return false;
     }
 
+    std::lock_guard media_lg{media_lock_};
     std::lock_guard state_lg{state_lock_};
     if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
         cleanup_started_ || close_requested_) {
       return false;
     }
-    std::lock_guard video_lg{video_lock_};
-    if (video_receiver_) {
+    if (active_media_generation_ || prepared_media_generation_) {
       return false;
     }
-    video_receiver_ = std::move(receiver);
+    active_media_generation_ = std::move(generation);
     return true;
   }
 
   /**
-   * @brief Atomically install one fixed-profile Opus Audio receiver.
+   * @brief Atomically install one dormant successor receive generation.
    *
-   * @param session_wire_id Exact nonzero Stream Session wire identifier.
+   * @param session_wire_id Exact fresh successor wire identifier.
+   * @param media_epoch Exact fresh successor Media Epoch.
    * @param complete_datagram Exact selected complete-DATAGRAM limit.
-   * @param maximum_packet_bytes Exact selected meaningful Opus packet ceiling.
-   * @return Whether the receiver became active exactly once after promotion.
+   * @param video_shard Exact selected Video coding-shard size.
+   * @param codec_generation Exact nonzero H.264 configuration generation.
+   * @param maximum_access_unit_bytes Exact Client-selected access-unit ceiling.
+   * @param audio_enabled Whether this generation owns fixed-profile Opus Audio.
+   * @param maximum_audio_packet_bytes Exact selected Opus packet ceiling, or
+   * zero when Audio is disabled.
+   * @return Whether the sole prepared slot adopted the complete generation.
    */
-  bool
-  configure_opus_audio_receiver(std::uint32_t session_wire_id,
-                                std::uint16_t complete_datagram,
-                                std::uint16_t maximum_packet_bytes) noexcept {
-    std::unique_ptr<audio_receiver_t> receiver;
-    try {
-      receiver = audio_receiver_t::create(
-          {
-              .context =
-                  {
-                      .session_wire_id = session_wire_id,
-                      .complete_datagram_limit = complete_datagram,
-                      .maximum_packet_bytes = maximum_packet_bytes,
-                      .enabled_channels =
-                          MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_DATA |
-                          MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_PARITY,
-                  },
-          },
-          [this](const decoded_audio_block_view_t &block) noexcept {
-            return dispatch_audio_pcm_block(block);
-          });
-    } catch (...) {
-      return false;
-    }
-    if (!receiver) {
+  bool prepare_media_receive_generation(
+      std::uint32_t session_wire_id, std::uint32_t media_epoch,
+      std::uint16_t complete_datagram, std::uint16_t video_shard,
+      std::uint32_t codec_generation, std::uint32_t maximum_access_unit_bytes,
+      bool audio_enabled, std::uint16_t maximum_audio_packet_bytes) noexcept {
+    auto generation = create_media_receive_generation(
+        session_wire_id, media_epoch, complete_datagram, video_shard,
+        codec_generation, maximum_access_unit_bytes, audio_enabled,
+        maximum_audio_packet_bytes);
+    if (!generation) {
       return false;
     }
 
-    std::lock_guard audio_lg{audio_lock_};
+    std::lock_guard media_lg{media_lock_};
     std::lock_guard state_lg{state_lock_};
     if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
         cleanup_started_ || close_requested_) {
       return false;
     }
-    if (audio_receiver_) {
+    if (!active_media_generation_ || prepared_media_generation_ ||
+        active_media_generation_->session_wire_id == session_wire_id ||
+        is_retired_media_wire_id_locked(session_wire_id)) {
       return false;
     }
-    audio_receiver_ = std::move(receiver);
+    prepared_media_generation_ = std::move(generation);
     return true;
   }
 
   /**
-   * @brief Drop retained Audio shards and reset the configured Opus decoder.
+   * @brief Promote one exact prepared successor and retire its predecessor.
    *
-   * @return Whether a live configured receiver was reset.
+   * @param session_wire_id Exact prepared successor wire identifier.
+   * @return Whether the active/prepared pointer swap completed atomically.
    */
-  bool reset_opus_audio_receiver() noexcept {
-    std::lock_guard audio_lg{audio_lock_};
+  bool promote_prepared_media_receive_generation(
+      std::uint32_t session_wire_id) noexcept {
+    std::lock_guard media_lg{media_lock_};
     std::lock_guard state_lg{state_lock_};
     if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
         cleanup_started_ || close_requested_) {
       return false;
     }
-    if (!audio_receiver_) {
+    if (!active_media_generation_ || !prepared_media_generation_ ||
+        prepared_media_generation_->session_wire_id != session_wire_id) {
       return false;
     }
-    audio_receiver_->reset();
+    retire_media_wire_id_locked(active_media_generation_->session_wire_id);
+    active_media_generation_ = std::move(prepared_media_generation_);
+    return true;
+  }
+
+  /**
+   * @brief Destroy one exact prepared successor without changing active media.
+   *
+   * @param session_wire_id Exact prepared successor wire identifier.
+   * @return Whether the prepared generation was cancelled.
+   */
+  bool cancel_prepared_media_receive_generation(
+      std::uint32_t session_wire_id) noexcept {
+    std::lock_guard media_lg{media_lock_};
+    std::lock_guard state_lg{state_lock_};
+    if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
+        cleanup_started_ || close_requested_) {
+      return false;
+    }
+    if (!prepared_media_generation_ ||
+        prepared_media_generation_->session_wire_id != session_wire_id) {
+      return false;
+    }
+    retire_media_wire_id_locked(session_wire_id);
+    prepared_media_generation_.reset();
+    return true;
+  }
+
+  /**
+   * @brief Reset retained Video, Audio, FEC, and decoder state for one active
+   * generation.
+   *
+   * @param session_wire_id Exact active generation wire identifier.
+   * @return Whether the exact active generation was reset.
+   */
+  bool reset_active_media_receive_generation(
+      std::uint32_t session_wire_id) noexcept {
+    std::lock_guard media_lg{media_lock_};
+    std::lock_guard state_lg{state_lock_};
+    if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
+        cleanup_started_ || close_requested_) {
+      return false;
+    }
+    if (!active_media_generation_ ||
+        active_media_generation_->session_wire_id != session_wire_id) {
+      return false;
+    }
+    active_media_generation_->reset();
     return true;
   }
 
@@ -1366,6 +1434,137 @@ public:
   }
 
 private:
+  /**
+   * @brief Allocate one complete independent media receive generation.
+   *
+   * @param session_wire_id Exact nonzero Stream Session wire identifier.
+   * @param media_epoch Exact nonzero Video Media Epoch.
+   * @param complete_datagram Exact selected complete-DATAGRAM limit.
+   * @param video_shard Exact selected Video coding-shard size.
+   * @param codec_generation Exact H.264 configuration generation.
+   * @param maximum_access_unit_bytes Exact complete access-unit ceiling.
+   * @param audio_enabled Whether fixed-profile Audio is negotiated.
+   * @param maximum_audio_packet_bytes Exact selected Opus packet ceiling, or
+   * zero when Audio is disabled.
+   * @return Complete owned generation, or null without partial publication.
+   */
+  std::unique_ptr<media_receive_generation_t> create_media_receive_generation(
+      std::uint32_t session_wire_id, std::uint32_t media_epoch,
+      std::uint16_t complete_datagram, std::uint16_t video_shard,
+      std::uint32_t codec_generation, std::uint32_t maximum_access_unit_bytes,
+      bool audio_enabled, std::uint16_t maximum_audio_packet_bytes) noexcept {
+    if (session_wire_id == 0 ||
+        audio_enabled != (maximum_audio_packet_bytes != 0)) {
+      return nullptr;
+    }
+
+    auto generation = std::unique_ptr<media_receive_generation_t>{
+        new (std::nothrow) media_receive_generation_t};
+    if (!generation) {
+      return nullptr;
+    }
+    generation->session_wire_id = session_wire_id;
+    generation->video = video_reassembler_t::create({
+        .context =
+            {
+                .session_wire_id = session_wire_id,
+                .media_epoch = media_epoch,
+                .complete_datagram_limit = complete_datagram,
+                .coding_shard_bytes = video_shard,
+                .enabled_channels =
+                    MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_DATA,
+                .reference_recovery_enabled = false,
+            },
+        .codec_configuration_generation = codec_generation,
+        .maximum_access_unit_bytes = maximum_access_unit_bytes,
+    });
+    if (!generation->video) {
+      return nullptr;
+    }
+    if (!audio_enabled) {
+      return generation;
+    }
+
+    try {
+      generation->audio = audio_receiver_t::create(
+          {
+              .context =
+                  {
+                      .session_wire_id = session_wire_id,
+                      .complete_datagram_limit = complete_datagram,
+                      .maximum_packet_bytes = maximum_audio_packet_bytes,
+                      .enabled_channels =
+                          MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_DATA |
+                          MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_PARITY,
+                  },
+          },
+          [this,
+           session_wire_id](const decoded_audio_block_view_t &block) noexcept {
+            return dispatch_audio_pcm_block(session_wire_id, block);
+          });
+    } catch (...) {
+      return nullptr;
+    }
+    if (!generation->audio) {
+      return nullptr;
+    }
+    return generation;
+  }
+
+  /**
+   * @brief Test the bounded stale-DATAGRAM fence for one wire identifier.
+   *
+   * @param session_wire_id Candidate exact Stream Session wire identifier.
+   * @return Whether the identifier belongs to a recently retired generation.
+   */
+  bool is_retired_media_wire_id_locked(
+      std::uint32_t session_wire_id) const noexcept {
+    return std::find(retired_media_wire_ids_.begin(),
+                     retired_media_wire_ids_.end(),
+                     session_wire_id) != retired_media_wire_ids_.end();
+  }
+
+  /**
+   * @brief Add one wire identifier to the bounded retirement ring.
+   *
+   * @param session_wire_id Exact nonzero retired Stream Session identifier.
+   */
+  void retire_media_wire_id_locked(std::uint32_t session_wire_id) noexcept {
+    if (session_wire_id == 0 ||
+        is_retired_media_wire_id_locked(session_wire_id)) {
+      return;
+    }
+    retired_media_wire_ids_[next_retired_media_wire_id_] = session_wire_id;
+    next_retired_media_wire_id_ =
+        (next_retired_media_wire_id_ + 1) % retired_media_wire_ids_.size();
+  }
+
+  /**
+   * @brief Resolve one decoded DATAGRAM selector under `media_lock_`.
+   *
+   * @param session_wire_id Exact decoded Stream Session wire identifier.
+   * @param generation Receives the active or prepared generation when routed.
+   * @return Active, prepared, retired, or unknown disposition.
+   */
+  media_generation_route_e route_media_generation_locked(
+      std::uint32_t session_wire_id,
+      media_receive_generation_t *&generation) noexcept {
+    generation = nullptr;
+    if (active_media_generation_ &&
+        active_media_generation_->session_wire_id == session_wire_id) {
+      generation = active_media_generation_.get();
+      return media_generation_route_e::active;
+    }
+    if (prepared_media_generation_ &&
+        prepared_media_generation_->session_wire_id == session_wire_id) {
+      generation = prepared_media_generation_.get();
+      return media_generation_route_e::prepared;
+    }
+    return is_retired_media_wire_id_locked(session_wire_id)
+               ? media_generation_route_e::retired
+               : media_generation_route_e::unknown;
+  }
+
   /**
    * @brief RAII release for a public MsQuic API call counted against cleanup.
    */
@@ -1981,10 +2180,12 @@ private:
   /**
    * @brief Dispatch one complete native-reassembled H.264 access unit.
    *
+   * @param session_wire_id Exact receive generation that owns the frame.
    * @param access_unit Complete independently owned frame and metadata.
    * @return Whether the bounded CallbackProxy accepted the event.
    */
   bool dispatch_video_access_unit(
+      std::uint32_t session_wire_id,
       const reassembled_video_access_unit_t &access_unit) noexcept {
     scoped_jni_env_t scope{vm_};
     JNIEnv *const env = scope.get();
@@ -2019,6 +2220,7 @@ private:
         accepted =
             env->CallBooleanMethod(
                 callback_, methods_.video_access_unit, array,
+                static_cast<jlong>(session_wire_id),
                 access_unit.key_frame ? JNI_TRUE : JNI_FALSE,
                 static_cast<jlong>(access_unit.frame_id),
                 static_cast<jlong>(access_unit.codec_configuration_generation),
@@ -2038,11 +2240,13 @@ private:
   /**
    * @brief Dispatch one exact fixed-profile decoded Opus Audio block.
    *
+   * @param session_wire_id Exact receive generation that owns the block.
    * @param block Borrowed native PCM and its ordered recovery metadata.
    * @return Whether the bounded CallbackProxy accepted Java ownership.
    */
   bool
-  dispatch_audio_pcm_block(const decoded_audio_block_view_t &block) noexcept {
+  dispatch_audio_pcm_block(std::uint32_t session_wire_id,
+                           const decoded_audio_block_view_t &block) noexcept {
     scoped_jni_env_t scope{vm_};
     JNIEnv *const env = scope.get();
     if (!env ||
@@ -2075,6 +2279,7 @@ private:
         const jlong sequence = next_event_sequence_++;
         accepted = env->CallBooleanMethod(
                        callback_, methods_.audio_pcm_block, array,
+                       static_cast<jlong>(session_wire_id),
                        static_cast<jlong>(block.first_pcm_sample_index),
                        static_cast<jint>(block.recovered_packet_count),
                        static_cast<jint>(block.concealed_packet_count),
@@ -2094,11 +2299,13 @@ private:
   /**
    * @brief Dispatch one coalesced bounded-reassembly recovery request.
    *
+   * @param session_wire_id Exact receive generation requiring recovery.
    * @param reason Stable reason supplied by the two-frame receiver.
    * @return Whether the bounded CallbackProxy accepted the event.
    */
   bool
-  dispatch_video_recovery_required(video_recovery_reason_e reason) noexcept {
+  dispatch_video_recovery_required(std::uint32_t session_wire_id,
+                                   video_recovery_reason_e reason) noexcept {
     scoped_jni_env_t scope{vm_};
     JNIEnv *const env = scope.get();
     if (!env) {
@@ -2112,6 +2319,7 @@ private:
         const jlong sequence = next_event_sequence_++;
         accepted = env->CallBooleanMethod(
                        callback_, methods_.video_recovery_required,
+                       static_cast<jlong>(session_wire_id),
                        static_cast<jint>(reason), sequence) == JNI_TRUE;
         if (env->ExceptionCheck()) {
           env->ExceptionClear();
@@ -2326,17 +2534,32 @@ private:
         buffer->Buffer,
         buffer->Length,
     };
-    switch (
-        static_cast<MoonlightProtocolV1DatagramChannel>(buffer->Buffer[0])) {
+    MoonlightProtocolV1DatagramHeader header{};
+    if (MoonlightProtocolV1DecodeDatagramHeader(
+            payload.data(), payload.size(),
+            MOONLIGHT_PROTOCOL_DIRECTION_HOST_TO_CLIENT,
+            &header) != MOONLIGHT_PROTOCOL_RESULT_OK) {
+      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+      return;
+    }
+
+    switch (header.channel) {
     case MOONLIGHT_PROTOCOL_V1_CHANNEL_VIDEO_DATA:
     case MOONLIGHT_PROTOCOL_V1_CHANNEL_VIDEO_PARITY: {
       video_reassembly_result_t result;
+      media_generation_route_e route = media_generation_route_e::unknown;
       {
-        std::lock_guard video_lg{video_lock_};
-        if (!video_receiver_) {
+        std::lock_guard media_lg{media_lock_};
+        media_receive_generation_t *generation = nullptr;
+        route =
+            route_media_generation_locked(header.session_wire_id, generation);
+        if (route == media_generation_route_e::retired) {
+          return;
+        }
+        if (!generation || !generation->video) {
           result.status = video_reassembly_status_e::protocol_failure;
         } else {
-          result = video_receiver_->consume(payload);
+          result = generation->video->consume(payload);
         }
       }
 
@@ -2351,7 +2574,8 @@ private:
                                     index < result.access_units.size();
              ++index) {
           if (accepted &&
-              !dispatch_video_access_unit(result.access_units[index])) {
+              !dispatch_video_access_unit(header.session_wire_id,
+                                          result.access_units[index])) {
             accepted = false;
           }
           secure_erase(result.access_units[index].bytes);
@@ -2362,7 +2586,8 @@ private:
         return;
       }
       case video_reassembly_status_e::recovery_required:
-        if (!dispatch_video_recovery_required(result.recovery_reason)) {
+        if (!dispatch_video_recovery_required(header.session_wire_id,
+                                              result.recovery_reason)) {
           begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
         }
         return;
@@ -2380,11 +2605,17 @@ private:
     case MOONLIGHT_PROTOCOL_V1_CHANNEL_AUDIO_PARITY: {
       audio_receive_result_t result;
       {
-        std::lock_guard audio_lg{audio_lock_};
-        if (!audio_receiver_) {
+        std::lock_guard media_lg{media_lock_};
+        media_receive_generation_t *generation = nullptr;
+        const auto route =
+            route_media_generation_locked(header.session_wire_id, generation);
+        if (route == media_generation_route_e::retired) {
+          return;
+        }
+        if (!generation || !generation->audio) {
           result.status = audio_receive_status_e::protocol_failure;
         } else {
-          result = audio_receiver_->consume(payload);
+          result = generation->audio->consume(payload);
         }
       }
 
@@ -2962,10 +3193,8 @@ private:
       state_changed_; ///< Cleanup and public-call drain notification.
   std::mutex
       send_lock_; ///< Serializes stream creation, FIN, and send submission.
-  std::mutex video_lock_; ///< Serializes receiver configuration and DATAGRAM
-                          ///< reassembly.
-  std::mutex audio_lock_; ///< Serializes Audio configuration, reset, decoding,
-                          ///< and PCM publication.
+  std::mutex media_lock_; ///< Serializes active/prepared routing, reassembly,
+                          ///< decode, promotion, reset, and retirement.
   std::recursive_mutex
       callback_lock_; ///< Serializes all Java event types, including reentry.
   phase_e phase_{phase_e::created}; ///< Current lifecycle phase.
@@ -3001,10 +3230,13 @@ private:
       MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS,
       MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES,
   }; ///< Independent coalescible MOVE ownership protected by `state_lock_`.
-  std::unique_ptr<video_reassembler_t>
-      video_receiver_; ///< Exact once-configured initial-profile receiver.
-  std::unique_ptr<audio_receiver_t>
-      audio_receiver_; ///< Exact once-configured fixed-profile Opus receiver.
+  std::unique_ptr<media_receive_generation_t>
+      active_media_generation_; ///< Sole currently active receive generation.
+  std::unique_ptr<media_receive_generation_t>
+      prepared_media_generation_; ///< Sole dormant successor generation.
+  std::array<std::uint32_t, MAX_RETIRED_MEDIA_GENERATIONS>
+      retired_media_wire_ids_{}; ///< Bounded recently retired selector ring.
+  std::size_t next_retired_media_wire_id_{}; ///< Next retirement ring slot.
   bool released_{};    ///< Java-owner lease was dropped.
   bool close_requested_{};     ///< Any local or peer close was observed.
   bool shutdown_sent_{};       ///< `ConnectionShutdown` was invoked.
@@ -3127,6 +3359,47 @@ unregister_handle(std::int64_t handle) noexcept {
 }
 
 /**
+ * @brief Validate one Kotlin media-generation configuration before narrowing.
+ *
+ * @param session_wire_id Candidate unsigned Stream Session wire identifier.
+ * @param media_epoch Candidate unsigned Video Media Epoch.
+ * @param complete_datagram Candidate unsigned complete-DATAGRAM limit.
+ * @param video_shard Candidate unsigned Video coding-shard size.
+ * @param codec_generation Candidate unsigned codec configuration generation.
+ * @param maximum_access_unit_bytes Candidate complete access-unit ceiling.
+ * @param audio_enabled Candidate strict JNI boolean.
+ * @param maximum_audio_packet_bytes Candidate Opus packet ceiling, or zero.
+ * @return Whether every value can be narrowed into one native generation.
+ */
+bool valid_media_receive_generation_arguments(
+    jlong session_wire_id, jlong media_epoch, jint complete_datagram,
+    jint video_shard, jlong codec_generation, jint maximum_access_unit_bytes,
+    jboolean audio_enabled, jint maximum_audio_packet_bytes) noexcept {
+  constexpr jlong MAX_UNSIGNED_INT =
+      static_cast<jlong>(std::numeric_limits<std::uint32_t>::max());
+  constexpr jint MAX_UNSIGNED_SHORT =
+      static_cast<jint>(std::numeric_limits<std::uint16_t>::max());
+  if (session_wire_id <= 0 || session_wire_id > MAX_UNSIGNED_INT ||
+      media_epoch <= 0 || media_epoch > MAX_UNSIGNED_INT ||
+      complete_datagram <= 0 || complete_datagram > MAX_UNSIGNED_SHORT ||
+      video_shard <= 0 || video_shard > MAX_UNSIGNED_SHORT ||
+      codec_generation <= 0 || codec_generation > MAX_UNSIGNED_INT ||
+      maximum_access_unit_bytes <
+          static_cast<jint>(MIN_VIDEO_ACCESS_UNIT_BYTES) ||
+      maximum_access_unit_bytes >
+          static_cast<jint>(MAX_VIDEO_ACCESS_UNIT_BYTES) ||
+      (audio_enabled != JNI_FALSE && audio_enabled != JNI_TRUE)) {
+    return false;
+  }
+  if (audio_enabled == JNI_FALSE) {
+    return maximum_audio_packet_bytes == 0;
+  }
+  return maximum_audio_packet_bytes > 0 &&
+         maximum_audio_packet_bytes <=
+             static_cast<jint>(MOONLIGHT_PROTOCOL_V1_AUDIO_PACKET_MAX);
+}
+
+/**
  * @brief Throw `IllegalArgumentException` if no Java exception is pending.
  *
  * @param env Current JNI environment.
@@ -3182,9 +3455,9 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
       env->GetMethodID(callback_class, "onHandshakeComplete", "(I[B[BZJ)Z"),
       env->GetMethodID(callback_class, "onResumptionTicket", "([BJ)Z"),
       env->GetMethodID(callback_class, "onStream0Data", "(J[BZZJ)Z"),
-      env->GetMethodID(callback_class, "onVideoAccessUnit", "([BZJJJ)Z"),
-      env->GetMethodID(callback_class, "onVideoRecoveryRequired", "(IJ)Z"),
-      env->GetMethodID(callback_class, "onAudioPcmBlock", "([SJIIJ)Z"),
+      env->GetMethodID(callback_class, "onVideoAccessUnit", "([BJZJJJ)Z"),
+      env->GetMethodID(callback_class, "onVideoRecoveryRequired", "(JIJ)Z"),
+      env->GetMethodID(callback_class, "onAudioPcmBlock", "([SJJIIJ)Z"),
       env->GetMethodID(callback_class, "onStream0SendComplete", "(JIJ)Z"),
       env->GetMethodID(callback_class, "onClosed", "(IJJ)Z"),
   };
@@ -3380,115 +3653,180 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativePromote(
 }
 
 /**
- * @brief Install one exact H.264 DATAGRAM receiver before SESSION_READY.
+ * @brief Atomically install the first Stream Session receive generation.
  *
  * @param env Current JNI environment.
  * @param clazz NativeQuicTransport class.
  * @param handle Opaque native handle.
  * @param session_wire_id Exact nonzero unsigned Stream Session wire identifier.
- * @param media_epoch Exact nonzero unsigned active Media Epoch.
+ * @param media_epoch Exact nonzero unsigned Video Media Epoch.
  * @param complete_datagram Exact selected complete-DATAGRAM limit.
  * @param video_shard Exact selected Video coding-shard size.
  * @param codec_generation Exact nonzero H.264 configuration generation.
- * @param maximum_access_unit_bytes Exact Client-selected complete access-unit
- * ceiling.
- * @return Whether the receiver became active exactly once after promotion.
+ * @param maximum_access_unit_bytes Exact Client-selected access-unit ceiling.
+ * @param audio_enabled Whether fixed-profile Audio is negotiated.
+ * @param maximum_audio_packet_bytes Exact selected Opus packet ceiling, or
+ * zero when Audio is disabled.
+ * @return Whether the complete generation became active exactly once.
  */
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeConfigureH264VideoReceiver(
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeInstallInitialMediaReceiveGeneration(
     JNIEnv *env, jclass clazz, jlong handle, jlong session_wire_id,
     jlong media_epoch, jint complete_datagram, jint video_shard,
-    jlong codec_generation, jint maximum_access_unit_bytes) {
+    jlong codec_generation, jint maximum_access_unit_bytes,
+    jboolean audio_enabled, jint maximum_audio_packet_bytes) {
   (void)env;
   (void)clazz;
   using namespace artemis::quic;
-  constexpr jlong MAX_UNSIGNED_INT =
-      static_cast<jlong>(std::numeric_limits<std::uint32_t>::max());
-  if (session_wire_id <= 0 || session_wire_id > MAX_UNSIGNED_INT ||
-      media_epoch <= 0 || media_epoch > MAX_UNSIGNED_INT ||
-      complete_datagram <= 0 ||
-      complete_datagram >
-          static_cast<jint>(std::numeric_limits<std::uint16_t>::max()) ||
-      video_shard <= 0 ||
-      video_shard >
-          static_cast<jint>(std::numeric_limits<std::uint16_t>::max()) ||
-      codec_generation <= 0 || codec_generation > MAX_UNSIGNED_INT ||
-      maximum_access_unit_bytes <
-          static_cast<jint>(MIN_VIDEO_ACCESS_UNIT_BYTES) ||
-      maximum_access_unit_bytes >
-          static_cast<jint>(MAX_VIDEO_ACCESS_UNIT_BYTES)) {
+  if (!valid_media_receive_generation_arguments(
+          session_wire_id, media_epoch, complete_datagram, video_shard,
+          codec_generation, maximum_access_unit_bytes, audio_enabled,
+          maximum_audio_packet_bytes)) {
     return JNI_FALSE;
   }
 
   auto connection = resolve_handle(static_cast<std::int64_t>(handle));
   return connection &&
-                 connection->configure_h264_video_receiver(
+                 connection->install_initial_media_receive_generation(
                      static_cast<std::uint32_t>(session_wire_id),
                      static_cast<std::uint32_t>(media_epoch),
                      static_cast<std::uint16_t>(complete_datagram),
                      static_cast<std::uint16_t>(video_shard),
                      static_cast<std::uint32_t>(codec_generation),
-                     static_cast<std::uint32_t>(maximum_access_unit_bytes))
+                     static_cast<std::uint32_t>(maximum_access_unit_bytes),
+                     audio_enabled == JNI_TRUE,
+                     static_cast<std::uint16_t>(maximum_audio_packet_bytes))
              ? JNI_TRUE
              : JNI_FALSE;
 }
 
 /**
- * @brief Install one fixed-profile Opus Audio DATAGRAM receiver.
+ * @brief Atomically install one dormant successor receive generation.
  *
  * @param env Current JNI environment.
  * @param clazz NativeQuicTransport class.
  * @param handle Opaque native handle.
- * @param session_wire_id Exact nonzero unsigned Stream Session wire identifier.
+ * @param session_wire_id Exact fresh successor wire identifier.
+ * @param media_epoch Exact fresh successor Video Media Epoch.
  * @param complete_datagram Exact selected complete-DATAGRAM limit.
- * @param maximum_packet_bytes Exact selected meaningful Opus packet ceiling.
- * @return Whether the receiver became active exactly once after promotion.
+ * @param video_shard Exact selected Video coding-shard size.
+ * @param codec_generation Exact nonzero H.264 configuration generation.
+ * @param maximum_access_unit_bytes Exact Client-selected access-unit ceiling.
+ * @param audio_enabled Whether fixed-profile Audio is negotiated.
+ * @param maximum_audio_packet_bytes Exact selected Opus packet ceiling, or
+ * zero when Audio is disabled.
+ * @return Whether the complete generation entered the prepared slot.
  */
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeConfigureOpusAudioReceiver(
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativePrepareMediaReceiveGeneration(
     JNIEnv *env, jclass clazz, jlong handle, jlong session_wire_id,
-    jint complete_datagram, jint maximum_packet_bytes) {
+    jlong media_epoch, jint complete_datagram, jint video_shard,
+    jlong codec_generation, jint maximum_access_unit_bytes,
+    jboolean audio_enabled, jint maximum_audio_packet_bytes) {
+  (void)env;
+  (void)clazz;
+  using namespace artemis::quic;
+  if (!valid_media_receive_generation_arguments(
+          session_wire_id, media_epoch, complete_datagram, video_shard,
+          codec_generation, maximum_access_unit_bytes, audio_enabled,
+          maximum_audio_packet_bytes)) {
+    return JNI_FALSE;
+  }
+
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  return connection &&
+                 connection->prepare_media_receive_generation(
+                     static_cast<std::uint32_t>(session_wire_id),
+                     static_cast<std::uint32_t>(media_epoch),
+                     static_cast<std::uint16_t>(complete_datagram),
+                     static_cast<std::uint16_t>(video_shard),
+                     static_cast<std::uint32_t>(codec_generation),
+                     static_cast<std::uint32_t>(maximum_access_unit_bytes),
+                     audio_enabled == JNI_TRUE,
+                     static_cast<std::uint16_t>(maximum_audio_packet_bytes))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+/**
+ * @brief Promote one exact prepared successor receive generation.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param session_wire_id Exact prepared successor wire identifier.
+ * @return Whether native atomically promoted the successor.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativePromotePreparedMediaReceiveGeneration(
+    JNIEnv *env, jclass clazz, jlong handle, jlong session_wire_id) {
   (void)env;
   (void)clazz;
   using namespace artemis::quic;
   constexpr jlong MAX_UNSIGNED_INT =
       static_cast<jlong>(std::numeric_limits<std::uint32_t>::max());
-  if (session_wire_id <= 0 || session_wire_id > MAX_UNSIGNED_INT ||
-      complete_datagram <= 0 ||
-      complete_datagram >
-          static_cast<jint>(std::numeric_limits<std::uint16_t>::max()) ||
-      maximum_packet_bytes <= 0 ||
-      maximum_packet_bytes >
-          static_cast<jint>(MOONLIGHT_PROTOCOL_V1_AUDIO_PACKET_MAX)) {
+  if (session_wire_id <= 0 || session_wire_id > MAX_UNSIGNED_INT) {
     return JNI_FALSE;
   }
-
   auto connection = resolve_handle(static_cast<std::int64_t>(handle));
-  return connection && connection->configure_opus_audio_receiver(
-                           static_cast<std::uint32_t>(session_wire_id),
-                           static_cast<std::uint16_t>(complete_datagram),
-                           static_cast<std::uint16_t>(maximum_packet_bytes))
+  return connection && connection->promote_prepared_media_receive_generation(
+                           static_cast<std::uint32_t>(session_wire_id))
              ? JNI_TRUE
              : JNI_FALSE;
 }
 
 /**
- * @brief Reset retained Audio shards and the configured Opus decoder.
+ * @brief Cancel one exact prepared successor receive generation.
  *
  * @param env Current JNI environment.
  * @param clazz NativeQuicTransport class.
  * @param handle Opaque native handle.
- * @return Whether a live configured receiver was reset.
+ * @param session_wire_id Exact prepared successor wire identifier.
+ * @return Whether native destroyed only the prepared generation.
  */
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeResetOpusAudioReceiver(
-    JNIEnv *env, jclass clazz, jlong handle) {
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCancelPreparedMediaReceiveGeneration(
+    JNIEnv *env, jclass clazz, jlong handle, jlong session_wire_id) {
   (void)env;
   (void)clazz;
   using namespace artemis::quic;
+  constexpr jlong MAX_UNSIGNED_INT =
+      static_cast<jlong>(std::numeric_limits<std::uint32_t>::max());
+  if (session_wire_id <= 0 || session_wire_id > MAX_UNSIGNED_INT) {
+    return JNI_FALSE;
+  }
   auto connection = resolve_handle(static_cast<std::int64_t>(handle));
-  return connection && connection->reset_opus_audio_receiver() ? JNI_TRUE
-                                                               : JNI_FALSE;
+  return connection && connection->cancel_prepared_media_receive_generation(
+                           static_cast<std::uint32_t>(session_wire_id))
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+
+/**
+ * @brief Reset retained state in one exact active receive generation.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param session_wire_id Exact active generation wire identifier.
+ * @return Whether native reset both configured media receivers.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeResetActiveMediaReceiveGeneration(
+    JNIEnv *env, jclass clazz, jlong handle, jlong session_wire_id) {
+  (void)env;
+  (void)clazz;
+  using namespace artemis::quic;
+  constexpr jlong MAX_UNSIGNED_INT =
+      static_cast<jlong>(std::numeric_limits<std::uint32_t>::max());
+  if (session_wire_id <= 0 || session_wire_id > MAX_UNSIGNED_INT) {
+    return JNI_FALSE;
+  }
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  return connection && connection->reset_active_media_receive_generation(
+                           static_cast<std::uint32_t>(session_wire_id))
+             ? JNI_TRUE
+             : JNI_FALSE;
 }
 
 /**

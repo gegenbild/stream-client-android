@@ -7,6 +7,7 @@ import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.transport.DirectInputSendConfig
 import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
+import com.limelight.nvstream.quic.transport.MediaReceiveGenerationConfig
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveConfig
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveLimits
 import com.limelight.nvstream.quic.transport.QuicEarlyAdmissionAttempt
@@ -3746,21 +3747,35 @@ class StreamingQuicConnectionActorTest {
             return true
         }
 
-        override fun configureH264VideoReceiver(config: H264VideoReceiveConfig): Boolean {
+        override fun installInitialMediaReceiveGeneration(
+            config: MediaReceiveGenerationConfig,
+        ): Boolean {
             configureVideoAction?.invoke()
             videoConfigureCalls.incrementAndGet()
-            configuredVideo.set(config)
-            return acceptVideoConfiguration.get()
+            configuredVideo.set(config.video)
+            if (!acceptVideoConfiguration.get()) {
+                return false
+            }
+            config.audio?.let { audio ->
+                configureAudioAction?.invoke()
+                audioConfigureCalls.incrementAndGet()
+                configuredAudio.set(audio)
+                if (!acceptAudioConfiguration.get()) {
+                    return false
+                }
+            }
+            return true
         }
 
-        override fun configureOpusAudioReceiver(config: OpusAudioReceiveConfig): Boolean {
-            configureAudioAction?.invoke()
-            audioConfigureCalls.incrementAndGet()
-            configuredAudio.set(config)
-            return acceptAudioConfiguration.get()
-        }
+        override fun prepareMediaReceiveGeneration(
+            config: MediaReceiveGenerationConfig,
+        ): Boolean = false
 
-        override fun resetOpusAudioReceiver(): Boolean {
+        override fun promotePreparedMediaReceiveGeneration(sessionWireId: Long): Boolean = false
+
+        override fun cancelPreparedMediaReceiveGeneration(sessionWireId: Long): Boolean = false
+
+        override fun resetActiveMediaReceiveGeneration(sessionWireId: Long): Boolean {
             audioResetCalls.incrementAndGet()
             return acceptAudioReset.get()
         }
@@ -3867,6 +3882,7 @@ class StreamingQuicConnectionActorTest {
                     generation,
                     9_000 + frameId,
                     ownedBytes,
+                    requireNotNull(configuredVideo.get()).sessionWireId,
                     keyFrame,
                     frameId,
                     codecConfigurationGeneration,
@@ -3886,6 +3902,7 @@ class StreamingQuicConnectionActorTest {
                 QuicTransportEvent.VideoRecoveryRequired(
                     generation,
                     9_999,
+                    requireNotNull(configuredVideo.get()).sessionWireId,
                     reason,
                 ),
             )
@@ -3904,6 +3921,7 @@ class StreamingQuicConnectionActorTest {
                     generation,
                     10_000 + firstPcmSampleIndex,
                     ownedPcm,
+                    requireNotNull(configuredAudio.get()).sessionWireId,
                     firstPcmSampleIndex,
                     recoveredPacketCount,
                     concealedPacketCount,

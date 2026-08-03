@@ -9,6 +9,7 @@ import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.input.NativeDirectDisplayInputCodec
 import com.limelight.nvstream.quic.transport.DirectInputSendConfig
 import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
+import com.limelight.nvstream.quic.transport.MediaReceiveGenerationConfig
 import com.limelight.nvstream.quic.transport.NativeQuicTransport
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveConfig
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveLimits
@@ -1163,6 +1164,7 @@ internal class StreamingQuicConnectionActor
 
             class VideoAccessUnit(
                 bytes: ByteArray,
+                val sessionWireId: Long,
                 val keyFrame: Boolean,
                 val frameId: Long,
                 val codecConfigurationGeneration: Long,
@@ -1195,6 +1197,7 @@ internal class StreamingQuicConnectionActor
 
             class AudioPcmBlock(
                 pcm: ShortArray,
+                val sessionWireId: Long,
                 val firstPcmSampleIndex: Long,
                 val recoveredPacketCount: Int,
                 val concealedPacketCount: Int,
@@ -1217,7 +1220,9 @@ internal class StreamingQuicConnectionActor
                 }
             }
 
-            data object VideoRecoveryRequired : OwnedTransportEvent()
+            class VideoRecoveryRequired(
+                val sessionWireId: Long,
+            ) : OwnedTransportEvent()
 
             class Closed(
                 val status: Int,
@@ -2256,7 +2261,7 @@ internal class StreamingQuicConnectionActor
                     }
 
                     is QuicTransportEvent.VideoRecoveryRequired -> {
-                        OwnedTransportEvent.VideoRecoveryRequired
+                        OwnedTransportEvent.VideoRecoveryRequired(event.sessionWireId)
                     }
 
                     is QuicTransportEvent.VideoAccessUnit -> {
@@ -2276,6 +2281,7 @@ internal class StreamingQuicConnectionActor
                         try {
                             OwnedTransportEvent.VideoAccessUnit(
                                 event.takeAccessUnit(),
+                                event.sessionWireId,
                                 event.keyFrame,
                                 event.frameId,
                                 event.codecConfigurationGeneration,
@@ -2346,6 +2352,7 @@ internal class StreamingQuicConnectionActor
             val owned =
                 OwnedTransportEvent.AudioPcmBlock(
                     event.takeInterleavedPcm(),
+                    event.sessionWireId,
                     event.firstPcmSampleIndex,
                     event.recoveredPacketCount,
                     event.concealedPacketCount,
@@ -2415,7 +2422,7 @@ internal class StreamingQuicConnectionActor
                 }
 
                 is OwnedTransportEvent.VideoRecoveryRequired -> {
-                    handleVideoRecoveryRequired()
+                    handleVideoRecoveryRequired(event)
                 }
 
                 is OwnedTransportEvent.SendComplete -> {
@@ -2435,7 +2442,11 @@ internal class StreamingQuicConnectionActor
          * A local bounded-send rejection cannot be recovered by another native notification, so it
          * fails closed.
          */
-        private fun handleVideoRecoveryRequired() {
+        private fun handleVideoRecoveryRequired(event: OwnedTransportEvent.VideoRecoveryRequired) {
+            if (event.sessionWireId != acceptedStartSession?.sessionWireId) {
+                fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+                return
+            }
             if (requestFreshIdr() == null) {
                 fail(StreamingConnectionFailure.MEDIA_PIPELINE_OVERFLOW, null)
             }
@@ -2553,6 +2564,7 @@ internal class StreamingQuicConnectionActor
             if (
                 state != State.READY ||
                 proposal == null ||
+                event.sessionWireId != proposal.sessionWireId ||
                 event.codecConfigurationGeneration !=
                 proposal.video.codecConfigurationGeneration ||
                 (
@@ -2658,6 +2670,7 @@ internal class StreamingQuicConnectionActor
                 state != State.READY ||
                 !audioNegotiated ||
                 configuredSessionReadyRequest == null ||
+                event.sessionWireId != acceptedStartSession?.sessionWireId ||
                 event.firstPcmSampleIndex % OpusAudioReceiveLimits.BLOCK_SAMPLES_PER_CHANNEL != 0L ||
                 (
                     directSessionState != DirectSessionState.READY_PENDING &&
@@ -3475,8 +3488,12 @@ internal class StreamingQuicConnectionActor
                     }
                 }
                 if (resetAudioReceiver) {
-                    check(transport.resetOpusAudioReceiver()) {
-                        "Native Opus receiver rejected SESSION_READY retry reset"
+                    check(
+                        transport.resetActiveMediaReceiveGeneration(
+                            expectedResponse.request.sessionWireId,
+                        ),
+                    ) {
+                        "Native media generation rejected SESSION_READY retry reset"
                     }
                 }
                 val event =
@@ -4069,15 +4086,31 @@ internal class StreamingQuicConnectionActor
             ) {
                 return false
             }
-            val config =
+            val videoConfig =
                 H264VideoReceiveConfig(
-                    ready.request.sessionWireId,
-                    ready.request.mediaEpoch,
-                    ready.request.completeDatagram,
-                    ready.request.videoShard,
-                    proposal.video.codecConfigurationGeneration,
-                    ready.request.maximumVideoAccessUnitBytes,
+                    sessionWireId = ready.request.sessionWireId,
+                    mediaEpoch = ready.request.mediaEpoch,
+                    completeDatagram = ready.request.completeDatagram,
+                    videoShard = ready.request.videoShard,
+                    codecConfigurationGeneration =
+                        proposal.video.codecConfigurationGeneration,
+                    maximumVideoAccessUnitBytes =
+                        ready.request.maximumVideoAccessUnitBytes,
                 )
+            val audioConfig =
+                if (
+                    isCapabilityNegotiated(
+                        StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
+                    )
+                ) {
+                    OpusAudioReceiveConfig(
+                        ready.request.sessionWireId,
+                        ready.request.completeDatagram,
+                    )
+                } else {
+                    null
+                }
+            val config = MediaReceiveGenerationConfig(videoConfig, audioConfig)
             val maximumPipelineBytes =
                 VideoReceiveLimits.requiredPipelineBytes(
                     ready.request.maximumVideoAccessUnitBytes,
@@ -4087,23 +4120,7 @@ internal class StreamingQuicConnectionActor
             )
             maximumPendingOwnedVideoBytes.set(maximumPipelineBytes.toLong())
             maximumDeferredVideoBytes = maximumPipelineBytes
-            if (!transport.configureH264VideoReceiver(config)) {
-                maximumAcceptedVideoAccessUnitBytes.set(0)
-                maximumPendingOwnedVideoBytes.set(0)
-                maximumDeferredVideoBytes = 0
-                return false
-            }
-            if (
-                isCapabilityNegotiated(
-                    StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM,
-                ) &&
-                !transport.configureOpusAudioReceiver(
-                    OpusAudioReceiveConfig(
-                        ready.request.sessionWireId,
-                        ready.request.completeDatagram,
-                    ),
-                )
-            ) {
+            if (!transport.installInitialMediaReceiveGeneration(config)) {
                 maximumAcceptedVideoAccessUnitBytes.set(0)
                 maximumPendingOwnedVideoBytes.set(0)
                 maximumDeferredVideoBytes = 0

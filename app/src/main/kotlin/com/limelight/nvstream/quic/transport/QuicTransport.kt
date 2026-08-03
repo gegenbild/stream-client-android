@@ -381,6 +381,37 @@ class OpusAudioReceiveConfig(
 }
 
 /**
+ * Immutable, atomically installed receive state for one Stream Session generation.
+ *
+ * <p>Video and optional Audio receivers share the exact Stream Session and complete-DATAGRAM
+ * selection. Keeping them in one value prevents a partially installed generation from becoming
+ * visible across the JNI boundary.
+ *
+ * @property video Exact initial-profile H.264 receive configuration.
+ * @property audio Exact fixed-profile Opus receive configuration, or `null` when Audio was not
+ * negotiated.
+ */
+class MediaReceiveGenerationConfig(
+    val video: H264VideoReceiveConfig,
+    val audio: OpusAudioReceiveConfig?,
+) {
+    /** Exact nonzero Stream Session wire identifier owned by this generation. */
+    val sessionWireId: Long = video.sessionWireId
+
+    init {
+        require(
+            audio == null ||
+                (
+                    audio.sessionWireId == video.sessionWireId &&
+                        audio.completeDatagram == video.completeDatagram
+                ),
+        ) {
+            "Audio and Video must name the same Stream Session and DATAGRAM selection"
+        }
+    }
+}
+
+/**
  * Immutable sender binding for one authenticated direct-display input session.
  *
  * <p>The native transport installs this binding only after the correlated SESSION_READY success.
@@ -471,35 +502,52 @@ interface QuicTransport : Closeable {
     fun promote(): Boolean
 
     /**
-     * Atomically install the initial-profile H.264 DATAGRAM receiver before SESSION_READY.
+     * Atomically install the first receive generation before initial SESSION_READY.
      *
-     * <p>The receiver may be configured exactly once, after Streaming admission promotion. A
-     * successful return guarantees that every later received DATAGRAM is checked against [config]
-     * before any complete access unit can reach the listener.
+     * <p>This operation succeeds exactly once after Streaming admission promotion. No Video or
+     * Audio receiver from [config] becomes visible unless the entire generation is ready.
      *
-     * @param config Exact active Stream Session, Media Epoch, shard limit, and codec generation.
-     * @return Whether the receiver became active for this connection.
+     * @param config Exact initial Stream Session media selection.
+     * @return Whether the generation became the active native receive generation.
      */
-    fun configureH264VideoReceiver(config: H264VideoReceiveConfig): Boolean = false
+    fun installInitialMediaReceiveGeneration(config: MediaReceiveGenerationConfig): Boolean = false
 
     /**
-     * Atomically install the fixed 48 kHz stereo Opus Audio DATAGRAM receiver.
+     * Atomically install one dormant successor receive generation before replacement commit.
      *
-     * <p>The receiver may be configured exactly once after Streaming admission promotion. Both
-     * Audio data and parity channels are always required; decoded blocks join the same serialized
-     * event sequence as Control and Video callbacks.
+     * <p>The active predecessor remains unchanged. Successor callbacks are tagged with their exact
+     * wire ID so the connection actor can defer them until correlated commit success.
      *
-     * @param config Exact active Stream Session and negotiated Audio packet limits.
-     * @return Whether the receiver became active for this connection.
+     * @param config Exact prepared successor media selection.
+     * @return Whether the sole prepared generation was installed.
      */
-    fun configureOpusAudioReceiver(config: OpusAudioReceiveConfig): Boolean = false
+    fun prepareMediaReceiveGeneration(config: MediaReceiveGenerationConfig): Boolean = false
 
     /**
-     * Drop retained Audio shards and reset the instance-owned Opus decoder timeline.
+     * Promote the exact prepared generation and retire its active predecessor atomically.
      *
-     * @return Whether a configured live receiver was reset.
+     * @param sessionWireId Exact prepared successor wire identifier.
+     * @return Whether native performed the promotion.
      */
-    fun resetOpusAudioReceiver(): Boolean = false
+    fun promotePreparedMediaReceiveGeneration(sessionWireId: Long): Boolean = false
+
+    /**
+     * Destroy the exact prepared generation without changing the active predecessor.
+     *
+     * @param sessionWireId Exact prepared successor wire identifier.
+     * @return Whether native cancelled the prepared generation.
+     */
+    fun cancelPreparedMediaReceiveGeneration(sessionWireId: Long): Boolean = false
+
+    /**
+     * Drop retained Video and Audio state for one exact active generation.
+     *
+     * <p>This is used only when an initial or replacement readiness request is legally retried.
+     *
+     * @param sessionWireId Exact active receive-generation wire identifier.
+     * @return Whether both configured receivers were reset.
+     */
+    fun resetActiveMediaReceiveGeneration(sessionWireId: Long): Boolean = false
 
     /**
      * Bind the sole post-SESSION_READY Reliable Input Lane and input DATAGRAM sender.
@@ -698,6 +746,7 @@ sealed class QuicTransportEvent(
      * @param generation Process-local connection generation.
      * @param eventSeq Native event sequence assigned only after complete reassembly.
      * @param accessUnit Nonempty independently owned Annex-B bytes.
+     * @property sessionWireId Exact receive generation that produced this access unit.
      * @property keyFrame Whether the Host marked every shard as independently decodable.
      * @property frameId Nonzero protocol frame identifier.
      * @property codecConfigurationGeneration Exact active codec configuration generation.
@@ -706,6 +755,7 @@ sealed class QuicTransportEvent(
         generation: Long,
         eventSeq: Long,
         accessUnit: ByteArray,
+        val sessionWireId: Long,
         val keyFrame: Boolean,
         val frameId: Long,
         val codecConfigurationGeneration: Long,
@@ -752,11 +802,13 @@ sealed class QuicTransportEvent(
      *
      * @param generation Process-local connection generation.
      * @param eventSeq Native event sequence assigned only for the first recovery notification.
+     * @property sessionWireId Exact receive generation that requires recovery.
      * @property reason Exact bounded-reassembly recovery reason.
      */
     class VideoRecoveryRequired internal constructor(
         generation: Long,
         eventSeq: Long,
+        val sessionWireId: Long,
         val reason: QuicVideoRecoveryReason,
     ) : QuicTransportEvent(generation, eventSeq) {
         override fun clear() = Unit
@@ -771,6 +823,7 @@ sealed class QuicTransportEvent(
      * @param generation Process-local connection generation.
      * @param eventSeq Native event sequence shared with every Control and Video event.
      * @param interleavedPcm Exact 48 kHz signed stereo PCM values; ownership transfers here.
+     * @property sessionWireId Exact receive generation that produced this PCM block.
      * @property firstPcmSampleIndex First per-channel sample index represented by this block.
      * @property recoveredPacketCount Number of its four packets reconstructed from parity.
      * @property concealedPacketCount Number of its four 5 ms intervals decoded with Opus PLC.
@@ -779,6 +832,7 @@ sealed class QuicTransportEvent(
         generation: Long,
         eventSeq: Long,
         interleavedPcm: ShortArray,
+        val sessionWireId: Long,
         val firstPcmSampleIndex: Long,
         val recoveredPacketCount: Int,
         val concealedPacketCount: Int,
