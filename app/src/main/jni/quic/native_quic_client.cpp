@@ -222,6 +222,7 @@ enum class send_kind_e {
   control,        ///< Bidirectional Control Lane stream send.
   reliable_input, ///< Unidirectional Reliable Input Lane stream send.
   input_datagram, ///< Coalescible real-time input DATAGRAM send.
+  mic_datagram,   ///< Real-time client microphone DATAGRAM send.
 };
 
 /**
@@ -1541,7 +1542,7 @@ public:
         static_cast<std::uint32_t>(context->storage.size());
     context->buffer.Buffer = context->storage.data();
     context->reserved_bytes = context->storage.size();
-    context->kind = send_kind_e::input_datagram;
+    context->kind = send_kind_e::mic_datagram;
     if (!reserve_mic_datagram_send(context->reserved_bytes)) {
       return false;
     }
@@ -2880,12 +2881,21 @@ private:
     case QUIC_DATAGRAM_SEND_CANCELED: {
       std::unique_ptr<send_context_t> context{
           static_cast<send_context_t *>(client_context)};
-      if (!context || context->kind != send_kind_e::input_datagram) {
+      if (!context) {
         begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
         return;
       }
-      release_input_datagram_send(context->reserved_bytes);
-      return;
+      switch (context->kind) {
+      case send_kind_e::mic_datagram:
+        release_mic_datagram_send(context->reserved_bytes);
+        return;
+      case send_kind_e::input_datagram:
+        release_input_datagram_send(context->reserved_bytes);
+        return;
+      default:
+        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+        return;
+      }
     }
     case QUIC_DATAGRAM_SEND_UNKNOWN:
     case QUIC_DATAGRAM_SEND_SENT:

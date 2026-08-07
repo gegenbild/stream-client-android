@@ -3016,8 +3016,6 @@ internal class StreamingQuicConnectionActor
             check(publishIfOpen(readyEvent)) {
                 "Replacement input readiness lost its open actor"
             }
-
-            startMicrophoneIfNegotiated(event.sessionWireId)
         }
 
         /**
@@ -3028,7 +3026,7 @@ internal class StreamingQuicConnectionActor
         private fun startMicrophoneIfNegotiated(sessionWireId: Long) {
             val negotiated =
                 synchronized(terminalPublicationLock) {
-                    state == State.READY &&
+                    directSessionState == DirectSessionState.STREAMING &&
                         com.limelight.binding.audio.MicrophoneConfig.enabled &&
                         isCapabilityNegotiated(
                             StreamingAdmissionResponse.CAPABILITY_MIC_DATAGRAM,
@@ -4710,6 +4708,7 @@ internal class StreamingQuicConnectionActor
                     nextInputSequence = FIRST_INPUT_SEQUENCE
                     directSessionState = DirectSessionState.STREAMING
                 }
+                startMicrophoneIfNegotiated(expectedResponse.request.sessionWireId)
                 check(
                     publishIfOpen(
                         StreamingConnectionEvent.SessionReadySucceeded(

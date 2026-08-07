@@ -204,16 +204,22 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
                 failCreation(R.string.direct_display_stream_unavailable)
                 return
             }
-        val selectedMediaPreferences =
+        val selectedSettings =
             try {
                 DirectDisplayPreferenceStore
                     .from(this)
                     .read()
-                    .toDirectDisplayMediaPreferences()
             } catch (_: RuntimeException) {
                 failCreation(R.string.direct_display_stream_invalid_preferences)
                 return
             }
+        val selectedMediaPreferences =
+            selectedSettings.toDirectDisplayMediaPreferences()
+        // Snapshot the microphone settings for the QUIC streaming actor.
+        com.limelight.binding.audio.MicrophoneConfig.enabled =
+            selectedSettings.enableMicrophone
+        com.limelight.binding.audio.MicrophoneConfig.opusBitrate =
+            selectedSettings.microphoneBitrateKbps * 1000
         gateway = RuntimePairedQuicHostsGateway(runtime)
         launchTarget = target
         videoPreferences = selectedMediaPreferences.video

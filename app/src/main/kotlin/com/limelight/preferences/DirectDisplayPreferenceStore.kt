@@ -18,6 +18,8 @@ import kotlin.math.sqrt
  * @property frameRateDenominator Reduced positive frame-rate denominator.
  * @property bitrateKbps Requested bitrate ceiling in kilobits per second.
  * @property enableAudioFx Whether Android's effect-capable audio path is required.
+ * @property enableMicrophone Whether the client microphone stream is enabled.
+ * @property microphoneBitrateKbps Opus bitrate for the microphone stream.
  */
 internal data class DirectDisplaySettings(
     val width: Int,
@@ -26,6 +28,8 @@ internal data class DirectDisplaySettings(
     val frameRateDenominator: Long,
     val bitrateKbps: Int,
     val enableAudioFx: Boolean,
+    val enableMicrophone: Boolean,
+    val microphoneBitrateKbps: Int,
 ) {
     init {
         require(isSupportedResolution(width, height)) {
@@ -172,6 +176,9 @@ internal class DirectDisplayPreferenceStore private constructor(
                 ?.takeIf { it in DirectDisplayBitratePolicy.BITRATE_KBPS_RANGE }
                 ?: recommendedBitrate
         val enableAudioFx = readBoolean(AUDIO_FX_KEY) ?: DEFAULT_AUDIO_FX
+        val enableMicrophone = readBoolean(MIC_ENABLED_KEY) ?: DEFAULT_MIC_ENABLED
+        val microphoneBitrateKbps =
+            readInt(MIC_BITRATE_KEY) ?: DEFAULT_MIC_BITRATE
         return DirectDisplaySettings(
             resolution.width,
             resolution.height,
@@ -179,6 +186,8 @@ internal class DirectDisplayPreferenceStore private constructor(
             frameRate.denominator,
             bitrateKbps,
             enableAudioFx,
+            enableMicrophone,
+            microphoneBitrateKbps,
         )
     }
 
@@ -261,6 +270,8 @@ internal class DirectDisplayPreferenceStore private constructor(
 
         /** Base preference key selecting Android's effect-capable audio path. */
         const val AUDIO_FX_KEY = "checkbox_enable_audiofx"
+        const val MIC_ENABLED_KEY = "checkbox_enable_microphone"
+        const val MIC_BITRATE_KEY = "list_mic_bitrate"
 
         /**
          * Open the sole base preference store used by the Direct Display product path.
@@ -278,6 +289,8 @@ internal class DirectDisplayPreferenceStore private constructor(
         private const val DEFAULT_RESOLUTION = "1280x720"
         private const val DEFAULT_FPS = "60"
         private const val DEFAULT_AUDIO_FX = false
+        private const val DEFAULT_MIC_ENABLED = false
+        private const val DEFAULT_MIC_BITRATE = 64
 
         private val SUPPORTED_RESOLUTIONS =
             mapOf(
