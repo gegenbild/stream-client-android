@@ -839,6 +839,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 .build();
 
         // Initialize the connection
+        com.limelight.binding.audio.MicrophoneConfig.enabled = prefConfig.enableMicrophone;
+        com.limelight.binding.audio.MicrophoneConfig.opusBitrate = prefConfig.microphoneBitrate * 1000;
         conn = new NvConnection(getApplicationContext(),
                 new ComputerDetails.AddressTuple(host, port),
                 httpsPort, uniqueId, config,

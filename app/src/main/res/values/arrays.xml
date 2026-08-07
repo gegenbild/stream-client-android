@@ -200,4 +200,17 @@
         <item>right</item>
     </string-array>
 
+    <string-array name="mic_bitrate_names">
+        <item>32 kbps</item>
+        <item>64 kbps</item>
+        <item>96 kbps</item>
+        <item>128 kbps</item>
+    </string-array>
+    <string-array name="mic_bitrate_values" translatable="false">
+        <item>32</item>
+        <item>64</item>
+        <item>96</item>
+        <item>128</item>
+    </string-array>
+
 </resources>

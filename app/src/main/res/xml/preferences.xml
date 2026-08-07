@@ -50,5 +50,21 @@
             android:summary="@string/summary_checkbox_enable_audiofx"
             android:title="@string/title_checkbox_enable_audiofx"
             app:iconSpaceReserved="false" />
+
+        <CheckBoxPreference
+            android:defaultValue="false"
+            android:key="checkbox_enable_microphone"
+            android:summary="@string/summary_checkbox_enable_microphone"
+            android:title="@string/title_checkbox_enable_microphone"
+            app:iconSpaceReserved="false" />
+
+        <ListPreference
+            android:defaultValue="64"
+            android:entries="@array/mic_bitrate_names"
+            android:entryValues="@array/mic_bitrate_values"
+            android:key="list_mic_bitrate"
+            android:summary="@string/summary_list_mic_bitrate"
+            android:title="@string/title_list_mic_bitrate"
+            app:iconSpaceReserved="false" />
     </PreferenceCategory>
 </PreferenceScreen>

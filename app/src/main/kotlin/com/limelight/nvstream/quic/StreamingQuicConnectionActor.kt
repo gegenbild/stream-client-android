@@ -3029,6 +3029,7 @@ internal class StreamingQuicConnectionActor
             val negotiated =
                 synchronized(terminalPublicationLock) {
                     state == State.READY &&
+                        com.limelight.binding.audio.MicrophoneConfig.enabled &&
                         isCapabilityNegotiated(
                             StreamingAdmissionResponse.CAPABILITY_MIC_DATAGRAM,
                         )

@@ -222,6 +222,10 @@
     <string name="summary_audio_config_list">Enable 5.1 or 7.1 surround sound for home-theater systems</string>
     <string name="title_checkbox_enable_audiofx">Enable system equalizer support</string>
     <string name="summary_checkbox_enable_audiofx">Allows audio effects to function while streaming, but may increase audio latency</string>
+    <string name="title_checkbox_enable_microphone">Stream microphone to PC</string>
+    <string name="summary_checkbox_enable_microphone">Send your phone microphone to the PC as a virtual microphone (Sunshine with MIC DATAGRAM support)</string>
+    <string name="title_list_mic_bitrate">Microphone bitrate</string>
+    <string name="summary_list_mic_bitrate">Higher bitrate improves voice quality and uses more bandwidth</string>
 
     <string name="category_gamepad_settings">Gamepad Settings</string>
     <string name="title_checkbox_multi_controller">Automatic gamepad presence detection</string>

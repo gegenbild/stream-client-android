@@ -20,5 +20,10 @@ object MicrophoneConfig {
     const val MAX_QUEUE_SIZE = 8
 
     // Opus bitrate (bps)
+    @JvmField
     var opusBitrate = 64 * 1000
+
+    // Master switch, snapshotted from the settings screen before connecting.
+    @JvmField
+    var enabled = false
 }
