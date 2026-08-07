@@ -2,6 +2,7 @@
 #include <moonlight/protocol/client_proof.h>
 #include <moonlight/protocol/control.h>
 #include <moonlight/protocol/input.h>
+#include <moonlight/protocol/mic.h>
 #include <moonlight/protocol/pairing.h>
 #include <moonlight/protocol/session.h>
 #include <moonlight/protocol/wire.h>
@@ -1406,6 +1407,60 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeDirectInputTouchMov
 cleanup:
   secure_clear(encoded, sizeof(encoded));
   secure_clear(&move, sizeof(move));
+  return output;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeDirectMicDatagram(
+    JNIEnv *env, jclass clazz, jlong session_wire_id, jlong mic_sequence,
+    jbyteArray opus_input) {
+  uint8_t encoded[MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
+                  MOONLIGHT_PROTOCOL_V1_MIC_MAX_PAYLOAD_SIZE];
+  jsize opus_size = 0;
+  jbyte *opus_bytes = NULL;
+  size_t encoded_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(encoded, 0, sizeof(encoded));
+
+  if (session_wire_id <= 0 || (uint64_t)session_wire_id > UINT32_MAX ||
+      mic_sequence <= 0 || (uint64_t)mic_sequence > UINT32_MAX ||
+      opus_input == NULL) {
+    throw_illegal_argument(env, "MIC DATAGRAM numeric field is outside its wire range");
+    goto cleanup;
+  }
+  opus_size = (*env)->GetArrayLength(env, opus_input);
+  if (opus_size <= 0 ||
+      (size_t)opus_size > MOONLIGHT_PROTOCOL_V1_MIC_MAX_PAYLOAD_SIZE) {
+    throw_illegal_argument(env, "MIC DATAGRAM opus payload is outside its wire range");
+    goto cleanup;
+  }
+  opus_bytes = (*env)->GetByteArrayElements(env, opus_input, NULL);
+  if (opus_bytes == NULL) {
+    goto cleanup;
+  }
+
+  result = MoonlightProtocolV1EncodeMicDatagram(
+      (uint32_t)session_wire_id, (uint32_t)mic_sequence,
+      (const uint8_t *)opus_bytes, (size_t)opus_size, encoded,
+      sizeof(encoded), &encoded_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "MIC DATAGRAM", result);
+    goto cleanup;
+  }
+  if (encoded_size != MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
+                          (size_t)opus_size) {
+    throw_illegal_state(env, "MIC encoder returned a noncanonical size");
+    goto cleanup;
+  }
+  output = create_byte_array(env, encoded, encoded_size);
+
+cleanup:
+  if (opus_bytes != NULL) {
+    (*env)->ReleaseByteArrayElements(env, opus_input, opus_bytes, JNI_ABORT);
+  }
+  secure_clear(encoded, sizeof(encoded));
   return output;
 }
 

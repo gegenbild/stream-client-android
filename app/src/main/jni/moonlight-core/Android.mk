@@ -33,6 +33,7 @@ LOCAL_SRC_FILES := moonlight-common-c/src/AudioStream.c \
                    moonlight-common-c/src/protocol/control.c \
                    moonlight-common-c/src/protocol/input.c \
                    moonlight-common-c/src/protocol/media.c \
+                   moonlight-common-c/src/protocol/mic.c \
                    moonlight-common-c/src/protocol/pairing.c \
                    moonlight-common-c/src/protocol/session.c \
                    moonlight-common-c/src/protocol/wire.c \
@@ -48,6 +49,7 @@ LOCAL_SRC_FILES := moonlight-common-c/src/AudioStream.c \
                    moonlight-common-c/enet/win32.c \
                    simplejni.c \
                    protocol_v1_jni.c \
+                   OpusEncoder.c \
                    callbacks.c \
                    minisdl.c \
 

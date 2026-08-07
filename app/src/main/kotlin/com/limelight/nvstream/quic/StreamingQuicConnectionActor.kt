@@ -1668,6 +1668,9 @@ internal class StreamingQuicConnectionActor
         private var configuredSessionReadyRequest: SessionReadyRequest? = null
         private var directInputSenderReady = false
         private var nextInputSequence = FIRST_INPUT_SEQUENCE
+        private val micSequence = java.util.concurrent.atomic.AtomicLong(FIRST_INPUT_SEQUENCE)
+        private var microphoneStream: com.limelight.binding.audio.MicrophoneStream? = null
+        private var microphoneSessionWireId = 0L
         private var replacementState = ReplacementState.IDLE
         private var preparedReplacement: PreparedReplacement? = null
         private var preparedSessionReadyRequest: SessionReadyRequest? = null
@@ -3013,6 +3016,61 @@ internal class StreamingQuicConnectionActor
             check(publishIfOpen(readyEvent)) {
                 "Replacement input readiness lost its open actor"
             }
+
+            startMicrophoneIfNegotiated(event.sessionWireId)
+        }
+
+        /**
+         * Start the client microphone stream when both Hello endpoints negotiated it.
+         *
+         * @param sessionWireId Active Stream Session wire identifier.
+         */
+        private fun startMicrophoneIfNegotiated(sessionWireId: Long) {
+            val negotiated =
+                synchronized(terminalPublicationLock) {
+                    state == State.READY &&
+                        isCapabilityNegotiated(
+                            StreamingAdmissionResponse.CAPABILITY_MIC_DATAGRAM,
+                        )
+                }
+            if (!negotiated) {
+                return
+            }
+            stopMicrophone()
+            microphoneSessionWireId = sessionWireId
+            micSequence.set(FIRST_INPUT_SEQUENCE)
+            val stream =
+                com.limelight.binding.audio.MicrophoneStream { opus ->
+                    val seq = micSequence.getAndIncrement()
+                    try {
+                        val datagram =
+                            ProtocolV1Bridge.encodeDirectMicDatagram(
+                                microphoneSessionWireId,
+                                seq,
+                                opus,
+                            )
+                        if (microphoneSessionWireId != 0L) {
+                            transport.sendDirectMicDatagram(datagram)
+                        }
+                    } catch (e: IllegalArgumentException) {
+                        LimeLog.warning("Microphone stream: datagram encode rejected: ${e.message}")
+                    } catch (e: IllegalStateException) {
+                        LimeLog.warning("Microphone stream: native encoder unavailable: ${e.message}")
+                    }
+                }
+            if (stream.start()) {
+                microphoneStream = stream
+                LimeLog.info("Microphone stream active (session $sessionWireId)")
+            }
+        }
+
+        /**
+         * Stop the client microphone stream.
+         */
+        private fun stopMicrophone() {
+            microphoneStream?.stop()
+            microphoneStream = null
+            microphoneSessionWireId = 0L
         }
 
         /**
@@ -5816,6 +5874,7 @@ internal class StreamingQuicConnectionActor
                 return
             }
             var terminalFailure = cleanupAdmission()
+            stopMicrophone()
             try {
                 closeTransportOnce(requestedCloseCode.get())
             } catch (closeFailure: Throwable) {

@@ -54,6 +54,14 @@ internal interface NativeQuicBindings {
     ): Boolean
 
     /**
+     * Submit one real-time MIC DATAGRAM send.
+     */
+    fun sendDirectMicDatagram(
+        handle: Long,
+        datagram: ByteArray,
+    ): Boolean
+
+    /**
      * Publish the admitted connection's streams.
      */
     fun promote(handle: Long): Boolean
@@ -590,6 +598,27 @@ class NativeQuicTransport internal constructor(
                 isGenerationActive(generation) &&
                     inputSenderState.get() is InputSenderState.Ready &&
                     bindings.sendDirectInputDatagram(handle, owned)
+            }
+        } finally {
+            Arrays.fill(owned, 0.toByte())
+        }
+    }
+
+    override fun sendDirectMicDatagram(datagram: ByteArray): Boolean {
+        require(datagram.size in MIC_DATAGRAM_MIN_BYTES..MIC_DATAGRAM_MAX_BYTES) {
+            "datagram must contain one complete MIC record"
+        }
+        if (inputSenderState.get() !is InputSenderState.Ready ||
+            !isGenerationActive(generation)
+        ) {
+            return false
+        }
+        val owned = datagram.clone()
+        return try {
+            synchronized(nativeCallLock) {
+                isGenerationActive(generation) &&
+                    inputSenderState.get() is InputSenderState.Ready &&
+                    bindings.sendDirectMicDatagram(handle, owned)
             }
         } finally {
             Arrays.fill(owned, 0.toByte())
@@ -1477,6 +1506,8 @@ class NativeQuicTransport internal constructor(
         const val MAX_STREAM_SEND_BYTES = MAX_STREAM_CALLBACK_BYTES + 24
         const val RELIABLE_TOUCH_EDGE_FRAME_BYTES = 72
         const val TOUCH_MOVE_DATAGRAM_BYTES = 40
+        const val MIC_DATAGRAM_MIN_BYTES = 17
+        const val MIC_DATAGRAM_MAX_BYTES = 1516
         const val AUDIO_PACKETS_PER_BLOCK = 4
         const val MAX_VIDEO_FRAME_ID = 0x7fff_ffffL
         const val UNSIGNED_INT_MAX = 0xffff_ffffL
@@ -1617,6 +1648,12 @@ class NativeQuicTransport internal constructor(
         ): Boolean
 
         @JvmStatic
+        private external fun nativeSendDirectMicDatagram(
+            handle: Long,
+            datagram: ByteArray,
+        ): Boolean
+
+        @JvmStatic
         private external fun nativeClose(
             handle: Long,
             appCode: Long,
@@ -1744,6 +1781,11 @@ class NativeQuicTransport internal constructor(
                 handle: Long,
                 datagram: ByteArray,
             ): Boolean = nativeSendDirectInputDatagram(handle, datagram)
+
+            override fun sendDirectMicDatagram(
+                handle: Long,
+                datagram: ByteArray,
+            ): Boolean = nativeSendDirectMicDatagram(handle, datagram)
 
             override fun close(
                 handle: Long,

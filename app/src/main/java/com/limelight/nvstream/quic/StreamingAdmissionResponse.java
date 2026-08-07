@@ -15,9 +15,14 @@ public final class StreamingAdmissionResponse {
     public static final long CAPABILITY_AUDIO_DATAGRAM = 1L << 6;
 
     /**
+     * Capability for the client-to-host microphone DATAGRAM.
+     */
+    public static final long CAPABILITY_MIC_DATAGRAM = 1L << 7;
+
+    /**
      * Mask of every defined protocol-v1 capability bit.
      */
-    public static final long CAPABILITY_MASK = 0x7fL;
+    public static final long CAPABILITY_MASK = 0xffL;
 
     private final long capabilityBits;
     private final byte[] hostId;

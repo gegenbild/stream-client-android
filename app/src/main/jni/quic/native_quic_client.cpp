@@ -36,6 +36,7 @@
 #include <vector>
 
 #include <moonlight/protocol/input.h>
+#include <moonlight/protocol/mic.h>
 #include <moonlight/protocol/control.h>
 #include <moonlight/protocol/wire.h>
 
@@ -104,6 +105,17 @@ constexpr std::size_t MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS =
 constexpr std::size_t MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES =
     MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS *
     MAX_INPUT_DATAGRAM_BYTES; ///< Aggregate real-time input ownership ceiling.
+constexpr std::size_t MIC_DATAGRAM_MIN_BYTES =
+    MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
+    MOONLIGHT_PROTOCOL_V1_MIC_MIN_PAYLOAD_SIZE; ///< Smallest MIC DATAGRAM.
+constexpr std::size_t MIC_DATAGRAM_MAX_BYTES =
+    MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
+    MOONLIGHT_PROTOCOL_V1_MIC_MAX_PAYLOAD_SIZE; ///< Largest MIC DATAGRAM.
+constexpr std::size_t MAX_OUTSTANDING_MIC_DATAGRAM_SENDS =
+    32; ///< Maximum queued MIC sends retained by MsQuic.
+constexpr std::size_t MAX_OUTSTANDING_MIC_DATAGRAM_SEND_BYTES =
+    MAX_OUTSTANDING_MIC_DATAGRAM_SENDS * MIC_DATAGRAM_MAX_BYTES;
+                                     ///< Aggregate MIC ownership ceiling.
 constexpr char PAIRING_ALPN[] =
     "sunshine-pair/1"; ///< Pairing protocol-v1 ALPN.
 constexpr char STREAMING_ALPN[] =
@@ -1492,6 +1504,60 @@ public:
   }
 
   /**
+   * @brief Send one canonical MIC DATAGRAM (common header plus opus payload).
+   *
+   * Mirrors the real-time input path but accepts the variable opus payload
+   * and skips the touch-move validation.
+   */
+  bool send_direct_mic_datagram(std::vector<std::uint8_t> datagram) noexcept {
+    cleanse_guard_t datagram_guard{datagram};
+    if (datagram.size() < MIC_DATAGRAM_MIN_BYTES ||
+        datagram.size() > MIC_DATAGRAM_MAX_BYTES) {
+      return false;
+    }
+
+    const QUIC_API_TABLE *api = nullptr;
+    HQUIC connection = nullptr;
+    {
+      std::lock_guard lg{state_lock_};
+      if (cleanup_started_ || close_requested_ || phase_ != phase_e::promoted ||
+          !connection_ || !api_ || !input_sender_configured_ ||
+          !realtime_input_enabled_ || !datagram_send_enabled_ ||
+          datagram_max_send_length_ < datagram.size()) {
+        return false;
+      }
+      api = api_;
+      connection = connection_;
+      ++active_native_calls_;
+    }
+    native_call_release_t release{*this};
+
+    std::unique_ptr<send_context_t> context{new (std::nothrow) send_context_t};
+    if (!context) {
+      return false;
+    }
+    context->storage = std::move(datagram);
+    context->buffer.Length =
+        static_cast<std::uint32_t>(context->storage.size());
+    context->buffer.Buffer = context->storage.data();
+    context->reserved_bytes = context->storage.size();
+    context->kind = send_kind_e::input_datagram;
+    if (!reserve_mic_datagram_send(context->reserved_bytes)) {
+      return false;
+    }
+    send_context_t *const send_context = context.release();
+    const QUIC_STATUS send_status =
+        api->DatagramSend(connection, &send_context->buffer, 1,
+                          QUIC_SEND_FLAG_CANCEL_ON_BLOCKED, send_context);
+    if (QUIC_FAILED(send_status)) {
+      release_mic_datagram_send(send_context->reserved_bytes);
+      std::unique_ptr<send_context_t> rejected_context{send_context};
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * @brief Request idempotent application shutdown.
    *
    * @param application_code Protocol-v1 application close code.
@@ -1786,6 +1852,34 @@ private:
   }
 
   /**
+   * @brief Reserve MIC DATAGRAM ownership within the independent mic budget.
+   *
+   * @param bytes Exact payload bytes retained by the pending send.
+   * @return True when the reservation was admitted.
+   */
+  bool reserve_mic_datagram_send(std::size_t bytes) noexcept {
+    std::lock_guard lg{state_lock_};
+    if (cleanup_started_ || close_requested_ || phase_ == phase_e::closing ||
+        phase_ == phase_e::closed || !datagram_send_enabled_ ||
+        datagram_max_send_length_ < bytes) {
+      return false;
+    }
+    return mic_datagram_send_budget_.reserve(bytes);
+  }
+
+  /**
+   * @brief Return one terminal MIC DATAGRAM reservation exactly once.
+   *
+   * @param bytes Exact payload bytes retained by the completed send context.
+   */
+  void release_mic_datagram_send(std::size_t bytes) noexcept {
+    std::lock_guard lg{state_lock_};
+    if (!mic_datagram_send_budget_.release(bytes)) {
+      std::terminate();
+    }
+  }
+
+  /**
    * @brief Shut down an admitted connection exactly once.
    *
    * @param status Closed-event status retained unless an earlier failure won.
@@ -1995,7 +2089,8 @@ private:
     {
       std::lock_guard lg{state_lock_};
       if (!outbound_send_budget_.empty() ||
-          !input_datagram_send_budget_.empty()) {
+          !input_datagram_send_budget_.empty() ||
+          !mic_datagram_send_budget_.empty()) {
         std::terminate();
       }
       phase_ = phase_e::closed;
@@ -3402,6 +3497,10 @@ private:
       MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS,
       MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES,
   }; ///< Independent coalescible MOVE ownership protected by `state_lock_`.
+  send_budget_t mic_datagram_send_budget_{
+      MAX_OUTSTANDING_MIC_DATAGRAM_SENDS,
+      MAX_OUTSTANDING_MIC_DATAGRAM_SEND_BYTES,
+  }; ///< Independent MIC DATAGRAM ownership protected by `state_lock_`.
   std::unique_ptr<media_receive_generation_t>
       active_media_generation_; ///< Sole currently active receive generation.
   std::unique_ptr<media_receive_generation_t>
@@ -4146,6 +4245,45 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendDirectI
   }
   return connection->send_direct_input_datagram(std::move(bytes)) ? JNI_TRUE
                                                                   : JNI_FALSE;
+}
+
+/**
+ * @brief Copy and submit one real-time MIC DATAGRAM.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @param datagram Complete canonical MIC DATAGRAM.
+ * @return Whether native retained the complete payload.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendDirectMicDatagram(
+    JNIEnv *env, jclass clazz, jlong handle, jbyteArray datagram) {
+  (void)clazz;
+  using namespace artemis::quic;
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  if (!connection || !datagram) {
+    return JNI_FALSE;
+  }
+  const jsize length = env->GetArrayLength(datagram);
+  if (static_cast<std::size_t>(length) < MIC_DATAGRAM_MIN_BYTES ||
+      static_cast<std::size_t>(length) > MIC_DATAGRAM_MAX_BYTES) {
+    return JNI_FALSE;
+  }
+  std::vector<std::uint8_t> bytes;
+  try {
+    bytes.resize(static_cast<std::size_t>(length));
+  } catch (...) {
+    return JNI_FALSE;
+  }
+  cleanse_guard_t bytes_guard{bytes};
+  env->GetByteArrayRegion(datagram, 0, length,
+                          reinterpret_cast<jbyte *>(bytes.data()));
+  if (env->ExceptionCheck()) {
+    return JNI_FALSE;
+  }
+  return connection->send_direct_mic_datagram(std::move(bytes)) ? JNI_TRUE
+                                                                : JNI_FALSE;
 }
 
 /**

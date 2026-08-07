@@ -610,6 +610,14 @@ interface QuicTransport : Closeable {
     fun sendDirectInputDatagram(datagram: ByteArray): Boolean
 
     /**
+     * Send one complete canonical real-time MIC DATAGRAM carrying one opus frame.
+     *
+     * @param datagram Complete common header plus opus payload.
+     * @return Whether the negotiated native DATAGRAM sender retained the payload.
+     */
+    fun sendDirectMicDatagram(datagram: ByteArray): Boolean
+
+    /**
      * Close and release this connection with an application error code.
      *
      * <p>This operation is idempotent. Its first invocation invalidates every queued callback,

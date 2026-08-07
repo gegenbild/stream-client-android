@@ -13,6 +13,7 @@ LOCAL_SRC_FILES := native_quic_client.cpp \
                    ../moonlight-core/moonlight-common-c/src/protocol/control.c \
                    ../moonlight-core/moonlight-common-c/src/protocol/input.c \
                    ../moonlight-core/moonlight-common-c/src/protocol/media.c \
+                   ../moonlight-core/moonlight-common-c/src/protocol/mic.c \
                    ../moonlight-core/moonlight-common-c/src/protocol/wire.c
 LOCAL_CPP_FEATURES := exceptions
 LOCAL_CPPFLAGS := -std=c++20 -Wall -Wextra -Werror -Wno-missing-braces \

@@ -1608,7 +1608,8 @@ class QuicSecurityRuntime private constructor(
         private val LOCALE_ROOT = Locale.ROOT
         private const val DEFAULT_STREAMING_CAPABILITY_BITS =
             StreamingAdmissionResponse.CAPABILITY_REALTIME_INPUT_DATAGRAM or
-                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM
+                StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM or
+                StreamingAdmissionResponse.CAPABILITY_MIC_DATAGRAM
         private const val STREAMING_SOFTWARE_NAME = "Artemis"
         private const val MAXIMUM_SESSIONS = 32
         private const val MAXIMUM_OBSERVERS_PER_SESSION = 8

@@ -69,7 +69,7 @@ class StreamingSessionRequest(
         const val HOST_ID_BYTES = 16
         const val MINIMUM_PORT = 1
         const val MAXIMUM_PORT = 65_535
-        const val CAPABILITY_MASK = 0x7fL
+        const val CAPABILITY_MASK = 0xffL
     }
 }
 
@@ -2802,7 +2802,7 @@ internal class StreamingSessionRuntime(
 
     companion object {
         private const val HOST_ID_BYTES = 16
-        private const val CAPABILITY_MASK = 0x7fL
+        private const val CAPABILITY_MASK = 0xffL
 
         /** Maximum simultaneous runtime-owned Streaming sessions. */
         const val MAXIMUM_SESSIONS = 32

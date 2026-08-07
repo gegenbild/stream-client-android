@@ -999,6 +999,42 @@ public final class ProtocolV1Bridge {
             int minor,
             int rotationCentidegrees);
 
+    /**
+     * Encodes one canonical real-time MIC DATAGRAM carrying a single opus frame.
+     *
+     * @param sessionWireId Exact nonzero active Stream Session identifier.
+     * @param micSequence Nonzero unsigned 32-bit per-channel microphone sequence.
+     * @param opus Complete opus packet bytes (48 kHz, mono, 20 ms).
+     * @return Complete MIC DATAGRAM, or null with an exception pending.
+     */
+    public static byte[] encodeDirectMicDatagram(
+            long sessionWireId,
+            long micSequence,
+            byte[] opus) {
+        if (sessionWireId <= 0 || micSequence <= 0 || opus == null || opus.length == 0) {
+            throw new IllegalArgumentException(
+                    "MIC DATAGRAM requires a session id, a nonzero sequence, and opus bytes");
+        }
+        if (opus.length > 1500) {
+            throw new IllegalArgumentException("MIC DATAGRAM opus payload exceeds 1500 bytes");
+        }
+        byte[] encoded =
+                nativeEncodeDirectMicDatagram(
+                        sessionWireId,
+                        micSequence,
+                        opus);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 MIC encoder returned no result");
+        }
+        return encoded;
+    }
+
+    private static native byte[] nativeEncodeDirectMicDatagram(
+            long sessionWireId,
+            long micSequence,
+            byte[] opus);
+
     private static native void nativeValidateCredentialSpki(
             int scheme,
             byte[] credentialSpki);
