@@ -761,6 +761,33 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode one canonical reliable direct-display high-resolution pointer scroll.
+     *
+     * <p>The returned frame contains the INPUT_RELIABLE notification envelope and strict
+     * POINTER_SCROLL payload. One wheel detent is 120 units.
+     *
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param vertical Signed 16-bit vertical wheel delta.
+     * @param horizontal Signed 16-bit horizontal wheel delta.
+     * @return Complete preface-free INPUT_RELIABLE notification.
+     */
+    public static byte[] encodeDirectInputPointerScroll(
+            long inputSequence,
+            int vertical,
+            int horizontal) {
+        byte[] encoded =
+                nativeEncodeDirectInputPointerScroll(
+                        inputSequence,
+                        vertical,
+                        horizontal);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 POINTER_SCROLL encoder returned no result");
+        }
+        return encoded;
+    }
+
+    /**
      * Encode one canonical reliable direct-display touch lifecycle edge.
      *
      * <p>The returned frame contains the INPUT_RELIABLE notification envelope and its strict
@@ -1017,6 +1044,11 @@ public final class ProtocolV1Bridge {
             int usage,
             boolean pressed,
             int modifiers);
+
+    private static native byte[] nativeEncodeDirectInputPointerScroll(
+            long inputSequence,
+            int vertical,
+            int horizontal);
 
     private static native byte[] nativeEncodeDirectInputTouchEdge(
             long inputSequence,

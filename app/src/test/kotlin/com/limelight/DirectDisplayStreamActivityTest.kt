@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -289,6 +290,75 @@ class DirectDisplayStreamActivityTest {
         } finally {
             activityController.destroy()
         }
+    }
+
+    /** Verifies pointer wheel motion is owned by the direct-display Surface instead of disappearing. */
+    @Test
+    fun videoSurfaceClaimsPointerWheelMotion() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val activityController =
+            Robolectric
+                .buildActivity(
+                    DirectDisplayStreamActivity::class.java,
+                    Intent(context, DirectDisplayStreamActivity::class.java),
+                ).create()
+        try {
+            val surface =
+                activityController
+                    .get()
+                    .findViewById<StreamView>(R.id.direct_display_stream_video)
+            val properties =
+                arrayOf(
+                    MotionEvent.PointerProperties().apply {
+                        id = 0
+                        toolType = MotionEvent.TOOL_TYPE_MOUSE
+                    },
+                )
+            val coordinates =
+                arrayOf(
+                    MotionEvent.PointerCoords().apply {
+                        setAxisValue(MotionEvent.AXIS_VSCROLL, 1.0f)
+                    },
+                )
+            val scroll =
+                MotionEvent.obtain(
+                    1L,
+                    2L,
+                    MotionEvent.ACTION_SCROLL,
+                    1,
+                    properties,
+                    coordinates,
+                    0,
+                    0,
+                    1.0f,
+                    1.0f,
+                    1,
+                    0,
+                    InputDevice.SOURCE_MOUSE,
+                    0,
+                )
+            try {
+                assertTrue(surface.dispatchGenericMotionEvent(scroll))
+            } finally {
+                scroll.recycle()
+            }
+        } finally {
+            activityController.destroy()
+        }
+    }
+
+    /** Verifies Android wheel axes become signed protocol units without changing direction. */
+    @Test
+    fun pointerWheelAxesMapToHighResolutionUnits() {
+        val combined = requireNotNull(directDisplayScrollUpdate(0.5f, -0.25f))
+        assertEquals(60, combined.vertical)
+        assertEquals(-30, combined.horizontal)
+        assertEquals(
+            Short.MAX_VALUE.toInt(),
+            requireNotNull(directDisplayScrollUpdate(Float.MAX_VALUE, 0.0f)).vertical,
+        )
+        assertNull(directDisplayScrollUpdate(0.0f, 0.0f))
+        assertNull(directDisplayScrollUpdate(Float.NaN, 1.0f))
     }
 
     /**

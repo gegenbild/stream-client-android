@@ -23,11 +23,16 @@ public final class StreamingAdmissionResponse {
      */
     public static final long CAPABILITY_PHYSICAL_KEYBOARD = 1L << 8;
 
+    /**
+     * Capability for reliable high-resolution pointer-scroll updates.
+     */
+    public static final long CAPABILITY_POINTER_SCROLL = 1L << 9;
+
 
     /**
      * Mask of every defined protocol-v1 capability bit.
      */
-    public static final long CAPABILITY_MASK = 0x1ffL;
+    public static final long CAPABILITY_MASK = 0x3ffL;
 
     private final long capabilityBits;
     private final byte[] hostId;

@@ -2,6 +2,7 @@ package com.limelight.nvstream.quic
 
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
@@ -975,6 +976,7 @@ class StreamingSessionRuntimeTest {
             assertNull(handle.requestFreshIdr())
             assertFalse(handle.confirmVideoRecovery(1))
             val keyUpdate = DirectDisplayKeyUpdate(0x0007, 0x0004, true, 0)
+            val scrollUpdate = DirectDisplayScrollUpdate(120, -15)
             val touchUpdate =
                 DirectDisplayTouchUpdate(
                     DirectDisplayTouchPhase.MOVE,
@@ -991,6 +993,10 @@ class StreamingSessionRuntimeTest {
             assertEquals(
                 DirectDisplayInputSubmitResult.NOT_READY,
                 handle.sendDirectDisplayKey(keyUpdate),
+            )
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                handle.sendDirectDisplayScroll(scrollUpdate),
             )
             assertEquals(
                 DirectDisplayInputSubmitResult.NOT_READY,
@@ -1015,6 +1021,10 @@ class StreamingSessionRuntimeTest {
                 DirectDisplayInputSubmitResult.ACCEPTED,
                 handle.sendDirectDisplayKey(keyUpdate),
             )
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                handle.sendDirectDisplayScroll(scrollUpdate),
+            )
             actor.touchSubmitResult.set(DirectDisplayInputSubmitResult.DROPPED)
             assertEquals(
                 DirectDisplayInputSubmitResult.DROPPED,
@@ -1033,6 +1043,8 @@ class StreamingSessionRuntimeTest {
             assertEquals(77L, actor.lastConfirmedRecoveryFrameId.get())
             assertEquals(1, actor.keySubmitCalls.get())
             assertEquals(keyUpdate, actor.lastKeyUpdate.get())
+            assertEquals(1, actor.scrollSubmitCalls.get())
+            assertEquals(scrollUpdate, actor.lastScrollUpdate.get())
             assertEquals(1, actor.touchSubmitCalls.get())
             assertEquals(touchUpdate, actor.lastTouchUpdate.get())
             assertSame(startSessionRequest, actor.lastStartSessionRequest.get())
@@ -1058,10 +1070,15 @@ class StreamingSessionRuntimeTest {
             )
             assertEquals(
                 DirectDisplayInputSubmitResult.NOT_READY,
+                handle.sendDirectDisplayScroll(scrollUpdate),
+            )
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
                 handle.sendDirectDisplayTouch(touchUpdate),
             )
             assertEquals(0, replacementActor.hostInfoRequestCalls.get())
             assertEquals(0, replacementActor.keySubmitCalls.get())
+            assertEquals(0, replacementActor.scrollSubmitCalls.get())
             assertEquals(0, replacementActor.touchSubmitCalls.get())
             assertEquals(3L, replacement.sendGetHostInfoRequest())
             replacement.close()
@@ -2055,6 +2072,7 @@ class StreamingSessionRuntimeTest {
         val requestIdrCalls = AtomicInteger()
         val confirmVideoRecoveryCalls = AtomicInteger()
         val keySubmitCalls = AtomicInteger()
+        val scrollSubmitCalls = AtomicInteger()
         val touchSubmitCalls = AtomicInteger()
         val pingResponseCalls = AtomicInteger()
         val finishCalls = AtomicInteger()
@@ -2064,10 +2082,13 @@ class StreamingSessionRuntimeTest {
         val lastReplacementReadyRequest = AtomicReference<SessionReadyRequest?>()
         val lastConfirmedRecoveryFrameId = AtomicLong()
         val lastKeyUpdate = AtomicReference<DirectDisplayKeyUpdate?>()
+        val lastScrollUpdate = AtomicReference<DirectDisplayScrollUpdate?>()
         val lastTouchUpdate = AtomicReference<DirectDisplayTouchUpdate?>()
         val lastPingToken = AtomicReference<ByteArray?>()
         val requestResult = AtomicReference<Long?>(3L)
         val keySubmitResult =
+            AtomicReference(DirectDisplayInputSubmitResult.ACCEPTED)
+        val scrollSubmitResult =
             AtomicReference(DirectDisplayInputSubmitResult.ACCEPTED)
         val touchSubmitResult =
             AtomicReference(DirectDisplayInputSubmitResult.ACCEPTED)
@@ -2144,6 +2165,12 @@ class StreamingSessionRuntimeTest {
             keySubmitCalls.incrementAndGet()
             lastKeyUpdate.set(update)
             return keySubmitResult.get()
+        }
+
+        override fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult {
+            scrollSubmitCalls.incrementAndGet()
+            lastScrollUpdate.set(update)
+            return scrollSubmitResult.get()
         }
 
         override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult {

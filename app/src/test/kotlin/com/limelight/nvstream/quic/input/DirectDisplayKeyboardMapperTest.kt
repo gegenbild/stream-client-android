@@ -91,6 +91,25 @@ class DirectDisplayKeyboardMapperTest {
         )
     }
 
+    /** Verifies Android's reserved Super keys retain their physical side and modifier state. */
+    @Test
+    fun superKeysMapToGuiModifierEdges() {
+        val mapper = DirectDisplayKeyboardMapper()
+
+        assertEquals(
+            DirectDisplayKeyUpdate(0x0007, 0x00e3, true, 0x08),
+            update(mapper.map(keyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_META_LEFT, 125))),
+        )
+        assertEquals(
+            DirectDisplayKeyUpdate(0x0007, 0x00e3, false, 0),
+            update(mapper.map(keyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_META_LEFT, 125))),
+        )
+        assertEquals(
+            DirectDisplayKeyUpdate(0x0007, 0x00e7, true, 0x80),
+            update(mapper.map(keyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_META_RIGHT, 126))),
+        )
+    }
+
     /** Verifies modifier edges cannot carry a contradictory boot-keyboard snapshot. */
     @Test
     fun keyUpdateRejectsContradictoryModifierState() {

@@ -20,6 +20,11 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/action_keyboard_accessibility"
+        android:title="@string/paired_quic_hosts_keyboard_accessibility"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/action_stream_settings"
         android:icon="@drawable/ic_settings_24"
         android:title="@string/paired_quic_hosts_settings"

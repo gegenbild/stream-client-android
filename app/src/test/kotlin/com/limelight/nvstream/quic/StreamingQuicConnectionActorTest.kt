@@ -3,6 +3,7 @@ package com.limelight.nvstream.quic
 import com.limelight.nvstream.quic.input.DirectDisplayInputCodec
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
@@ -734,6 +735,58 @@ class StreamingQuicConnectionActorTest {
         }
     }
 
+    /**
+     * Verifies every additive wheel delta retains order in the shared reliable input sequence.
+     */
+    @Test
+    fun directPointerScrollPreservesEveryOrderedDelta() {
+        val fixture =
+            Fixture(
+                clientCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
+                hostCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
+            )
+        val updates =
+            (0 until 256).map { index ->
+                DirectDisplayScrollUpdate(
+                    vertical = if (index % 2 == 0) index + 1 else -(index + 1),
+                    horizontal = if (index % 3 == 0) 120 else 0,
+                )
+            }
+        try {
+            fixture.becomeDirectStreaming()
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.DOWN),
+                ),
+            )
+            for (update in updates) {
+                assertEquals(
+                    DirectDisplayInputSubmitResult.ACCEPTED,
+                    fixture.actor.sendDirectDisplayScroll(update),
+                )
+            }
+
+            assertEquals(listOf(1L), fixture.inputCodec.calls.map { it.inputSequence })
+            assertEquals((2L..257L).toList(), fixture.inputCodec.scrollCalls.map { it.inputSequence })
+            assertEquals(updates, fixture.inputCodec.scrollCalls.map { it.update })
+            assertEquals(257, fixture.transport.reliableInputFrames.size)
+            assertTrue(
+                fixture.inputCodec.encodedReferences.all { encoded ->
+                    encoded.all { it == 0.toByte() }
+                },
+            )
+            assertTrue(
+                fixture.transport.reliableInputReferences.all { encoded ->
+                    encoded.all { it == 0.toByte() }
+                },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
     /** Verifies an unnegotiated Host never receives or encodes physical-keyboard input. */
     @Test
     fun directPhysicalKeyboardRequiresNegotiatedCapability() {
@@ -747,7 +800,14 @@ class StreamingQuicConnectionActorTest {
                     DirectDisplayKeyUpdate(0x0007, 0x0004, true, 0),
                 ),
             )
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                fixture.actor.sendDirectDisplayScroll(
+                    DirectDisplayScrollUpdate(120, 0),
+                ),
+            )
             assertTrue(fixture.inputCodec.keyCalls.isEmpty())
+            assertTrue(fixture.inputCodec.scrollCalls.isEmpty())
             assertTrue(fixture.transport.reliableInputFrames.isEmpty())
             assertNull(fixture.failed.get())
         } finally {
@@ -4599,8 +4659,14 @@ class StreamingQuicConnectionActorTest {
             val update: DirectDisplayKeyUpdate,
         )
 
+        data class ScrollCall(
+            val inputSequence: Long,
+            val update: DirectDisplayScrollUpdate,
+        )
+
         val calls = CopyOnWriteArrayList<Call>()
         val keyCalls = CopyOnWriteArrayList<KeyCall>()
+        val scrollCalls = CopyOnWriteArrayList<ScrollCall>()
         val encodedReferences = CopyOnWriteArrayList<ByteArray>()
 
         override fun encodeReliableKeyEdge(
@@ -4609,6 +4675,14 @@ class StreamingQuicConnectionActorTest {
         ): ByteArray {
             keyCalls.add(KeyCall(inputSequence, update))
             return ByteArray(62) { 0x49 }.also(encodedReferences::add)
+        }
+
+        override fun encodeReliablePointerScroll(
+            inputSequence: Long,
+            update: DirectDisplayScrollUpdate,
+        ): ByteArray {
+            scrollCalls.add(ScrollCall(inputSequence, update))
+            return ByteArray(58) { 0x38 }.also(encodedReferences::add)
         }
 
         override fun encodeReliableTouchEdge(

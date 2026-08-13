@@ -2,6 +2,7 @@ package com.limelight.nvstream.quic
 
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveLimits
 import com.limelight.nvstream.quic.transport.VideoReceiveLimits
@@ -677,6 +678,14 @@ interface StreamingSessionHandle : Closeable {
     fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult
 
     /**
+     * Submit one reliable additive pointer-scroll update to the authenticated input sender.
+     *
+     * @param update Immutable signed high-resolution wheel deltas.
+     * @return Exact input-sender disposition.
+     */
+    fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult
+
+    /**
      * Submit one canonical touch update to the authenticated direct-display input sender.
      *
      * <p>This method is non-blocking. Reliable lifecycle edges are either retained or fail the
@@ -820,6 +829,14 @@ internal interface StreamingSessionActor : Closeable {
      * @return Exact actor disposition.
      */
     fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult
+
+    /**
+     * Submit one canonical direct-display pointer-scroll update.
+     *
+     * @param update Immutable signed high-resolution wheel deltas.
+     * @return Exact actor disposition.
+     */
+    fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult
 
     /**
      * Submit one canonical direct-display touch update.
@@ -1019,6 +1036,9 @@ internal class StreamingSessionRuntime(
 
         override fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult =
             sendDirectDisplayKeyFromHandle(session, update)
+
+        override fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult =
+            sendDirectDisplayScrollFromHandle(session, update)
 
         override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
             sendDirectDisplayTouchFromHandle(session, update)
@@ -2201,6 +2221,30 @@ internal class StreamingSessionRuntime(
                 }
             } ?: return DirectDisplayInputSubmitResult.NOT_READY
         return actor.sendDirectDisplayKey(update)
+    }
+
+    /**
+     * Route one pointer-scroll update only through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @param update Immutable signed high-resolution wheel deltas.
+     * @return Exact actor disposition or NOT_READY for a stale handle.
+     */
+    private fun sendDirectDisplayScrollFromHandle(
+        session: Session,
+        update: DirectDisplayScrollUpdate,
+    ): DirectDisplayInputSubmitResult {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return DirectDisplayInputSubmitResult.NOT_READY
+        return actor.sendDirectDisplayScroll(update)
     }
 
     /**

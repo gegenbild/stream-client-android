@@ -1,6 +1,7 @@
 package com.limelight
 
 import android.Manifest
+import android.content.ComponentName
 import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
@@ -39,6 +40,24 @@ class ProductManifestBoundaryTest {
 
         assertEquals(emptySet<String>(), declaredComponents.intersect(LEGACY_COMPONENTS))
         assertTrue(declaredComponents.containsAll(REQUIRED_PRODUCT_COMPONENTS))
+    }
+
+    /** The optional key filter is discoverable only through Android's signature bind permission. */
+    @Test
+    fun accessibilityKeyboardServiceHasSystemOnlyBinding() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val info =
+            context.packageManager.getServiceInfo(
+                ComponentName(context, KeyboardAccessibilityService::class.java),
+                PackageManager.GET_META_DATA,
+            )
+
+        assertTrue(info.exported)
+        assertEquals(Manifest.permission.BIND_ACCESSIBILITY_SERVICE, info.permission)
+        assertEquals(
+            R.xml.keyboard_accessibility_service,
+            info.metaData.getInt("android.accessibilityservice"),
+        )
     }
 
     /** The installed product requests only transport, capture, microphone, and platform guard permissions. */
@@ -82,7 +101,6 @@ class ProductManifestBoundaryTest {
                 "com.limelight.discovery.DiscoveryService",
                 "com.limelight.computers.ComputerManagerService",
                 "com.limelight.binding.input.driver.UsbDriverService",
-                "com.limelight.KeyboardAccessibilityService",
                 HelpActivity::class.java.name,
                 DebugInfoActivity::class.java.name,
                 "androidx.core.content.FileProvider",
@@ -96,6 +114,7 @@ class ProductManifestBoundaryTest {
                 SecurePairingCaptureActivity::class.java.name,
                 DirectDisplayStreamActivity::class.java.name,
                 "com.limelight.preferences.StreamSettings",
+                KeyboardAccessibilityService::class.java.name,
             )
 
         const val DYNAMIC_RECEIVER_PERMISSION_SUFFIX =

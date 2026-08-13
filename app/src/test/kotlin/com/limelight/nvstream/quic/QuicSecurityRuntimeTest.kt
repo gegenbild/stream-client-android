@@ -3,6 +3,7 @@ package com.limelight.nvstream.quic
 import com.limelight.BuildConfig
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -556,6 +557,9 @@ class QuicSecurityRuntimeTest {
                     override fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult =
                         DirectDisplayInputSubmitResult.NOT_READY
 
+                    override fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult =
+                        DirectDisplayInputSubmitResult.NOT_READY
+
                     override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
                         DirectDisplayInputSubmitResult.NOT_READY
 
@@ -608,7 +612,8 @@ class QuicSecurityRuntimeTest {
                 StreamingAdmissionResponse.CAPABILITY_REALTIME_INPUT_DATAGRAM or
                     StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM or
                     StreamingAdmissionResponse.CAPABILITY_MIC_DATAGRAM or
-                    StreamingAdmissionResponse.CAPABILITY_PHYSICAL_KEYBOARD,
+                    StreamingAdmissionResponse.CAPABILITY_PHYSICAL_KEYBOARD or
+                    StreamingAdmissionResponse.CAPABILITY_POINTER_SCROLL,
                 capturedCapabilities,
             )
             assertEquals("Artemis/${BuildConfig.VERSION_NAME}", capturedSoftwareVersion)

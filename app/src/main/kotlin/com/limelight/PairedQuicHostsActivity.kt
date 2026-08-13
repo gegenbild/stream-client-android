@@ -6,6 +6,7 @@ import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.provider.Settings
 import android.view.View
 import android.view.WindowManager
 import androidx.activity.result.contract.ActivityResultContracts
@@ -213,6 +214,11 @@ class PairedQuicHostsActivity : AppCompatActivity() {
 
                 R.id.action_paste_invitation -> {
                     showPasteInvitationDialog()
+                    true
+                }
+
+                R.id.action_keyboard_accessibility -> {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                     true
                 }
 

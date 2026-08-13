@@ -26,6 +26,7 @@ import com.limelight.nvstream.quic.audio.DirectDisplayAudioStartResult
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementCommitResult
@@ -3469,6 +3470,21 @@ internal class DirectDisplayStreamController(
         }
     }
 
+    /** Snapshot the exact active input handle without extending controller-lock ownership. */
+    private fun activeInputHandle(): StreamingSessionHandle? =
+        synchronized(lock) {
+            if (!closed &&
+                (
+                    currentModel.state == DirectDisplayStreamState.WAITING_FOR_VIDEO ||
+                        currentModel.state == DirectDisplayStreamState.STREAMING
+                )
+            ) {
+                handle
+            } else {
+                null
+            }
+        }
+
     /**
      * Submit one physical-keyboard edge only to the exact active direct-display session.
      *
@@ -3477,20 +3493,28 @@ internal class DirectDisplayStreamController(
      */
     fun submitKeyUpdate(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult {
         val currentHandle =
-            synchronized(lock) {
-                if (!closed &&
-                    (
-                        currentModel.state == DirectDisplayStreamState.WAITING_FOR_VIDEO ||
-                            currentModel.state == DirectDisplayStreamState.STREAMING
-                    )
-                ) {
-                    handle
-                } else {
-                    null
-                }
-            } ?: return DirectDisplayInputSubmitResult.NOT_READY
+            activeInputHandle() ?: return DirectDisplayInputSubmitResult.NOT_READY
         return try {
             currentHandle.sendDirectDisplayKey(update)
+        } catch (failure: Throwable) {
+            if (failure is VirtualMachineError || failure is ThreadDeath) {
+                throw failure
+            }
+            DirectDisplayInputSubmitResult.FAILED
+        }
+    }
+
+    /**
+     * Submit one additive pointer-scroll update only to the exact active direct-display session.
+     *
+     * @param update Immutable signed high-resolution wheel deltas.
+     * @return Exact actor disposition, or NOT_READY outside the active direct session.
+     */
+    fun submitScrollUpdate(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult {
+        val currentHandle =
+            activeInputHandle() ?: return DirectDisplayInputSubmitResult.NOT_READY
+        return try {
+            currentHandle.sendDirectDisplayScroll(update)
         } catch (failure: Throwable) {
             if (failure is VirtualMachineError || failure is ThreadDeath) {
                 throw failure
@@ -3511,18 +3535,7 @@ internal class DirectDisplayStreamController(
      */
     fun submitTouchUpdate(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult {
         val currentHandle =
-            synchronized(lock) {
-                if (!closed &&
-                    (
-                        currentModel.state == DirectDisplayStreamState.WAITING_FOR_VIDEO ||
-                            currentModel.state == DirectDisplayStreamState.STREAMING
-                    )
-                ) {
-                    handle
-                } else {
-                    null
-                }
-            } ?: return DirectDisplayInputSubmitResult.NOT_READY
+            activeInputHandle() ?: return DirectDisplayInputSubmitResult.NOT_READY
         return try {
             currentHandle.sendDirectDisplayTouch(update)
         } catch (failure: Throwable) {

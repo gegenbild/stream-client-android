@@ -95,8 +95,8 @@ constexpr std::size_t MAX_RETIRED_MEDIA_GENERATIONS =
     8; ///< Bounded stale-DATAGRAM wire-ID retirement fence.
 constexpr std::size_t MIN_RELIABLE_INPUT_FRAME_BYTES =
     MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
-    MOONLIGHT_PROTOCOL_V1_KEY_EDGE_PAYLOAD_SIZE; ///< Exact preface-free
-                                                 ///< KEY_EDGE notification.
+    MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_PAYLOAD_SIZE; ///< Exact preface-free
+                                                        ///< POINTER_SCROLL notification.
 constexpr std::size_t MAX_RELIABLE_INPUT_FRAME_BYTES =
     MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
     MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE; ///< Exact preface-free
@@ -137,7 +137,7 @@ constexpr QUIC_REGISTRATION_CONFIG REGISTRATION_CONFIG{
 
 static_assert(sizeof(REGULAR_EXPORTER_LABEL) == 33);
 static_assert(sizeof(PINNED_MSQUIC_GIT_HASH) == 41);
-static_assert(MIN_RELIABLE_INPUT_FRAME_BYTES == 62);
+static_assert(MIN_RELIABLE_INPUT_FRAME_BYTES == 58);
 static_assert(MAX_RELIABLE_INPUT_FRAME_BYTES == 72);
 static_assert(MAX_INPUT_DATAGRAM_BYTES == 40);
 
@@ -633,6 +633,15 @@ bool valid_reliable_input_frame(std::span<const std::uint8_t> frame) noexcept {
     MoonlightProtocolV1KeyEdge edge{};
     return MoonlightProtocolV1DecodeKeyEdgePayload(
                payload, envelope.payload_length, &edge) ==
+           MOONLIGHT_PROTOCOL_RESULT_OK;
+  }
+  if (
+      envelope.payload_length ==
+      MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_PAYLOAD_SIZE
+  ) {
+    MoonlightProtocolV1PointerScroll scroll{};
+    return MoonlightProtocolV1DecodePointerScrollPayload(
+               payload, envelope.payload_length, &scroll) ==
            MOONLIGHT_PROTOCOL_RESULT_OK;
   }
   if (envelope.payload_length == MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE) {

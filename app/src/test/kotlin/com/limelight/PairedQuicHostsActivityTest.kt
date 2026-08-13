@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Looper
+import android.provider.Settings
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -864,6 +865,38 @@ class PairedQuicHostsActivityTest {
             assertEquals(
                 StreamSettings::class.java.name,
                 shadowOf(activity).nextStartedActivity.component?.className,
+            )
+        } finally {
+            controller.pause().stop().destroy()
+            val application =
+                ApplicationProvider.getApplicationContext<ArtemisApplication>()
+            application.quicSecurityRuntime.close()
+        }
+    }
+
+    /** Verifies users can reach Android's opt-in physical-shortcut service controls. */
+    @Test
+    fun launcherOpensAccessibilitySettings() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller =
+            Robolectric
+                .buildActivity(
+                    PairedQuicHostsActivity::class.java,
+                    PairedQuicHostsActivity.createIntent(context),
+                ).create()
+                .start()
+                .resume()
+        try {
+            val activity = controller.get()
+            assertTrue(
+                activity
+                    .findViewById<MaterialToolbar>(R.id.paired_quic_hosts_toolbar)
+                    .menu
+                    .performIdentifierAction(R.id.action_keyboard_accessibility, 0),
+            )
+            assertEquals(
+                Settings.ACTION_ACCESSIBILITY_SETTINGS,
+                shadowOf(activity).nextStartedActivity.action,
             )
         } finally {
             controller.pause().stop().destroy()

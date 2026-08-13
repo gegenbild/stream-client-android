@@ -5,6 +5,7 @@ import com.limelight.nvstream.jni.ProtocolV1Bridge
 import com.limelight.nvstream.quic.input.DirectDisplayInputCodec
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.input.NativeDirectDisplayInputCodec
@@ -2299,6 +2300,60 @@ internal class StreamingQuicConnectionActor
                     val encoded =
                         try {
                             inputCodec.encodeReliableKeyEdge(sequence, update)
+                        } catch (_: IllegalArgumentException) {
+                            fatalFailure = true
+                            return@synchronized DirectDisplayInputSubmitResult.FAILED
+                        } catch (_: IllegalStateException) {
+                            fatalFailure = true
+                            return@synchronized DirectDisplayInputSubmitResult.FAILED
+                        }
+                    try {
+                        if (transport.sendDirectInputReliable(encoded)) {
+                            nextInputSequence = incrementInputSequence(sequence)
+                            DirectDisplayInputSubmitResult.ACCEPTED
+                        } else {
+                            fatalFailure = true
+                            DirectDisplayInputSubmitResult.FAILED
+                        }
+                    } finally {
+                        Arrays.fill(encoded, 0.toByte())
+                    }
+                }
+            if (fatalFailure) {
+                requestClose(RESOURCE_LIMIT_CODE)
+            }
+            return result
+        }
+
+        /**
+         * Submit one additive pointer-scroll update through the exact active input sender.
+         *
+         * <p>Scroll updates are reliable and never coalesced. Any native rejection fails the
+         * connection closed so an accepted wheel delta cannot be silently lost.
+         *
+         * @param update Immutable signed high-resolution wheel deltas.
+         * @return Exact transport disposition.
+         */
+        fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult {
+            var fatalFailure = false
+            val result =
+                synchronized(terminalPublicationLock) {
+                    if (terminalClaim != TerminalClaim.NONE ||
+                        closeRequested.get() ||
+                        state != State.READY ||
+                        directSessionState != DirectSessionState.STREAMING ||
+                        replacementState == ReplacementState.COMMIT_PENDING ||
+                        !directInputSenderReady ||
+                        !isCapabilityNegotiated(
+                            StreamingAdmissionResponse.CAPABILITY_POINTER_SCROLL,
+                        )
+                    ) {
+                        return@synchronized DirectDisplayInputSubmitResult.NOT_READY
+                    }
+                    val sequence = nextInputSequence
+                    val encoded =
+                        try {
+                            inputCodec.encodeReliablePointerScroll(sequence, update)
                         } catch (_: IllegalArgumentException) {
                             fatalFailure = true
                             return@synchronized DirectDisplayInputSubmitResult.FAILED

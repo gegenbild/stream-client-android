@@ -18,6 +18,7 @@ import com.limelight.nvstream.quic.StreamingSessionStartResult
 import com.limelight.nvstream.quic.StreamingSessionState
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -911,6 +912,9 @@ class PairedQuicHostsControllerTest {
         override fun confirmVideoRecovery(frameId: Long): Boolean = false
 
         override fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult =
+            DirectDisplayInputSubmitResult.NOT_READY
+
+        override fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult =
             DirectDisplayInputSubmitResult.NOT_READY
 
         override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =

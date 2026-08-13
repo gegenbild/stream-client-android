@@ -197,6 +197,36 @@ public final class ProtocolV1BridgeInstrumentedTest {
     }
 
     /**
+     * Verifies strict shared-codec bytes and Java-to-wire range checks for pointer scroll.
+     */
+    @Test
+    public void directPointerScrollEncodingIsCanonical() {
+        byte[] body = ByteBuffer.allocate(4)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putShort((short) -120)
+                .putShort((short) 240)
+                .array();
+        byte[] payload = concatenate(
+                concatenate(
+                        tlv(1, scalarInt(0x01020304)),
+                        tlv(2, scalarShort(0x0105))),
+                tlv(3, body));
+        assertArrayEquals(
+                controlFrame(0x0400, 0x0004, 0, 0, payload),
+                ProtocolV1Bridge.encodeDirectInputPointerScroll(
+                        0x01020304L,
+                        -120,
+                        240));
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputPointerScroll(0, 1, 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputPointerScroll(1, 0x8000, 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputPointerScroll(1, 0, 0));
+    }
+
+    /**
      * Verifies strict shared-codec bytes and Java-to-wire range checks for direct touch input.
      */
     @Test

@@ -20,6 +20,28 @@ enum class DirectDisplayInputSubmitResult {
 }
 
 /**
+ * One additive high-resolution pointer-scroll update in canonical wheel units.
+ *
+ * <p>One wheel detent is 120 units. At least one signed 16-bit axis must be nonzero.
+ */
+data class DirectDisplayScrollUpdate(
+    val vertical: Int,
+    val horizontal: Int,
+) {
+    init {
+        require(vertical in Short.MIN_VALUE..Short.MAX_VALUE) {
+            "vertical must fit a signed 16-bit integer"
+        }
+        require(horizontal in Short.MIN_VALUE..Short.MAX_VALUE) {
+            "horizontal must fit a signed 16-bit integer"
+        }
+        require(vertical != 0 || horizontal != 0) {
+            "a pointer-scroll update must move at least one axis"
+        }
+    }
+}
+
+/**
  * Canonical wire-codec boundary for direct-display input.
  *
  * <p>The connection actor owns the shared input sequence. Implementations return a newly owned
@@ -36,6 +58,18 @@ internal interface DirectDisplayInputCodec {
     fun encodeReliableKeyEdge(
         inputSequence: Long,
         update: DirectDisplayKeyUpdate,
+    ): ByteArray
+
+    /**
+     * Encode one reliable additive high-resolution pointer-scroll update.
+     *
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param update Immutable signed wheel deltas.
+     * @return Complete preface-free INPUT_RELIABLE notification.
+     */
+    fun encodeReliablePointerScroll(
+        inputSequence: Long,
+        update: DirectDisplayScrollUpdate,
     ): ByteArray
 
     /**
@@ -79,6 +113,16 @@ internal object NativeDirectDisplayInputCodec : DirectDisplayInputCodec {
             update.usage,
             update.pressed,
             update.modifiers,
+        )
+
+    override fun encodeReliablePointerScroll(
+        inputSequence: Long,
+        update: DirectDisplayScrollUpdate,
+    ): ByteArray =
+        ProtocolV1Bridge.encodeDirectInputPointerScroll(
+            inputSequence,
+            update.vertical,
+            update.horizontal,
         )
 
     override fun encodeReliableTouchEdge(

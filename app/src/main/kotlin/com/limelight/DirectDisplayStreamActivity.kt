@@ -29,6 +29,7 @@ import com.limelight.nvstream.quic.audio.DirectDisplayAudioListener
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioRenderer
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyboardMapper
+import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayKeyMappingResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchBatch
 import com.limelight.nvstream.quic.input.DirectDisplayTouchMapper
@@ -45,6 +46,7 @@ import com.limelight.preferences.DirectDisplaySettings
 import com.limelight.ui.StreamView
 import java.io.Closeable
 import java.util.Arrays
+import kotlin.math.roundToInt
 
 /**
  * Exact media preferences prepared for one Direct Display Activity instance.
@@ -84,7 +86,8 @@ internal fun DirectDisplaySettings.toDirectDisplayMediaPreferences(): DirectDisp
  */
 class DirectDisplayStreamActivity :
     AppCompatActivity(),
-    InputManager.InputDeviceListener {
+    InputManager.InputDeviceListener,
+    DirectDisplayKeyboardAccessibilityBridge.Receiver {
     private val timeoutHandler = Handler(Looper.getMainLooper())
     private val timeoutScheduler =
         DirectDisplayStreamTimeoutScheduler { delayMillis, action ->
@@ -167,6 +170,7 @@ class DirectDisplayStreamActivity :
         videoSurface.holder.addCallback(surfaceCallback)
         inputManager = getSystemService(InputManager::class.java)
         videoSurface.setOnTouchListener(::onVideoSurfaceTouch)
+        videoSurface.setOnGenericMotionListener(::onVideoSurfaceGenericMotion)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             videoSurface.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
         }
@@ -245,6 +249,7 @@ class DirectDisplayStreamActivity :
             inputManager?.registerInputDeviceListener(this, timeoutHandler)
             inputDeviceListenerRegistered = inputManager != null
         }
+        DirectDisplayKeyboardAccessibilityBridge.attach(this)
         activityStarted = true
         startStreamIfReady()
     }
@@ -275,6 +280,7 @@ class DirectDisplayStreamActivity :
      * Synchronously release the exact Host reservation before leaving the foreground.
      */
     override fun onStop() {
+        DirectDisplayKeyboardAccessibilityBridge.detach(this)
         activityStarted = false
         stopActiveStream()
         unregisterInputDeviceListener()
@@ -584,6 +590,42 @@ class DirectDisplayStreamActivity :
     }
 
     /**
+     * Consume pointer-wheel motion on the video Surface and preserve every batched delta in order.
+     */
+    private fun onVideoSurfaceGenericMotion(
+        sourceView: View,
+        event: MotionEvent,
+    ): Boolean {
+        if (event.actionMasked != MotionEvent.ACTION_SCROLL ||
+            !event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)
+        ) {
+            return false
+        }
+        for (historyIndex in 0 until event.historySize) {
+            submitScrollAxes(
+                event.getHistoricalAxisValue(MotionEvent.AXIS_VSCROLL, historyIndex),
+                event.getHistoricalAxisValue(MotionEvent.AXIS_HSCROLL, historyIndex),
+            )
+        }
+        submitScrollAxes(
+            event.getAxisValue(MotionEvent.AXIS_VSCROLL),
+            event.getAxisValue(MotionEvent.AXIS_HSCROLL),
+        )
+        sourceView.requestUnbufferedDispatch(event)
+        return true
+    }
+
+    /** Convert and submit one Android pointer-wheel sample without coalescing it. */
+    private fun submitScrollAxes(
+        verticalAxis: Float,
+        horizontalAxis: Float,
+    ) {
+        val update =
+            directDisplayScrollUpdate(verticalAxis, horizontalAxis) ?: return
+        controller?.submitScrollUpdate(update)
+    }
+
+    /**
      * Submit an ordered mapper batch without turning coalescible MOVE loss into stream failure.
      *
      * @param batch Immutable touch updates from one Android event.
@@ -609,7 +651,7 @@ class DirectDisplayStreamActivity :
     }
 
     /**
-     * Route one physical-keyboard event to the active Direct Display Stream.
+     * Route a normally dispatched physical-keyboard event to the active Direct Display Stream.
      *
      * <p>Unsupported and non-alphabetic-device keys retain normal Android behavior. Supported
      * physical keys are consumed even while input is not ready so a streamed key cannot also
@@ -618,15 +660,28 @@ class DirectDisplayStreamActivity :
      * @param event Android physical-keyboard event.
      * @return Whether this Activity or Android consumed the event.
      */
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        routePhysicalKeyboardEvent(event) || super.dispatchKeyEvent(event)
+
+    /**
+     * Own a key intercepted by the optional accessibility service through the same mapper.
+     *
+     * Returning false lets Android continue normal delivery, including this Activity's
+     * [dispatchKeyEvent] fallback. Returning true prevents a second local or streamed action.
+     */
+    override fun onAccessibilityKeyEvent(event: KeyEvent): Boolean =
+        routePhysicalKeyboardEvent(event)
+
+    /** Map and submit one physical key without creating a second accessibility-specific path. */
+    private fun routePhysicalKeyboardEvent(event: KeyEvent): Boolean {
         val device = event.device ?: inputManager?.getInputDevice(event.deviceId)
         if (device?.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC ||
             overlayView.visibility == View.VISIBLE
         ) {
-            return super.dispatchKeyEvent(event)
+            return false
         }
         return when (val mapping = keyboardMapper.map(event)) {
-            DirectDisplayKeyMappingResult.Unsupported -> super.dispatchKeyEvent(event)
+            DirectDisplayKeyMappingResult.Unsupported -> false
             DirectDisplayKeyMappingResult.Consumed -> true
             is DirectDisplayKeyMappingResult.Update -> {
                 if (controller?.submitKeyUpdate(mapping.value) !=
@@ -1214,6 +1269,36 @@ class DirectDisplayStreamActivity :
         }
     }
 }
+
+/**
+ * Convert Android pointer-wheel axes to protocol high-resolution units.
+ *
+ * <p>Android reports one conventional detent as one axis unit; protocol-v1 uses 120 units.
+ * Direction is preserved unchanged on both axes.
+ */
+internal fun directDisplayScrollUpdate(
+    verticalAxis: Float,
+    horizontalAxis: Float,
+): DirectDisplayScrollUpdate? {
+    if (!verticalAxis.isFinite() || !horizontalAxis.isFinite()) {
+        return null
+    }
+    val vertical =
+        (verticalAxis.toDouble() * WHEEL_UNITS_PER_DETENT)
+            .roundToInt()
+            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+    val horizontal =
+        (horizontalAxis.toDouble() * WHEEL_UNITS_PER_DETENT)
+            .roundToInt()
+            .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+    return if (vertical == 0 && horizontal == 0) {
+        null
+    } else {
+        DirectDisplayScrollUpdate(vertical, horizontal)
+    }
+}
+
+private const val WHEEL_UNITS_PER_DETENT = 120.0
 
 /**
  * Explicit result of pressing system Back from the direct-display Activity.

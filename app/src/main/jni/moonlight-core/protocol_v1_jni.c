@@ -170,6 +170,13 @@
    MOONLIGHT_PROTOCOL_V1_KEY_EDGE_PAYLOAD_SIZE)
 
 /**
+ * @brief Exact complete preface-free reliable POINTER_SCROLL notification size.
+ */
+#define POINTER_SCROLL_NOTIFICATION_SIZE                                      \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_PAYLOAD_SIZE)
+
+/**
  * @brief Exact complete preface-free reliable TOUCH_EDGE notification size.
  */
 #define TOUCH_EDGE_NOTIFICATION_SIZE                                           \
@@ -1338,6 +1345,76 @@ cleanup:
   secure_clear(encoded, sizeof(encoded));
   secure_clear(&envelope, sizeof(envelope));
   secure_clear(&edge, sizeof(edge));
+  return output;
+}
+
+/**
+ * @brief Encode one canonical reliable direct-display POINTER_SCROLL notification.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param input_sequence Nonzero unsigned 32-bit shared input sequence.
+ * @param vertical Signed high-resolution vertical wheel units.
+ * @param horizontal Signed high-resolution horizontal wheel units.
+ * @return Complete preface-free notification, or null with an exception pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeDirectInputPointerScroll(
+    JNIEnv *env, jclass clazz, jlong input_sequence, jint vertical,
+    jint horizontal) {
+  MoonlightProtocolV1PointerScroll scroll;
+  MoonlightProtocolV1MessageEnvelope envelope;
+  uint8_t encoded[POINTER_SCROLL_NOTIFICATION_SIZE];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&scroll, 0, sizeof(scroll));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(encoded, 0, sizeof(encoded));
+
+  if (input_sequence <= 0 || (uint64_t)input_sequence > UINT32_MAX ||
+      vertical < (jint)INT16_MIN || vertical > (jint)INT16_MAX ||
+      horizontal < (jint)INT16_MIN || horizontal > (jint)INT16_MAX) {
+    throw_illegal_argument(
+        env, "POINTER_SCROLL numeric field is outside its wire range");
+    goto cleanup;
+  }
+
+  scroll.input_sequence = (uint32_t)input_sequence;
+  scroll.vertical = (int16_t)vertical;
+  scroll.horizontal = (int16_t)horizontal;
+  result = MoonlightProtocolV1EncodePointerScrollPayload(
+      &scroll, encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_PAYLOAD_SIZE, &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "POINTER_SCROLL payload", result);
+    goto cleanup;
+  }
+  if (payload_size != MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_PAYLOAD_SIZE) {
+    throw_illegal_state(
+        env, "POINTER_SCROLL encoder returned a noncanonical size");
+    goto cleanup;
+  }
+
+  envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_INPUT_RELIABLE;
+  envelope.flags = MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_NOTIFICATION;
+  envelope.payload_length = (uint32_t)payload_size;
+  envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
+  envelope.correlation_id = 0;
+  result = MoonlightProtocolV1EncodeMessageEnvelope(
+      &envelope, MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_PAYLOAD_MAX, encoded,
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "POINTER_SCROLL notification envelope", result);
+    goto cleanup;
+  }
+  output = create_byte_array(env, encoded, sizeof(encoded));
+
+cleanup:
+  secure_clear(encoded, sizeof(encoded));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(&scroll, sizeof(scroll));
   return output;
 }
 

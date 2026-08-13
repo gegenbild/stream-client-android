@@ -1591,14 +1591,14 @@ class NativeQuicTransportTest {
     }
 
     /**
-     * Verifies exact touch records are copied for native ownership, cleared after the synchronous
-     * call, and rejected at both adjacent size boundaries.
+     * Verifies exact reliable input records are copied for native ownership, cleared after each
+     * synchronous call, and rejected at every adjacent size boundary.
      */
     @Test
     fun directInputSendsRequireExactCanonicalSizesAndClearCopies() {
         val bindings = FakeNativeQuicBindings()
         val transport = NativeQuicTransport({}, bindings)
-        val reliable = patternedBytes(72, 1)
+        val reliable = patternedBytes(58, 1)
         val move = patternedBytes(40, 11)
         try {
             assertFalse(transport.sendDirectInputReliable(reliable))
@@ -1607,17 +1607,20 @@ class NativeQuicTransportTest {
             assertTrue(transport.promote())
             assertTrue(transport.configureDirectInputSender(DirectInputSendConfig(7, true)))
 
-            assertTrue(transport.sendDirectInputReliable(reliable))
-            assertArrayEquals(ByteArray(72), bindings.lastReliableInputReference)
-            assertArrayEquals(patternedBytes(72, 1), reliable)
+            for (size in listOf(58, 62, 72)) {
+                val frame = patternedBytes(size, size)
+                assertTrue(transport.sendDirectInputReliable(frame))
+                assertArrayEquals(ByteArray(size), bindings.lastReliableInputReference)
+                assertArrayEquals(patternedBytes(size, size), frame)
+            }
             assertTrue(transport.sendDirectInputDatagram(move))
             assertArrayEquals(ByteArray(40), bindings.lastInputDatagramReference)
             assertArrayEquals(patternedBytes(40, 11), move)
 
-            for (invalidSize in listOf(71, 73)) {
+            for (invalidSize in listOf(57, 59, 61, 63, 71, 73)) {
                 try {
                     transport.sendDirectInputReliable(ByteArray(invalidSize))
-                    fail("noncanonical TOUCH_EDGE size should be rejected")
+                    fail("noncanonical reliable-input size should be rejected")
                 } catch (_: IllegalArgumentException) {
                     // Expected before copying or entering native code.
                 }
