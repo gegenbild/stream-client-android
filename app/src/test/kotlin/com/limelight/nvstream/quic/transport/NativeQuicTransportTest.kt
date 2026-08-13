@@ -1607,12 +1607,16 @@ class NativeQuicTransportTest {
             assertTrue(transport.promote())
             assertTrue(transport.configureDirectInputSender(DirectInputSendConfig(7, true)))
 
-            for (size in listOf(58, 62, 72)) {
+            for (size in listOf(58, 60, 62, 72)) {
                 val frame = patternedBytes(size, size)
                 assertTrue(transport.sendDirectInputReliable(frame))
                 assertArrayEquals(ByteArray(size), bindings.lastReliableInputReference)
                 assertArrayEquals(patternedBytes(size, size), frame)
             }
+            val pointerMove = patternedBytes(28, 7)
+            assertTrue(transport.sendDirectInputDatagram(pointerMove))
+            assertArrayEquals(ByteArray(28), bindings.lastInputDatagramReference)
+            assertArrayEquals(patternedBytes(28, 7), pointerMove)
             assertTrue(transport.sendDirectInputDatagram(move))
             assertArrayEquals(ByteArray(40), bindings.lastInputDatagramReference)
             assertArrayEquals(patternedBytes(40, 11), move)
@@ -1625,10 +1629,10 @@ class NativeQuicTransportTest {
                     // Expected before copying or entering native code.
                 }
             }
-            for (invalidSize in listOf(39, 41)) {
+            for (invalidSize in listOf(27, 29, 39, 41)) {
                 try {
                     transport.sendDirectInputDatagram(ByteArray(invalidSize))
-                    fail("noncanonical TOUCH_MOVE size should be rejected")
+                    fail("noncanonical input DATAGRAM size should be rejected")
                 } catch (_: IllegalArgumentException) {
                     // Expected before copying or entering native code.
                 }

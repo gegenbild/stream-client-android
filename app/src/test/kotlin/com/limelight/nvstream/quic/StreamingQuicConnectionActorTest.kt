@@ -3,7 +3,9 @@ package com.limelight.nvstream.quic
 import com.limelight.nvstream.quic.input.DirectDisplayInputCodec
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
-import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerButton
+import com.limelight.nvstream.quic.input.DirectDisplayPointerPosition
 import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
@@ -747,10 +749,8 @@ class StreamingQuicConnectionActorTest {
             )
         val updates =
             (0 until 256).map { index ->
-                DirectDisplayScrollUpdate(
-                    vertical = if (index % 2 == 0) index + 1 else -(index + 1),
-                    horizontal = if (index % 3 == 0) 120 else 0,
-                )
+                DirectDisplayPointerUpdate.Scroll(DirectDisplayPointerPosition(1000, 2000), vertical = if (index % 2 == 0) index + 1 else -(index + 1),
+                horizontal = if (index % 3 == 0) 120 else 0,)
             }
         try {
             fixture.becomeDirectStreaming()
@@ -763,7 +763,7 @@ class StreamingQuicConnectionActorTest {
             for (update in updates) {
                 assertEquals(
                     DirectDisplayInputSubmitResult.ACCEPTED,
-                    fixture.actor.sendDirectDisplayScroll(update),
+                    fixture.actor.sendDirectDisplayPointer(update),
                 )
             }
 
@@ -778,6 +778,96 @@ class StreamingQuicConnectionActorTest {
             )
             assertTrue(
                 fixture.transport.reliableInputReferences.all { encoded ->
+                    encoded.all { it == 0.toByte() }
+                },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /** Verifies absolute motion and positioned reliable edges share one loss-aware sequence. */
+    @Test
+    fun directAbsolutePointerUsesPositionedButtonsAndScroll() {
+        val fixture =
+            Fixture(
+                clientCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
+                hostCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
+            )
+        val firstPosition = DirectDisplayPointerPosition(1000, 2000)
+        val secondPosition = DirectDisplayPointerPosition(3000, 4000)
+        val buttonDown =
+            DirectDisplayPointerUpdate.Button(
+                firstPosition,
+                DirectDisplayPointerButton.LEFT,
+                true,
+            )
+        val scroll = DirectDisplayPointerUpdate.Scroll(firstPosition, 120, -30)
+        val buttonUp =
+            DirectDisplayPointerUpdate.Button(
+                secondPosition,
+                DirectDisplayPointerButton.LEFT,
+                false,
+            )
+        try {
+            val ready = fixture.becomeDirectStreaming()
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayPointer(
+                    DirectDisplayPointerUpdate.Move(firstPosition),
+                ),
+            )
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayPointer(buttonDown),
+            )
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayPointer(scroll),
+            )
+            fixture.transport.acceptInputDatagram.set(false)
+            assertEquals(
+                DirectDisplayInputSubmitResult.DROPPED,
+                fixture.actor.sendDirectDisplayPointer(
+                    DirectDisplayPointerUpdate.Move(secondPosition),
+                ),
+            )
+            fixture.transport.acceptInputDatagram.set(true)
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayPointer(
+                    DirectDisplayPointerUpdate.Move(secondPosition),
+                ),
+            )
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayPointer(buttonUp),
+            )
+
+            assertEquals(
+                listOf(1L, 4L, 4L),
+                fixture.inputCodec.pointerMoveCalls.map { it.inputSequence },
+            )
+            assertTrue(
+                fixture.inputCodec.pointerMoveCalls.all {
+                    it.sessionWireId == ready.sessionWireId
+                },
+            )
+            assertEquals(
+                listOf(2L, 5L),
+                fixture.inputCodec.pointerButtonCalls.map { it.inputSequence },
+            )
+            assertEquals(
+                listOf(buttonDown, buttonUp),
+                fixture.inputCodec.pointerButtonCalls.map { it.update },
+            )
+            assertEquals(listOf(3L), fixture.inputCodec.scrollCalls.map { it.inputSequence })
+            assertEquals(listOf(scroll), fixture.inputCodec.scrollCalls.map { it.update })
+            assertEquals(3, fixture.transport.inputDatagrams.size)
+            assertEquals(3, fixture.transport.reliableInputFrames.size)
+            assertTrue(
+                fixture.inputCodec.encodedReferences.all { encoded ->
                     encoded.all { it == 0.toByte() }
                 },
             )
@@ -802,9 +892,7 @@ class StreamingQuicConnectionActorTest {
             )
             assertEquals(
                 DirectDisplayInputSubmitResult.NOT_READY,
-                fixture.actor.sendDirectDisplayScroll(
-                    DirectDisplayScrollUpdate(120, 0),
-                ),
+                fixture.actor.sendDirectDisplayPointer(DirectDisplayPointerUpdate.Scroll(DirectDisplayPointerPosition(1000, 2000), 120, 0),),
             )
             assertTrue(fixture.inputCodec.keyCalls.isEmpty())
             assertTrue(fixture.inputCodec.scrollCalls.isEmpty())
@@ -4661,12 +4749,25 @@ class StreamingQuicConnectionActorTest {
 
         data class ScrollCall(
             val inputSequence: Long,
-            val update: DirectDisplayScrollUpdate,
+            val update: DirectDisplayPointerUpdate.Scroll,
+        )
+
+        data class PointerMoveCall(
+            val sessionWireId: Long,
+            val inputSequence: Long,
+            val position: DirectDisplayPointerPosition,
+        )
+
+        data class PointerButtonCall(
+            val inputSequence: Long,
+            val update: DirectDisplayPointerUpdate.Button,
         )
 
         val calls = CopyOnWriteArrayList<Call>()
         val keyCalls = CopyOnWriteArrayList<KeyCall>()
         val scrollCalls = CopyOnWriteArrayList<ScrollCall>()
+        val pointerMoveCalls = CopyOnWriteArrayList<PointerMoveCall>()
+        val pointerButtonCalls = CopyOnWriteArrayList<PointerButtonCall>()
         val encodedReferences = CopyOnWriteArrayList<ByteArray>()
 
         override fun encodeReliableKeyEdge(
@@ -4677,9 +4778,26 @@ class StreamingQuicConnectionActorTest {
             return ByteArray(62) { 0x49 }.also(encodedReferences::add)
         }
 
+        override fun encodePointerMoveDatagram(
+            sessionWireId: Long,
+            inputSequence: Long,
+            position: DirectDisplayPointerPosition,
+        ): ByteArray {
+            pointerMoveCalls.add(PointerMoveCall(sessionWireId, inputSequence, position))
+            return ByteArray(28) { 0x27 }.also(encodedReferences::add)
+        }
+
+        override fun encodeReliablePointerButton(
+            inputSequence: Long,
+            update: DirectDisplayPointerUpdate.Button,
+        ): ByteArray {
+            pointerButtonCalls.add(PointerButtonCall(inputSequence, update))
+            return ByteArray(61) { 0x42 }.also(encodedReferences::add)
+        }
+
         override fun encodeReliablePointerScroll(
             inputSequence: Long,
-            update: DirectDisplayScrollUpdate,
+            update: DirectDisplayPointerUpdate.Scroll,
         ): ByteArray {
             scrollCalls.add(ScrollCall(inputSequence, update))
             return ByteArray(58) { 0x38 }.also(encodedReferences::add)

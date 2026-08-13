@@ -604,7 +604,7 @@ interface QuicTransport : Closeable {
     /**
      * Send one complete canonical real-time input DATAGRAM.
      *
-     * @param datagram Exact 40-byte common header, input-state header, and TOUCH_MOVE body.
+     * @param datagram Exact POINTER_ABSOLUTE or TOUCH_MOVE DATAGRAM.
      * @return Whether the negotiated native DATAGRAM sender retained the payload.
      */
     fun sendDirectInputDatagram(datagram: ByteArray): Boolean

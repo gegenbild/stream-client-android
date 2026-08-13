@@ -2,7 +2,7 @@ package com.limelight.nvstream.quic
 
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
-import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveLimits
 import com.limelight.nvstream.quic.transport.VideoReceiveLimits
@@ -678,12 +678,12 @@ interface StreamingSessionHandle : Closeable {
     fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult
 
     /**
-     * Submit one reliable additive pointer-scroll update to the authenticated input sender.
+     * Submit one absolute-pointer move, positioned button edge, or positioned scroll update.
      *
-     * @param update Immutable signed high-resolution wheel deltas.
+     * @param update Immutable normalized pointer state.
      * @return Exact input-sender disposition.
      */
-    fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult
+    fun sendDirectDisplayPointer(update: DirectDisplayPointerUpdate): DirectDisplayInputSubmitResult
 
     /**
      * Submit one canonical touch update to the authenticated direct-display input sender.
@@ -831,12 +831,12 @@ internal interface StreamingSessionActor : Closeable {
     fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult
 
     /**
-     * Submit one canonical direct-display pointer-scroll update.
+     * Submit one canonical direct-display absolute-pointer update.
      *
-     * @param update Immutable signed high-resolution wheel deltas.
+     * @param update Immutable normalized pointer state.
      * @return Exact actor disposition.
      */
-    fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult
+    fun sendDirectDisplayPointer(update: DirectDisplayPointerUpdate): DirectDisplayInputSubmitResult
 
     /**
      * Submit one canonical direct-display touch update.
@@ -1037,8 +1037,8 @@ internal class StreamingSessionRuntime(
         override fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult =
             sendDirectDisplayKeyFromHandle(session, update)
 
-        override fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult =
-            sendDirectDisplayScrollFromHandle(session, update)
+        override fun sendDirectDisplayPointer(update: DirectDisplayPointerUpdate): DirectDisplayInputSubmitResult =
+            sendDirectDisplayPointerFromHandle(session, update)
 
         override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
             sendDirectDisplayTouchFromHandle(session, update)
@@ -2224,15 +2224,15 @@ internal class StreamingSessionRuntime(
     }
 
     /**
-     * Route one pointer-scroll update only through the exact current READY session.
+     * Route one absolute-pointer update only through the exact current READY session.
      *
      * @param session Session captured by the public handle.
-     * @param update Immutable signed high-resolution wheel deltas.
+     * @param update Immutable normalized pointer state.
      * @return Exact actor disposition or NOT_READY for a stale handle.
      */
-    private fun sendDirectDisplayScrollFromHandle(
+    private fun sendDirectDisplayPointerFromHandle(
         session: Session,
-        update: DirectDisplayScrollUpdate,
+        update: DirectDisplayPointerUpdate,
     ): DirectDisplayInputSubmitResult {
         val actor =
             synchronized(this) {
@@ -2244,7 +2244,7 @@ internal class StreamingSessionRuntime(
                     session.actor
                 }
             } ?: return DirectDisplayInputSubmitResult.NOT_READY
-        return actor.sendDirectDisplayScroll(update)
+        return actor.sendDirectDisplayPointer(update)
     }
 
     /**

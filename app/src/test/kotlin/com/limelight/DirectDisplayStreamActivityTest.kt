@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.view.Gravity
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -13,6 +14,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
 import com.limelight.nvstream.quic.QuicDisplayTarget
+import com.limelight.nvstream.quic.input.DirectDisplayPointerButton
 import com.limelight.preferences.DirectDisplaySettings
 import com.limelight.ui.StreamView
 import org.junit.Assert.assertArrayEquals
@@ -292,6 +294,62 @@ class DirectDisplayStreamActivityTest {
         }
     }
 
+    /** Verifies mouse hover motion is owned by the direct-display Surface. */
+    @Test
+    fun videoSurfaceClaimsPointerHoverMotion() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val activityController =
+            Robolectric
+                .buildActivity(
+                    DirectDisplayStreamActivity::class.java,
+                    Intent(context, DirectDisplayStreamActivity::class.java),
+                ).create()
+        try {
+            val surface =
+                activityController
+                    .get()
+                    .findViewById<StreamView>(R.id.direct_display_stream_video)
+            val properties =
+                arrayOf(
+                    MotionEvent.PointerProperties().apply {
+                        id = 0
+                        toolType = MotionEvent.TOOL_TYPE_MOUSE
+                    },
+                )
+            val coordinates =
+                arrayOf(
+                    MotionEvent.PointerCoords().apply {
+                        x = 75.0f
+                        y = 25.0f
+                    },
+                )
+            val hover =
+                MotionEvent.obtain(
+                    1L,
+                    2L,
+                    MotionEvent.ACTION_HOVER_MOVE,
+                    1,
+                    properties,
+                    coordinates,
+                    0,
+                    0,
+                    1.0f,
+                    1.0f,
+                    1,
+                    0,
+                    InputDevice.SOURCE_MOUSE,
+                    0,
+                )
+            try {
+                assertTrue(surface.dispatchGenericMotionEvent(hover))
+            } finally {
+                hover.recycle()
+            }
+        } finally {
+            activityController.destroy()
+        }
+    }
+
     /** Verifies pointer wheel motion is owned by the direct-display Surface instead of disappearing. */
     @Test
     fun videoSurfaceClaimsPointerWheelMotion() {
@@ -347,18 +405,180 @@ class DirectDisplayStreamActivityTest {
         }
     }
 
-    /** Verifies Android wheel axes become signed protocol units without changing direction. */
+    /** Finger contacts stay on the touch protocol; physical mice do not. */
     @Test
-    fun pointerWheelAxesMapToHighResolutionUnits() {
-        val combined = requireNotNull(directDisplayScrollUpdate(0.5f, -0.25f))
+    fun mouseClassificationKeepsFingersOnTouch() {
+        val finger =
+            pointerEvent(
+                MotionEvent.ACTION_DOWN,
+                InputDevice.SOURCE_TOUCHSCREEN,
+                MotionEvent.TOOL_TYPE_FINGER,
+            )
+        val mouseOnTouchscreen =
+            pointerEvent(
+                MotionEvent.ACTION_DOWN,
+                InputDevice.SOURCE_TOUCHSCREEN,
+                MotionEvent.TOOL_TYPE_MOUSE,
+            )
+        val mouse =
+            pointerEvent(
+                MotionEvent.ACTION_HOVER_MOVE,
+                InputDevice.SOURCE_MOUSE,
+                MotionEvent.TOOL_TYPE_MOUSE,
+            )
+        val relative =
+            pointerEvent(
+                MotionEvent.ACTION_MOVE,
+                InputDevice.SOURCE_MOUSE_RELATIVE,
+                MotionEvent.TOOL_TYPE_MOUSE,
+            )
+        val touchpad =
+            pointerEvent(
+                MotionEvent.ACTION_DOWN,
+                InputDevice.SOURCE_TOUCHPAD,
+                MotionEvent.TOOL_TYPE_FINGER,
+            )
+        try {
+            assertFalse(directDisplayIsMouseEvent(finger))
+            assertTrue(directDisplayIsMouseEvent(mouseOnTouchscreen))
+            assertTrue(directDisplayIsMouseEvent(mouse))
+            assertTrue(directDisplayIsMouseEvent(relative))
+            assertTrue(directDisplayIsMouseEvent(touchpad))
+        } finally {
+            finger.recycle()
+            mouseOnTouchscreen.recycle()
+            mouse.recycle()
+            relative.recycle()
+            touchpad.recycle()
+        }
+    }
+
+    /** Middle and right mouse keys keep their evdev identity instead of becoming system Back. */
+    @Test
+    fun mouseNavigationKeysKeepHardwareButtonIdentity() {
+        val middleBack =
+            KeyEvent(
+                1L,
+                2L,
+                KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_BACK,
+                0,
+                0,
+                0,
+                0x112,
+                0,
+                InputDevice.SOURCE_MOUSE,
+            )
+        val synthesizedBack =
+            KeyEvent(
+                1L,
+                2L,
+                KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_BACK,
+                0,
+                0,
+                0,
+                0,
+                0,
+                InputDevice.SOURCE_MOUSE,
+            )
+        val keyboardBack =
+            KeyEvent(
+                1L,
+                2L,
+                KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_BACK,
+                0,
+                0,
+                0,
+                0,
+                0,
+                InputDevice.SOURCE_KEYBOARD,
+            )
+        assertTrue(directDisplayIsMouseKeyEvent(middleBack))
+        assertEquals(DirectDisplayPointerButton.MIDDLE, directDisplayMouseKeyButton(0x112))
+        assertEquals(DirectDisplayPointerButton.RIGHT, directDisplayMouseKeyButton(0x111))
+        assertNull(directDisplayMouseKeyButton(synthesizedBack.scanCode))
+        assertFalse(directDisplayIsMouseKeyEvent(keyboardBack))
+    }
+
+    /** Recent mouse hover or a held middle/right button marks Back as synthesized. */
+    @Test
+    fun mouseSynthesizedBackIsIgnoredAroundNavigationButtons() {
+        assertTrue(
+            directDisplayIsMouseSynthesizedBack(
+                1_000L,
+                900L,
+                0,
+            ),
+        )
+        assertTrue(
+            directDisplayIsMouseSynthesizedBack(
+                1_000L,
+                0L,
+                MotionEvent.BUTTON_TERTIARY,
+            ),
+        )
+        assertFalse(
+            directDisplayIsMouseSynthesizedBack(
+                1_000L,
+                0L,
+                MotionEvent.BUTTON_PRIMARY,
+            ),
+        )
+        assertFalse(
+            directDisplayIsMouseSynthesizedBack(
+                1_000L,
+                700L,
+                0,
+            ),
+        )
+    }
+
+    /** A middle-button ACTION_DOWN must not be rewritten into a left click. */
+    @Test
+    fun middleButtonDownKeepsTertiaryMask() {
+        assertEquals(
+            MotionEvent.BUTTON_TERTIARY,
+            directDisplayPointerButtonStateAfter(
+                MotionEvent.ACTION_DOWN,
+                MotionEvent.BUTTON_TERTIARY,
+                0,
+            ),
+        )
+        assertEquals(
+            MotionEvent.BUTTON_PRIMARY,
+            directDisplayPointerButtonStateAfter(
+                MotionEvent.ACTION_DOWN,
+                0,
+                0,
+            ),
+        )
+    }
+
+    /** Verifies local cursor geometry and wheel axes map to positioned protocol units. */
+    @Test
+    fun absolutePointerAndWheelMapToCanonicalUnits() {
+        val position = requireNotNull(directDisplayPointerPosition(25.0f, 75.0f, 100, 100))
+        assertEquals(16384, position.normalizedX)
+        assertEquals(49151, position.normalizedY)
+        assertEquals(
+            0xffff,
+            requireNotNull(directDisplayPointerPosition(120.0f, 100.0f, 100, 100)).normalizedX,
+        )
+        assertNull(directDisplayPointerPosition(Float.NaN, 1.0f, 100, 100))
+        assertNull(directDisplayPointerPosition(1.0f, 1.0f, 0, 100))
+
+        val combined = requireNotNull(directDisplayScrollUpdate(position, 0.5f, -0.25f))
+        assertEquals(position, combined.position)
         assertEquals(60, combined.vertical)
         assertEquals(-30, combined.horizontal)
         assertEquals(
             Short.MAX_VALUE.toInt(),
-            requireNotNull(directDisplayScrollUpdate(Float.MAX_VALUE, 0.0f)).vertical,
+            requireNotNull(directDisplayScrollUpdate(position, Float.MAX_VALUE, 0.0f)).vertical,
         )
-        assertNull(directDisplayScrollUpdate(0.0f, 0.0f))
-        assertNull(directDisplayScrollUpdate(Float.NaN, 1.0f))
+        assertNull(directDisplayScrollUpdate(position, 0.0f, 0.0f))
+        assertNull(directDisplayScrollUpdate(position, Float.NaN, 1.0f))
     }
 
     /**
@@ -385,6 +605,43 @@ class DirectDisplayStreamActivityTest {
         }
 
         assertEquals(listOf("old-before-stop", "new"), delivered)
+    }
+
+    private fun pointerEvent(
+        action: Int,
+        source: Int,
+        toolType: Int,
+    ): MotionEvent {
+        val properties =
+            arrayOf(
+                MotionEvent.PointerProperties().apply {
+                    id = 0
+                    this.toolType = toolType
+                },
+            )
+        val coordinates =
+            arrayOf(
+                MotionEvent.PointerCoords().apply {
+                    x = 40.0f
+                    y = 20.0f
+                },
+            )
+        return MotionEvent.obtain(
+            1L,
+            2L,
+            action,
+            1,
+            properties,
+            coordinates,
+            0,
+            0,
+            1.0f,
+            1.0f,
+            1,
+            0,
+            source,
+            0,
+        )
     }
 
     private companion object {

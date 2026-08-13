@@ -788,6 +788,94 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode one canonical real-time absolute pointer position.
+     *
+     * @param sessionWireId Exact nonzero active Stream Session wire identifier.
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param x Normalized unsigned 16-bit horizontal coordinate.
+     * @param y Normalized unsigned 16-bit vertical coordinate.
+     * @return Complete real-time input DATAGRAM.
+     */
+    public static byte[] encodeDirectInputPointerAbsolute(
+            long sessionWireId,
+            long inputSequence,
+            int x,
+            int y) {
+        byte[] encoded =
+                nativeEncodeDirectInputPointerAbsolute(
+                        sessionWireId,
+                        inputSequence,
+                        x,
+                        y);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 POINTER_ABSOLUTE encoder returned no result");
+        }
+        return encoded;
+    }
+
+    /**
+     * Encode one canonical reliable positioned pointer-button edge.
+     *
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param x Normalized unsigned 16-bit horizontal coordinate.
+     * @param y Normalized unsigned 16-bit vertical coordinate.
+     * @param button Canonical pointer button from 1 through 5.
+     * @param pressed Whether this is a press rather than a release.
+     * @return Complete preface-free INPUT_RELIABLE notification.
+     */
+    public static byte[] encodeDirectInputPointerButton(
+            long inputSequence,
+            int x,
+            int y,
+            int button,
+            boolean pressed) {
+        byte[] encoded =
+                nativeEncodeDirectInputPointerButton(
+                        inputSequence,
+                        x,
+                        y,
+                        button,
+                        pressed);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 POINTER_BUTTON encoder returned no result");
+        }
+        return encoded;
+    }
+
+    /**
+     * Encode one canonical reliable positioned pointer-scroll update.
+     *
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param x Normalized unsigned 16-bit horizontal coordinate.
+     * @param y Normalized unsigned 16-bit vertical coordinate.
+     * @param vertical Signed 16-bit vertical wheel delta.
+     * @param horizontal Signed 16-bit horizontal wheel delta.
+     * @return Complete preface-free INPUT_RELIABLE notification.
+     */
+    public static byte[] encodeDirectInputPointerScrollAt(
+            long inputSequence,
+            int x,
+            int y,
+            int vertical,
+            int horizontal) {
+        byte[] encoded =
+                nativeEncodeDirectInputPointerScrollAt(
+                        inputSequence,
+                        x,
+                        y,
+                        vertical,
+                        horizontal);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 POINTER_SCROLL_AT encoder returned no result");
+        }
+        return encoded;
+    }
+
+
+    /**
      * Encode one canonical reliable direct-display touch lifecycle edge.
      *
      * <p>The returned frame contains the INPUT_RELIABLE notification envelope and its strict
@@ -1047,6 +1135,26 @@ public final class ProtocolV1Bridge {
 
     private static native byte[] nativeEncodeDirectInputPointerScroll(
             long inputSequence,
+            int vertical,
+            int horizontal);
+
+    private static native byte[] nativeEncodeDirectInputPointerAbsolute(
+            long sessionWireId,
+            long inputSequence,
+            int x,
+            int y);
+
+    private static native byte[] nativeEncodeDirectInputPointerButton(
+            long inputSequence,
+            int x,
+            int y,
+            int button,
+            boolean pressed);
+
+    private static native byte[] nativeEncodeDirectInputPointerScrollAt(
+            long inputSequence,
+            int x,
+            int y,
             int vertical,
             int horizontal);
 

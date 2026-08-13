@@ -33,7 +33,8 @@ import com.limelight.nvstream.quic.audio.DirectDisplayAudioStartResult
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
-import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerPosition
 import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
@@ -489,35 +490,35 @@ class DirectDisplayStreamControllerTest {
         val handle = FakeHandle()
         val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
         val controller = controller(gateway)
-        val first = DirectDisplayScrollUpdate(120, 0)
-        val second = DirectDisplayScrollUpdate(-60, 15)
+        val first = DirectDisplayPointerUpdate.Scroll(DirectDisplayPointerPosition(1000, 2000), 120, 0)
+        val second = DirectDisplayPointerUpdate.Scroll(DirectDisplayPointerPosition(1000, 2000), -60, 15)
         try {
             assertEquals(
                 DirectDisplayInputSubmitResult.NOT_READY,
-                controller.submitScrollUpdate(first),
+                controller.submitPointerUpdate(first),
             )
             negotiateThroughStartResponse(gateway, handle, controller)
             assertEquals(
                 DirectDisplayInputSubmitResult.NOT_READY,
-                controller.submitScrollUpdate(first),
+                controller.submitPointerUpdate(first),
             )
 
             gateway.emitReadySucceeded(handle.readyCorrelation)
             assertEquals(
                 DirectDisplayInputSubmitResult.ACCEPTED,
-                controller.submitScrollUpdate(first),
+                controller.submitPointerUpdate(first),
             )
             handle.scrollSubmitResult = DirectDisplayInputSubmitResult.FAILED
             assertEquals(
                 DirectDisplayInputSubmitResult.FAILED,
-                controller.submitScrollUpdate(second),
+                controller.submitPointerUpdate(second),
             )
             assertEquals(listOf(first, second), handle.scrollUpdates)
 
             controller.stop()
             assertEquals(
                 DirectDisplayInputSubmitResult.NOT_READY,
-                controller.submitScrollUpdate(second),
+                controller.submitPointerUpdate(second),
             )
             assertEquals(listOf(first, second), handle.scrollUpdates)
         } finally {
@@ -2388,7 +2389,7 @@ class DirectDisplayStreamControllerTest {
         val replacementCommitCalls = AtomicInteger()
         val replacementCancelCalls = AtomicInteger()
         val keyUpdates = ArrayList<DirectDisplayKeyUpdate>()
-        val scrollUpdates = ArrayList<DirectDisplayScrollUpdate>()
+        val scrollUpdates = ArrayList<DirectDisplayPointerUpdate>()
         val touchUpdates = ArrayList<DirectDisplayTouchUpdate>()
         val closeCalls = AtomicInteger()
         var startRequest: StartSessionRequest? = null
@@ -2471,7 +2472,7 @@ class DirectDisplayStreamControllerTest {
             return keySubmitResult
         }
 
-        override fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult {
+        override fun sendDirectDisplayPointer(update: DirectDisplayPointerUpdate): DirectDisplayInputSubmitResult {
             scrollUpdates.add(update)
             return scrollSubmitResult
         }

@@ -9,7 +9,7 @@ enum class DirectDisplayInputSubmitResult {
     /** The exact reliable record or DATAGRAM was retained by native transport. */
     ACCEPTED,
 
-    /** A coalescible MOVE was not retained and may be replaced by a newer state. */
+    /** A coalescible current position was not retained and may be replaced by newer state. */
     DROPPED,
 
     /** SESSION_READY has not yet activated the authenticated input sender. */
@@ -19,24 +19,68 @@ enum class DirectDisplayInputSubmitResult {
     FAILED,
 }
 
-/**
- * One additive high-resolution pointer-scroll update in canonical wheel units.
- *
- * <p>One wheel detent is 120 units. At least one signed 16-bit axis must be nonzero.
- */
-data class DirectDisplayScrollUpdate(
-    val vertical: Int,
-    val horizontal: Int,
+/** One normalized absolute pointer position over the complete unsigned 16-bit wire range. */
+data class DirectDisplayPointerPosition(
+    val normalizedX: Int,
+    val normalizedY: Int,
 ) {
     init {
-        require(vertical in Short.MIN_VALUE..Short.MAX_VALUE) {
-            "vertical must fit a signed 16-bit integer"
+        require(normalizedX in 0..0xffff) {
+            "normalizedX must fit an unsigned 16-bit integer"
         }
-        require(horizontal in Short.MIN_VALUE..Short.MAX_VALUE) {
-            "horizontal must fit a signed 16-bit integer"
+        require(normalizedY in 0..0xffff) {
+            "normalizedY must fit an unsigned 16-bit integer"
         }
-        require(vertical != 0 || horizontal != 0) {
-            "a pointer-scroll update must move at least one axis"
+    }
+}
+
+/** Canonical physical button on an absolute pointer. */
+enum class DirectDisplayPointerButton(
+    internal val wireValue: Int,
+) {
+    LEFT(1),
+    MIDDLE(2),
+    RIGHT(3),
+    X1(4),
+    X2(5),
+}
+
+/** One positioned absolute-pointer update submitted through the shared input sequence. */
+sealed interface DirectDisplayPointerUpdate {
+    val position: DirectDisplayPointerPosition
+
+    /** Coalescible current cursor position. */
+    data class Move(
+        override val position: DirectDisplayPointerPosition,
+    ) : DirectDisplayPointerUpdate
+
+    /** Reliable positioned physical-button edge. */
+    data class Button(
+        override val position: DirectDisplayPointerPosition,
+        val button: DirectDisplayPointerButton,
+        val pressed: Boolean,
+    ) : DirectDisplayPointerUpdate
+
+    /**
+     * Reliable positioned high-resolution wheel update.
+     *
+     * <p>One wheel detent is 120 units. At least one signed 16-bit axis must be nonzero.
+     */
+    data class Scroll(
+        override val position: DirectDisplayPointerPosition,
+        val vertical: Int,
+        val horizontal: Int,
+    ) : DirectDisplayPointerUpdate {
+        init {
+            require(vertical in Short.MIN_VALUE..Short.MAX_VALUE) {
+                "vertical must fit a signed 16-bit integer"
+            }
+            require(horizontal in Short.MIN_VALUE..Short.MAX_VALUE) {
+                "horizontal must fit a signed 16-bit integer"
+            }
+            require(vertical != 0 || horizontal != 0) {
+                "a pointer-scroll update must move at least one axis"
+            }
         }
     }
 }
@@ -61,15 +105,28 @@ internal interface DirectDisplayInputCodec {
     ): ByteArray
 
     /**
-     * Encode one reliable additive high-resolution pointer-scroll update.
-     *
-     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
-     * @param update Immutable signed wheel deltas.
-     * @return Complete preface-free INPUT_RELIABLE notification.
+     * Encode one coalescible current absolute pointer position.
+     */
+    fun encodePointerMoveDatagram(
+        sessionWireId: Long,
+        inputSequence: Long,
+        position: DirectDisplayPointerPosition,
+    ): ByteArray
+
+    /**
+     * Encode one reliable positioned pointer-button edge.
+     */
+    fun encodeReliablePointerButton(
+        inputSequence: Long,
+        update: DirectDisplayPointerUpdate.Button,
+    ): ByteArray
+
+    /**
+     * Encode one reliable positioned high-resolution pointer-scroll update.
      */
     fun encodeReliablePointerScroll(
         inputSequence: Long,
-        update: DirectDisplayScrollUpdate,
+        update: DirectDisplayPointerUpdate.Scroll,
     ): ByteArray
 
     /**
@@ -115,12 +172,38 @@ internal object NativeDirectDisplayInputCodec : DirectDisplayInputCodec {
             update.modifiers,
         )
 
+    override fun encodePointerMoveDatagram(
+        sessionWireId: Long,
+        inputSequence: Long,
+        position: DirectDisplayPointerPosition,
+    ): ByteArray =
+        ProtocolV1Bridge.encodeDirectInputPointerAbsolute(
+            sessionWireId,
+            inputSequence,
+            position.normalizedX,
+            position.normalizedY,
+        )
+
+    override fun encodeReliablePointerButton(
+        inputSequence: Long,
+        update: DirectDisplayPointerUpdate.Button,
+    ): ByteArray =
+        ProtocolV1Bridge.encodeDirectInputPointerButton(
+            inputSequence,
+            update.position.normalizedX,
+            update.position.normalizedY,
+            update.button.wireValue,
+            update.pressed,
+        )
+
     override fun encodeReliablePointerScroll(
         inputSequence: Long,
-        update: DirectDisplayScrollUpdate,
+        update: DirectDisplayPointerUpdate.Scroll,
     ): ByteArray =
-        ProtocolV1Bridge.encodeDirectInputPointerScroll(
+        ProtocolV1Bridge.encodeDirectInputPointerScrollAt(
             inputSequence,
+            update.position.normalizedX,
+            update.position.normalizedY,
             update.vertical,
             update.horizontal,
         )

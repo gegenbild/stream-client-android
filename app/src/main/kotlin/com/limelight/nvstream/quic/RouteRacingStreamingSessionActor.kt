@@ -2,7 +2,7 @@ package com.limelight.nvstream.quic
 
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
-import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import java.io.Closeable
 import java.util.ArrayDeque
@@ -439,8 +439,8 @@ internal class RouteRacingStreamingSessionActor(
         winnerActor()?.sendDirectDisplayKey(update)
             ?: DirectDisplayInputSubmitResult.NOT_READY
 
-    override fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult =
-        winnerActor()?.sendDirectDisplayScroll(update)
+    override fun sendDirectDisplayPointer(update: DirectDisplayPointerUpdate): DirectDisplayInputSubmitResult =
+        winnerActor()?.sendDirectDisplayPointer(update)
             ?: DirectDisplayInputSubmitResult.NOT_READY
 
     override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =

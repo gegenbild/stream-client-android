@@ -6,7 +6,7 @@ import android.os.Looper
 import com.limelight.BuildConfig
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
-import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import java.io.Closeable
 import java.nio.charset.StandardCharsets
@@ -1344,8 +1344,8 @@ class QuicSecurityRuntime private constructor(
                         override fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult =
                             actor.sendDirectDisplayKey(update)
 
-                        override fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult =
-                            actor.sendDirectDisplayScroll(update)
+                        override fun sendDirectDisplayPointer(update: DirectDisplayPointerUpdate): DirectDisplayInputSubmitResult =
+                            actor.sendDirectDisplayPointer(update)
 
                         override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
                             actor.sendDirectDisplayTouch(update)
@@ -1619,7 +1619,8 @@ class QuicSecurityRuntime private constructor(
                 StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM or
                 StreamingAdmissionResponse.CAPABILITY_MIC_DATAGRAM or
                 StreamingAdmissionResponse.CAPABILITY_PHYSICAL_KEYBOARD or
-                StreamingAdmissionResponse.CAPABILITY_POINTER_SCROLL
+                StreamingAdmissionResponse.CAPABILITY_POINTER_SCROLL or
+                StreamingAdmissionResponse.CAPABILITY_POINTER_INPUT
         private const val STREAMING_SOFTWARE_NAME = "Artemis"
         private const val MAXIMUM_SESSIONS = 32
         private const val MAXIMUM_OBSERVERS_PER_SESSION = 8

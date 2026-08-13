@@ -565,10 +565,12 @@ class NativeQuicTransport internal constructor(
     override fun sendDirectInputReliable(frame: ByteArray): Boolean {
         require(
             frame.size == RELIABLE_POINTER_SCROLL_FRAME_BYTES ||
+                frame.size == RELIABLE_POINTER_BUTTON_FRAME_BYTES ||
+                frame.size == RELIABLE_POINTER_SCROLL_AT_FRAME_BYTES ||
                 frame.size == RELIABLE_KEY_EDGE_FRAME_BYTES ||
                 frame.size == RELIABLE_TOUCH_EDGE_FRAME_BYTES,
         ) {
-            "frame must contain one exact POINTER_SCROLL, KEY_EDGE, or TOUCH_EDGE notification"
+            "frame must contain one exact POINTER_SCROLL, POINTER_BUTTON, POINTER_SCROLL_AT, KEY_EDGE, or TOUCH_EDGE notification"
         }
         if (inputSenderState.get() !is InputSenderState.Ready ||
             !isGenerationActive(generation)
@@ -588,8 +590,11 @@ class NativeQuicTransport internal constructor(
     }
 
     override fun sendDirectInputDatagram(datagram: ByteArray): Boolean {
-        require(datagram.size == TOUCH_MOVE_DATAGRAM_BYTES) {
-            "datagram must contain one exact $TOUCH_MOVE_DATAGRAM_BYTES-byte TOUCH_MOVE record"
+        require(
+            datagram.size == POINTER_ABSOLUTE_DATAGRAM_BYTES ||
+                datagram.size == TOUCH_MOVE_DATAGRAM_BYTES,
+        ) {
+            "datagram must contain one exact POINTER_ABSOLUTE or TOUCH_MOVE record"
         }
         if (inputSenderState.get() !is InputSenderState.Ready ||
             !isGenerationActive(generation)
@@ -1509,8 +1514,11 @@ class NativeQuicTransport internal constructor(
         const val MAX_RESUMPTION_TICKET_BYTES = 16 * 1024
         const val MAX_STREAM_SEND_BYTES = MAX_STREAM_CALLBACK_BYTES + 24
         const val RELIABLE_POINTER_SCROLL_FRAME_BYTES = 58
+        const val RELIABLE_POINTER_BUTTON_FRAME_BYTES = 60
+        const val RELIABLE_POINTER_SCROLL_AT_FRAME_BYTES = 62
         const val RELIABLE_KEY_EDGE_FRAME_BYTES = 62
         const val RELIABLE_TOUCH_EDGE_FRAME_BYTES = 72
+        const val POINTER_ABSOLUTE_DATAGRAM_BYTES = 28
         const val TOUCH_MOVE_DATAGRAM_BYTES = 40
         const val MIC_DATAGRAM_MIN_BYTES = 17
         const val MIC_DATAGRAM_MAX_BYTES = 1516

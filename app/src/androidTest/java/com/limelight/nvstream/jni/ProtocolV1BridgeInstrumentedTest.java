@@ -227,6 +227,89 @@ public final class ProtocolV1BridgeInstrumentedTest {
     }
 
     /**
+     * Verifies absolute cursor motion and positioned reliable pointer records.
+     */
+    @Test
+    public void positionedPointerInputEncodingIsCanonical() {
+        byte[] expectedPosition = ByteBuffer.allocate(28)
+                .order(ByteOrder.BIG_ENDIAN)
+                .put((byte) 0x05)
+                .put((byte) 0)
+                .putShort((short) 0)
+                .putInt(0x11223344)
+                .putInt(0)
+                .putInt(0x01020304)
+                .putInt(0x01020304)
+                .putShort((short) 0x0002)
+                .putShort((short) 4)
+                .putShort((short) 0x1122)
+                .putShort((short) 0x3344)
+                .array();
+        assertArrayEquals(
+                expectedPosition,
+                ProtocolV1Bridge.encodeDirectInputPointerAbsolute(
+                        0x11223344L,
+                        0x01020304L,
+                        0x1122,
+                        0x3344));
+
+        byte[] buttonBody = ByteBuffer.allocate(6)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putShort((short) 0x1122)
+                .putShort((short) 0x3344)
+                .put((byte) 3)
+                .put((byte) 1)
+                .array();
+        byte[] buttonPayload = concatenate(
+                concatenate(
+                        tlv(1, scalarInt(0x01020304)),
+                        tlv(2, scalarShort(0x0106))),
+                tlv(3, buttonBody));
+        assertArrayEquals(
+                controlFrame(0x0400, 0x0004, 0, 0, buttonPayload),
+                ProtocolV1Bridge.encodeDirectInputPointerButton(
+                        0x01020304L,
+                        0x1122,
+                        0x3344,
+                        3,
+                        true));
+
+        byte[] scrollBody = ByteBuffer.allocate(8)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putShort((short) 0x1122)
+                .putShort((short) 0x3344)
+                .putShort((short) 120)
+                .putShort((short) -240)
+                .array();
+        byte[] scrollPayload = concatenate(
+                concatenate(
+                        tlv(1, scalarInt(0x01020304)),
+                        tlv(2, scalarShort(0x0107))),
+                tlv(3, scrollBody));
+        assertArrayEquals(
+                controlFrame(0x0400, 0x0004, 0, 0, scrollPayload),
+                ProtocolV1Bridge.encodeDirectInputPointerScrollAt(
+                        0x01020304L,
+                        0x1122,
+                        0x3344,
+                        120,
+                        -240));
+
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputPointerAbsolute(
+                        0, 1, 0, 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputPointerAbsolute(
+                        1, 1, 0x10000, 0));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputPointerButton(
+                        1, 0, 0, 0, true));
+        expectIllegalArgument(
+                () -> ProtocolV1Bridge.encodeDirectInputPointerScrollAt(
+                        1, 0, 0, 0, 0));
+    }
+
+    /**
      * Verifies strict shared-codec bytes and Java-to-wire range checks for direct touch input.
      */
     @Test

@@ -28,11 +28,15 @@ public final class StreamingAdmissionResponse {
      */
     public static final long CAPABILITY_POINTER_SCROLL = 1L << 9;
 
+    /**
+     * Capability for absolute cursor motion and positioned pointer buttons and scroll.
+     */
+    public static final long CAPABILITY_POINTER_INPUT = 1L << 10;
 
     /**
      * Mask of every defined protocol-v1 capability bit.
      */
-    public static final long CAPABILITY_MASK = 0x3ffL;
+    public static final long CAPABILITY_MASK = 0x7ffL;
 
     private final long capabilityBits;
     private final byte[] hostId;

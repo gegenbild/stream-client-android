@@ -5,7 +5,7 @@ import com.limelight.nvstream.jni.ProtocolV1Bridge
 import com.limelight.nvstream.quic.input.DirectDisplayInputCodec
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
-import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.input.NativeDirectDisplayInputCodec
@@ -2326,26 +2326,35 @@ internal class StreamingQuicConnectionActor
         }
 
         /**
-         * Submit one additive pointer-scroll update through the exact active input sender.
+         * Submit one absolute-pointer update through the exact active input sender.
          *
-         * <p>Scroll updates are reliable and never coalesced. Any native rejection fails the
-         * connection closed so an accepted wheel delta cannot be silently lost.
+         * <p>Moves use the coalescible real-time DATAGRAM lane. Positioned button edges and scroll
+         * updates use the reliable lane and fail the connection closed on native rejection. All
+         * pointer updates share the same nonzero unsigned 32-bit input sequence.
          *
-         * @param update Immutable signed high-resolution wheel deltas.
+         * @param update Immutable normalized pointer update.
          * @return Exact transport disposition.
          */
-        fun sendDirectDisplayScroll(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult {
+        fun sendDirectDisplayPointer(update: DirectDisplayPointerUpdate): DirectDisplayInputSubmitResult {
             var fatalFailure = false
             val result =
                 synchronized(terminalPublicationLock) {
+                    val proposal = acceptedStartSession
                     if (terminalClaim != TerminalClaim.NONE ||
                         closeRequested.get() ||
                         state != State.READY ||
                         directSessionState != DirectSessionState.STREAMING ||
                         replacementState == ReplacementState.COMMIT_PENDING ||
                         !directInputSenderReady ||
+                        proposal == null ||
                         !isCapabilityNegotiated(
-                            StreamingAdmissionResponse.CAPABILITY_POINTER_SCROLL,
+                            StreamingAdmissionResponse.CAPABILITY_POINTER_INPUT,
+                        ) ||
+                        (
+                            update is DirectDisplayPointerUpdate.Scroll &&
+                                !isCapabilityNegotiated(
+                                    StreamingAdmissionResponse.CAPABILITY_POINTER_SCROLL,
+                                )
                         )
                     ) {
                         return@synchronized DirectDisplayInputSubmitResult.NOT_READY
@@ -2353,7 +2362,20 @@ internal class StreamingQuicConnectionActor
                     val sequence = nextInputSequence
                     val encoded =
                         try {
-                            inputCodec.encodeReliablePointerScroll(sequence, update)
+                            when (update) {
+                                is DirectDisplayPointerUpdate.Move ->
+                                    inputCodec.encodePointerMoveDatagram(
+                                        proposal.sessionWireId,
+                                        sequence,
+                                        update.position,
+                                    )
+
+                                is DirectDisplayPointerUpdate.Button ->
+                                    inputCodec.encodeReliablePointerButton(sequence, update)
+
+                                is DirectDisplayPointerUpdate.Scroll ->
+                                    inputCodec.encodeReliablePointerScroll(sequence, update)
+                            }
                         } catch (_: IllegalArgumentException) {
                             fatalFailure = true
                             return@synchronized DirectDisplayInputSubmitResult.FAILED
@@ -2362,9 +2384,17 @@ internal class StreamingQuicConnectionActor
                             return@synchronized DirectDisplayInputSubmitResult.FAILED
                         }
                     try {
-                        if (transport.sendDirectInputReliable(encoded)) {
+                        val accepted =
+                            if (update is DirectDisplayPointerUpdate.Move) {
+                                transport.sendDirectInputDatagram(encoded)
+                            } else {
+                                transport.sendDirectInputReliable(encoded)
+                            }
+                        if (accepted) {
                             nextInputSequence = incrementInputSequence(sequence)
                             DirectDisplayInputSubmitResult.ACCEPTED
+                        } else if (update is DirectDisplayPointerUpdate.Move) {
+                            DirectDisplayInputSubmitResult.DROPPED
                         } else {
                             fatalFailure = true
                             DirectDisplayInputSubmitResult.FAILED

@@ -26,7 +26,7 @@ import com.limelight.nvstream.quic.audio.DirectDisplayAudioStartResult
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
-import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementCommitResult
@@ -3505,16 +3505,16 @@ internal class DirectDisplayStreamController(
     }
 
     /**
-     * Submit one additive pointer-scroll update only to the exact active direct-display session.
+     * Submit one absolute-pointer update only to the exact active direct-display session.
      *
-     * @param update Immutable signed high-resolution wheel deltas.
+     * @param update Immutable normalized pointer update.
      * @return Exact actor disposition, or NOT_READY outside the active direct session.
      */
-    fun submitScrollUpdate(update: DirectDisplayScrollUpdate): DirectDisplayInputSubmitResult {
+    fun submitPointerUpdate(update: DirectDisplayPointerUpdate): DirectDisplayInputSubmitResult {
         val currentHandle =
             activeInputHandle() ?: return DirectDisplayInputSubmitResult.NOT_READY
         return try {
-            currentHandle.sendDirectDisplayScroll(update)
+            currentHandle.sendDirectDisplayPointer(update)
         } catch (failure: Throwable) {
             if (failure is VirtualMachineError || failure is ThreadDeath) {
                 throw failure

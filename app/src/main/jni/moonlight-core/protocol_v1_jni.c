@@ -177,6 +177,20 @@
    MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_PAYLOAD_SIZE)
 
 /**
+ * @brief Exact complete preface-free reliable POINTER_BUTTON notification size.
+ */
+#define POINTER_BUTTON_NOTIFICATION_SIZE                                      \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_POINTER_BUTTON_PAYLOAD_SIZE)
+
+/**
+ * @brief Exact complete preface-free reliable POINTER_SCROLL_AT notification size.
+ */
+#define POINTER_SCROLL_AT_NOTIFICATION_SIZE                                   \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_AT_PAYLOAD_SIZE)
+
+/**
  * @brief Exact complete preface-free reliable TOUCH_EDGE notification size.
  */
 #define TOUCH_EDGE_NOTIFICATION_SIZE                                           \
@@ -1274,6 +1288,18 @@ static bool touch_geometry_is_in_range(jint x, jint y, jint pressure,
 }
 
 /**
+ * @brief Test whether Java pointer coordinates fit canonical wire scalars.
+ *
+ * @param x Normalized horizontal coordinate.
+ * @param y Normalized vertical coordinate.
+ * @return True only when both values fit unsigned 16-bit fields.
+ */
+static bool pointer_position_is_in_range(jint x, jint y) {
+  return x >= 0 && x <= (jint)UINT16_MAX && y >= 0 &&
+         y <= (jint)UINT16_MAX;
+}
+
+/**
  * @brief Encode one canonical reliable direct-display KEY_EDGE notification.
  *
  * @param env JNI environment.
@@ -1417,6 +1443,140 @@ cleanup:
   secure_clear(&scroll, sizeof(scroll));
   return output;
 }
+
+/**
+ * @brief Encode one positioned reliable pointer-button edge.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeDirectInputPointerButton(
+    JNIEnv *env, jclass clazz, jlong input_sequence, jint x, jint y,
+    jint button, jboolean pressed) {
+  MoonlightProtocolV1PointerButtonEdge edge;
+  MoonlightProtocolV1MessageEnvelope envelope;
+  uint8_t encoded[POINTER_BUTTON_NOTIFICATION_SIZE];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&edge, 0, sizeof(edge));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(encoded, 0, sizeof(encoded));
+
+  if (input_sequence <= 0 || (uint64_t)input_sequence > UINT32_MAX ||
+      !pointer_position_is_in_range(x, y) ||
+      button < MOONLIGHT_PROTOCOL_V1_POINTER_BUTTON_LEFT ||
+      button > MOONLIGHT_PROTOCOL_V1_POINTER_BUTTON_X2) {
+    throw_illegal_argument(
+        env, "POINTER_BUTTON numeric field is outside its wire range");
+    goto cleanup;
+  }
+
+  edge.input_sequence = (uint32_t)input_sequence;
+  edge.x = (uint16_t)x;
+  edge.y = (uint16_t)y;
+  edge.button = (MoonlightProtocolV1PointerButton)button;
+  edge.pressed = pressed == JNI_FALSE ? 0u : 1u;
+  result = MoonlightProtocolV1EncodePointerButtonPayload(
+      &edge, encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_POINTER_BUTTON_PAYLOAD_SIZE, &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "POINTER_BUTTON payload", result);
+    goto cleanup;
+  }
+  if (payload_size != MOONLIGHT_PROTOCOL_V1_POINTER_BUTTON_PAYLOAD_SIZE) {
+    throw_illegal_state(
+        env, "POINTER_BUTTON encoder returned a noncanonical size");
+    goto cleanup;
+  }
+
+  envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_INPUT_RELIABLE;
+  envelope.flags = MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_NOTIFICATION;
+  envelope.payload_length = (uint32_t)payload_size;
+  envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
+  envelope.correlation_id = 0;
+  result = MoonlightProtocolV1EncodeMessageEnvelope(
+      &envelope, MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_PAYLOAD_MAX, encoded,
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "POINTER_BUTTON notification envelope", result);
+    goto cleanup;
+  }
+  output = create_byte_array(env, encoded, sizeof(encoded));
+
+cleanup:
+  secure_clear(encoded, sizeof(encoded));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(&edge, sizeof(edge));
+  return output;
+}
+
+/**
+ * @brief Encode one positioned reliable pointer-scroll update.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeDirectInputPointerScrollAt(
+    JNIEnv *env, jclass clazz, jlong input_sequence, jint x, jint y,
+    jint vertical, jint horizontal) {
+  MoonlightProtocolV1PointerScrollAt scroll;
+  MoonlightProtocolV1MessageEnvelope envelope;
+  uint8_t encoded[POINTER_SCROLL_AT_NOTIFICATION_SIZE];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&scroll, 0, sizeof(scroll));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(encoded, 0, sizeof(encoded));
+
+  if (input_sequence <= 0 || (uint64_t)input_sequence > UINT32_MAX ||
+      !pointer_position_is_in_range(x, y) ||
+      vertical < (jint)INT16_MIN || vertical > (jint)INT16_MAX ||
+      horizontal < (jint)INT16_MIN || horizontal > (jint)INT16_MAX) {
+    throw_illegal_argument(
+        env, "POINTER_SCROLL_AT numeric field is outside its wire range");
+    goto cleanup;
+  }
+
+  scroll.input_sequence = (uint32_t)input_sequence;
+  scroll.x = (uint16_t)x;
+  scroll.y = (uint16_t)y;
+  scroll.vertical = (int16_t)vertical;
+  scroll.horizontal = (int16_t)horizontal;
+  result = MoonlightProtocolV1EncodePointerScrollAtPayload(
+      &scroll, encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_AT_PAYLOAD_SIZE, &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "POINTER_SCROLL_AT payload", result);
+    goto cleanup;
+  }
+  if (payload_size != MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_AT_PAYLOAD_SIZE) {
+    throw_illegal_state(
+        env, "POINTER_SCROLL_AT encoder returned a noncanonical size");
+    goto cleanup;
+  }
+
+  envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_INPUT_RELIABLE;
+  envelope.flags = MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_NOTIFICATION;
+  envelope.payload_length = (uint32_t)payload_size;
+  envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
+  envelope.correlation_id = 0;
+  result = MoonlightProtocolV1EncodeMessageEnvelope(
+      &envelope, MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_PAYLOAD_MAX, encoded,
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(
+        env, "POINTER_SCROLL_AT notification envelope", result);
+    goto cleanup;
+  }
+  output = create_byte_array(env, encoded, sizeof(encoded));
+
+cleanup:
+  secure_clear(encoded, sizeof(encoded));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(&scroll, sizeof(scroll));
+  return output;
+}
+
 
 /**
  * @brief Encode one canonical reliable direct-display TOUCH_EDGE notification.
@@ -1566,6 +1726,53 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeDirectInputTouchMov
 cleanup:
   secure_clear(encoded, sizeof(encoded));
   secure_clear(&move, sizeof(move));
+  return output;
+}
+
+/**
+ * @brief Encode one real-time absolute pointer position DATAGRAM.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeDirectInputPointerAbsolute(
+    JNIEnv *env, jclass clazz, jlong session_wire_id, jlong input_sequence,
+    jint x, jint y) {
+  MoonlightProtocolV1PointerAbsolute position;
+  uint8_t encoded[MOONLIGHT_PROTOCOL_V1_POINTER_ABSOLUTE_DATAGRAM_SIZE];
+  size_t encoded_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&position, 0, sizeof(position));
+  memset(encoded, 0, sizeof(encoded));
+
+  if (session_wire_id <= 0 || (uint64_t)session_wire_id > UINT32_MAX ||
+      input_sequence <= 0 || (uint64_t)input_sequence > UINT32_MAX ||
+      !pointer_position_is_in_range(x, y)) {
+    throw_illegal_argument(
+        env, "POINTER_ABSOLUTE numeric field is outside its wire range");
+    goto cleanup;
+  }
+
+  position.input_sequence = (uint32_t)input_sequence;
+  position.x = (uint16_t)x;
+  position.y = (uint16_t)y;
+  result = MoonlightProtocolV1EncodePointerAbsoluteDatagram(
+      (uint32_t)session_wire_id, &position, encoded, sizeof(encoded),
+      &encoded_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "POINTER_ABSOLUTE DATAGRAM", result);
+    goto cleanup;
+  }
+  if (encoded_size != sizeof(encoded)) {
+    throw_illegal_state(
+        env, "POINTER_ABSOLUTE encoder returned a noncanonical size");
+    goto cleanup;
+  }
+  output = create_byte_array(env, encoded, sizeof(encoded));
+
+cleanup:
+  secure_clear(encoded, sizeof(encoded));
+  secure_clear(&position, sizeof(position));
   return output;
 }
 

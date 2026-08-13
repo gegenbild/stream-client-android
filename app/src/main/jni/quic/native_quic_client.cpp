@@ -101,9 +101,12 @@ constexpr std::size_t MAX_RELIABLE_INPUT_FRAME_BYTES =
     MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
     MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE; ///< Exact preface-free
                                                    ///< TOUCH_EDGE notification.
+constexpr std::size_t MIN_INPUT_DATAGRAM_BYTES =
+    MOONLIGHT_PROTOCOL_V1_POINTER_ABSOLUTE_DATAGRAM_SIZE; ///< Smallest exact
+                                                         ///< input DATAGRAM.
 constexpr std::size_t MAX_INPUT_DATAGRAM_BYTES =
-    MOONLIGHT_PROTOCOL_V1_TOUCH_MOVE_DATAGRAM_SIZE; ///< Exact TOUCH_MOVE
-                                                    ///< DATAGRAM size.
+    MOONLIGHT_PROTOCOL_V1_TOUCH_MOVE_DATAGRAM_SIZE; ///< Largest exact input
+                                                    ///< DATAGRAM.
 constexpr std::size_t MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS =
     8; ///< Maximum coalescible MOVE sends retained by MsQuic.
 constexpr std::size_t MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES =
@@ -139,6 +142,7 @@ static_assert(sizeof(REGULAR_EXPORTER_LABEL) == 33);
 static_assert(sizeof(PINNED_MSQUIC_GIT_HASH) == 41);
 static_assert(MIN_RELIABLE_INPUT_FRAME_BYTES == 58);
 static_assert(MAX_RELIABLE_INPUT_FRAME_BYTES == 72);
+static_assert(MIN_INPUT_DATAGRAM_BYTES == 28);
 static_assert(MAX_INPUT_DATAGRAM_BYTES == 40);
 
 /**
@@ -625,51 +629,84 @@ bool valid_reliable_input_frame(std::span<const std::uint8_t> frame) noexcept {
   ) {
     return false;
   }
-
-
   const auto *payload =
       frame.data() + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE;
-  if (envelope.payload_length == MOONLIGHT_PROTOCOL_V1_KEY_EDGE_PAYLOAD_SIZE) {
+  MoonlightProtocolV1ReliableInputSubtype subtype{};
+  if (MoonlightProtocolV1DecodeReliableInputSubtype(
+          payload, envelope.payload_length,
+          &subtype) != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    return false;
+  }
+  switch (subtype) {
+  case MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_KEY_EDGE: {
     MoonlightProtocolV1KeyEdge edge{};
     return MoonlightProtocolV1DecodeKeyEdgePayload(
                payload, envelope.payload_length, &edge) ==
            MOONLIGHT_PROTOCOL_RESULT_OK;
   }
-  if (
-      envelope.payload_length ==
-      MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_PAYLOAD_SIZE
-  ) {
+  case MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_POINTER_SCROLL: {
     MoonlightProtocolV1PointerScroll scroll{};
     return MoonlightProtocolV1DecodePointerScrollPayload(
                payload, envelope.payload_length, &scroll) ==
            MOONLIGHT_PROTOCOL_RESULT_OK;
   }
-  if (envelope.payload_length == MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE) {
+  case MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_TOUCH_EDGE: {
     MoonlightProtocolV1TouchEdge edge{};
     return MoonlightProtocolV1DecodeTouchEdgePayload(
                payload, envelope.payload_length, &edge) ==
            MOONLIGHT_PROTOCOL_RESULT_OK;
   }
+  case MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_POINTER_BUTTON: {
+    MoonlightProtocolV1PointerButtonEdge edge{};
+    return MoonlightProtocolV1DecodePointerButtonPayload(
+               payload, envelope.payload_length, &edge) ==
+           MOONLIGHT_PROTOCOL_RESULT_OK;
+  }
+  case MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_POINTER_SCROLL_AT: {
+    MoonlightProtocolV1PointerScrollAt scroll{};
+    return MoonlightProtocolV1DecodePointerScrollAtPayload(
+               payload, envelope.payload_length, &scroll) ==
+           MOONLIGHT_PROTOCOL_RESULT_OK;
+  }
+  }
   return false;
 }
 
 /**
- * @brief Validate one complete canonical TOUCH_MOVE DATAGRAM.
+ * @brief Validate one complete canonical real-time input DATAGRAM.
  *
  * @param session_wire_id Exact configured active Stream Session.
  * @param datagram Candidate complete real-time input DATAGRAM.
- * @return Whether the common codec accepts the exact session-bound record.
+ * @return Whether the common codec accepts one exact session-bound subtype.
  */
-bool valid_touch_move_datagram(
+bool valid_realtime_input_datagram(
     std::uint32_t session_wire_id,
     std::span<const std::uint8_t> datagram) noexcept {
-  if (datagram.size() != MAX_INPUT_DATAGRAM_BYTES) {
+  if (datagram.size() < MIN_INPUT_DATAGRAM_BYTES ||
+      datagram.size() > MAX_INPUT_DATAGRAM_BYTES) {
     return false;
   }
-  MoonlightProtocolV1TouchMove move{};
-  return MoonlightProtocolV1DecodeTouchMoveDatagram(
-             session_wire_id, datagram.data(), datagram.size(), &move) ==
-         MOONLIGHT_PROTOCOL_RESULT_OK;
+  MoonlightProtocolV1RealtimeInputSubtype subtype{};
+  if (MoonlightProtocolV1DecodeRealtimeInputSubtype(
+          session_wire_id, datagram.data(), datagram.size(),
+          &subtype) != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    return false;
+  }
+  switch (subtype) {
+  case MOONLIGHT_PROTOCOL_V1_REALTIME_INPUT_POINTER_ABSOLUTE: {
+    MoonlightProtocolV1PointerAbsolute position{};
+    return MoonlightProtocolV1DecodePointerAbsoluteDatagram(
+               session_wire_id, datagram.data(), datagram.size(),
+               &position) == MOONLIGHT_PROTOCOL_RESULT_OK;
+  }
+  case MOONLIGHT_PROTOCOL_V1_REALTIME_INPUT_TOUCH_MOVE: {
+    MoonlightProtocolV1TouchMove move{};
+    return MoonlightProtocolV1DecodeTouchMoveDatagram(
+               session_wire_id, datagram.data(), datagram.size(),
+               &move) == MOONLIGHT_PROTOCOL_RESULT_OK;
+  }
+  }
+  return false;
 }
 
 /**
@@ -1485,7 +1522,8 @@ public:
    */
   bool send_direct_input_datagram(std::vector<std::uint8_t> datagram) noexcept {
     cleanse_guard_t datagram_guard{datagram};
-    if (datagram.size() != MAX_INPUT_DATAGRAM_BYTES) {
+    if (datagram.size() < MIN_INPUT_DATAGRAM_BYTES ||
+        datagram.size() > MAX_INPUT_DATAGRAM_BYTES) {
       return false;
     }
 
@@ -1506,7 +1544,7 @@ public:
       ++active_native_calls_;
     }
     native_call_release_t release{*this};
-    if (!valid_touch_move_datagram(session_wire_id, datagram)) {
+    if (!valid_realtime_input_datagram(session_wire_id, datagram)) {
       return false;
     }
 
@@ -4270,7 +4308,8 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendDirectI
     return JNI_FALSE;
   }
   const jsize length = env->GetArrayLength(datagram);
-  if (static_cast<std::size_t>(length) != MAX_INPUT_DATAGRAM_BYTES) {
+  if (static_cast<std::size_t>(length) < MIN_INPUT_DATAGRAM_BYTES ||
+      static_cast<std::size_t>(length) > MAX_INPUT_DATAGRAM_BYTES) {
     return JNI_FALSE;
   }
   std::vector<std::uint8_t> bytes;

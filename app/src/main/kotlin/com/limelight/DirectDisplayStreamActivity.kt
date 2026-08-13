@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -29,7 +30,9 @@ import com.limelight.nvstream.quic.audio.DirectDisplayAudioListener
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioRenderer
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyboardMapper
-import com.limelight.nvstream.quic.input.DirectDisplayScrollUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerButton
+import com.limelight.nvstream.quic.input.DirectDisplayPointerPosition
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayKeyMappingResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchBatch
 import com.limelight.nvstream.quic.input.DirectDisplayTouchMapper
@@ -108,6 +111,9 @@ class DirectDisplayStreamActivity :
     private val orientationPolicy = DirectDisplayStreamOrientationPolicy()
     private val touchMapper = DirectDisplayTouchMapper()
     private val keyboardMapper = DirectDisplayKeyboardMapper()
+    private var activePointerButtonMask = 0
+    private var lastPointerPosition: DirectDisplayPointerPosition? = null
+    private var lastMousePointerUptime = 0L
     private var gateway: PairedQuicHostsGateway? = null
     private var launchTarget: DirectDisplayLaunchTarget? = null
     private var videoPreferences: DirectDisplayVideoPreferences? = null
@@ -170,6 +176,7 @@ class DirectDisplayStreamActivity :
         videoSurface.holder.addCallback(surfaceCallback)
         inputManager = getSystemService(InputManager::class.java)
         videoSurface.setOnTouchListener(::onVideoSurfaceTouch)
+        videoSurface.setOnHoverListener(::onVideoSurfaceGenericMotion)
         videoSurface.setOnGenericMotionListener(::onVideoSurfaceGenericMotion)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             videoSurface.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
@@ -178,6 +185,9 @@ class DirectDisplayStreamActivity :
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (consumeSynthesizedMouseBack()) {
+                        return
+                    }
                     handleStreamBack()
                 }
             },
@@ -552,19 +562,18 @@ class DirectDisplayStreamActivity :
     }
 
     /**
-     * Map one Surface-local Android event and forward every canonical contact update.
+     * Route Surface-local touch contacts and physical-mouse events through distinct protocols.
      *
-     * <p>The video Surface consumes touch gestures exclusively for Host input. It never interprets
-     * a tap as a menu gesture. System Back is the explicit menu entry point.
-     *
-     * @param touchedView Direct video Surface receiving local coordinates.
-     * @param event Android pointer event.
-     * @return Whether this is a supported touch lifecycle action.
+     * <p>Finger contacts stay on the touch protocol so TouchDeck can own them. Physical mice,
+     * including devices Android mislabels as a touchscreen, stay on the pointer protocol.
      */
     private fun onVideoSurfaceTouch(
         touchedView: View,
         event: MotionEvent,
     ): Boolean {
+        if (directDisplayIsMouseEvent(event)) {
+            return routePointerMotionEvent(touchedView, event)
+        }
         val supported =
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN,
@@ -589,41 +598,192 @@ class DirectDisplayStreamActivity :
         return true
     }
 
-    /**
-     * Consume pointer-wheel motion on the video Surface and preserve every batched delta in order.
-     */
+    /** Route mouse hover, buttons, and wheel updates from the Surface's generic-motion path. */
     private fun onVideoSurfaceGenericMotion(
         sourceView: View,
         event: MotionEvent,
     ): Boolean {
-        if (event.actionMasked != MotionEvent.ACTION_SCROLL ||
-            !event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL &&
+            event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)
+        ) {
+            return routePointerScrollEvent(sourceView, event)
+        }
+        if (!directDisplayIsMouseEvent(event)) {
+            return false
+        }
+        return routePointerMotionEvent(sourceView, event)
+    }
+
+    /** Preserve every historical cursor sample, then reconcile the current physical button set. */
+    private fun routePointerMotionEvent(
+        sourceView: View,
+        event: MotionEvent,
+    ): Boolean {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_CANCEL) {
+            releasePointerButtons()
+            return true
+        }
+        if (action != MotionEvent.ACTION_DOWN &&
+            action != MotionEvent.ACTION_MOVE &&
+            action != MotionEvent.ACTION_UP &&
+            action != MotionEvent.ACTION_HOVER_ENTER &&
+            action != MotionEvent.ACTION_HOVER_MOVE &&
+            action != MotionEvent.ACTION_HOVER_EXIT &&
+            action != MotionEvent.ACTION_BUTTON_PRESS &&
+            action != MotionEvent.ACTION_BUTTON_RELEASE
         ) {
             return false
         }
-        for (historyIndex in 0 until event.historySize) {
-            submitScrollAxes(
-                event.getHistoricalAxisValue(MotionEvent.AXIS_VSCROLL, historyIndex),
-                event.getHistoricalAxisValue(MotionEvent.AXIS_HSCROLL, historyIndex),
-            )
+        if (event.pointerCount <= 0) {
+            return true
         }
-        submitScrollAxes(
-            event.getAxisValue(MotionEvent.AXIS_VSCROLL),
-            event.getAxisValue(MotionEvent.AXIS_HSCROLL),
-        )
+        if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE) {
+            for (historyIndex in 0 until event.historySize) {
+                directDisplayPointerPosition(
+                    event.getHistoricalX(0, historyIndex),
+                    event.getHistoricalY(0, historyIndex),
+                    sourceView.width,
+                    sourceView.height,
+                )?.let(::submitPointerMove)
+            }
+        }
+        val position =
+            directDisplayPointerPosition(
+                event.getX(0),
+                event.getY(0),
+                sourceView.width,
+                sourceView.height,
+            ) ?: return true
+        submitPointerMove(position)
+        lastMousePointerUptime = event.eventTime
+        val buttonState = pointerButtonStateAfter(event)
+        reconcilePointerButtons(position, buttonState)
         sourceView.requestUnbufferedDispatch(event)
         return true
     }
 
-    /** Convert and submit one Android pointer-wheel sample without coalescing it. */
-    private fun submitScrollAxes(
+    /** Submit positioned wheel deltas in Android's historical sample order. */
+    private fun routePointerScrollEvent(
+        sourceView: View,
+        event: MotionEvent,
+    ): Boolean {
+        if (event.pointerCount <= 0) {
+            return true
+        }
+        for (historyIndex in 0 until event.historySize) {
+            val position =
+                directDisplayPointerPosition(
+                    event.getHistoricalX(0, historyIndex),
+                    event.getHistoricalY(0, historyIndex),
+                    sourceView.width,
+                    sourceView.height,
+                ) ?: continue
+            submitPointerScroll(
+                position,
+                event.getHistoricalAxisValue(MotionEvent.AXIS_VSCROLL, historyIndex),
+                event.getHistoricalAxisValue(MotionEvent.AXIS_HSCROLL, historyIndex),
+            )
+        }
+        val position =
+            directDisplayPointerPosition(
+                event.getX(0),
+                event.getY(0),
+                sourceView.width,
+                sourceView.height,
+            )
+        if (position != null) {
+            lastMousePointerUptime = event.eventTime
+            val buttonState = pointerButtonStateAfter(event)
+            reconcilePointerButtons(position, buttonState)
+            submitPointerScroll(
+                position,
+                event.getAxisValue(MotionEvent.AXIS_VSCROLL),
+                event.getAxisValue(MotionEvent.AXIS_HSCROLL),
+            )
+        }
+        sourceView.requestUnbufferedDispatch(event)
+        return true
+    }
+
+    /** Submit one coalescible current cursor position and retain it for later reliable edges. */
+    private fun submitPointerMove(position: DirectDisplayPointerPosition) {
+        lastPointerPosition = position
+        controller?.submitPointerUpdate(DirectDisplayPointerUpdate.Move(position))
+    }
+
+    /** Convert and submit one positioned Android pointer-wheel sample without coalescing it. */
+    private fun submitPointerScroll(
+        position: DirectDisplayPointerPosition,
         verticalAxis: Float,
         horizontalAxis: Float,
     ) {
+        lastPointerPosition = position
         val update =
-            directDisplayScrollUpdate(verticalAxis, horizontalAxis) ?: return
-        controller?.submitScrollUpdate(update)
+            directDisplayScrollUpdate(position, verticalAxis, horizontalAxis) ?: return
+        controller?.submitPointerUpdate(update)
     }
+
+    /** Emit exactly the button edges needed to match Android's current supported button snapshot. */
+    private fun reconcilePointerButtons(
+        position: DirectDisplayPointerPosition,
+        targetButtonMask: Int,
+    ) {
+        val target = targetButtonMask and POINTER_BUTTON_MASK
+        for (mask in POINTER_BUTTON_MASKS) {
+            val pressed = target and mask != 0
+            if (pressed == (activePointerButtonMask and mask != 0)) {
+                continue
+            }
+            val result =
+                controller?.submitPointerUpdate(
+                    DirectDisplayPointerUpdate.Button(
+                        position,
+                        pointerButton(mask),
+                        pressed,
+                    ),
+                ) ?: DirectDisplayInputSubmitResult.NOT_READY
+            if (result != DirectDisplayInputSubmitResult.ACCEPTED) {
+                activePointerButtonMask = 0
+                return
+            }
+            activePointerButtonMask =
+                if (pressed) {
+                    activePointerButtonMask or mask
+                } else {
+                    activePointerButtonMask and mask.inv()
+                }
+        }
+    }
+    /** Map one protocol button back to the Android button bit used for edge reconciliation. */
+    private fun androidPointerButtonMask(button: DirectDisplayPointerButton): Int =
+        when (button) {
+            DirectDisplayPointerButton.LEFT -> MotionEvent.BUTTON_PRIMARY
+            DirectDisplayPointerButton.MIDDLE -> MotionEvent.BUTTON_TERTIARY
+            DirectDisplayPointerButton.RIGHT -> MotionEvent.BUTTON_SECONDARY
+            DirectDisplayPointerButton.X1 -> MotionEvent.BUTTON_BACK
+            DirectDisplayPointerButton.X2 -> MotionEvent.BUTTON_FORWARD
+        }
+
+    /** Map one supported Android button bit to the canonical protocol button. */
+    private fun pointerButton(mask: Int): DirectDisplayPointerButton =
+        when (mask) {
+            MotionEvent.BUTTON_PRIMARY -> DirectDisplayPointerButton.LEFT
+            MotionEvent.BUTTON_TERTIARY -> DirectDisplayPointerButton.MIDDLE
+            MotionEvent.BUTTON_SECONDARY -> DirectDisplayPointerButton.RIGHT
+            MotionEvent.BUTTON_BACK -> DirectDisplayPointerButton.X1
+            MotionEvent.BUTTON_FORWARD -> DirectDisplayPointerButton.X2
+            else -> throw IllegalArgumentException("unsupported pointer button mask")
+        }
+
+
+    /** Derive a stable post-event button snapshot even on Android edge actions with stale state. */
+    private fun pointerButtonStateAfter(event: MotionEvent): Int =
+        directDisplayPointerButtonStateAfter(
+            event.actionMasked,
+            event.buttonState,
+            event.actionButton,
+        )
 
     /**
      * Submit an ordered mapper batch without turning coalescible MOVE loss into stream failure.
@@ -661,7 +821,9 @@ class DirectDisplayStreamActivity :
      * @return Whether this Activity or Android consumed the event.
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
-        routePhysicalKeyboardEvent(event) || super.dispatchKeyEvent(event)
+        routeMouseNavigationKey(event) ||
+            routePhysicalKeyboardEvent(event) ||
+            super.dispatchKeyEvent(event)
 
     /**
      * Own a key intercepted by the optional accessibility service through the same mapper.
@@ -671,6 +833,96 @@ class DirectDisplayStreamActivity :
      */
     override fun onAccessibilityKeyEvent(event: KeyEvent): Boolean =
         routePhysicalKeyboardEvent(event)
+
+    /**
+     * Eat a Back that Android synthesized from a mouse, before
+     * [OnBackPressedDispatcher] can open the overlay.
+     *
+     * <p>Right-click Back usually has [InputDevice.SOURCE_MOUSE]. Middle-click Back on several
+     * devices, including Huawei, arrives as [InputDevice.SOURCE_KEYBOARD] shortly after hover,
+     * matching moonlight-vplus.
+     */
+    private fun routeMouseNavigationKey(event: KeyEvent): Boolean {
+        if (
+            event.keyCode != KeyEvent.KEYCODE_BACK &&
+            event.keyCode != KeyEvent.KEYCODE_FORWARD
+        ) {
+            return false
+        }
+        if (overlayView.visibility == View.VISIBLE) {
+            return false
+        }
+        val fromScan = directDisplayMouseKeyButton(event.scanCode)
+        val synthesized =
+            directDisplayIsMouseSynthesizedBack(
+                SystemClock.uptimeMillis(),
+                lastMousePointerUptime,
+                activePointerButtonMask,
+            )
+        if (
+            fromScan == null &&
+            !synthesized &&
+            !directDisplayIsMouseKeyEvent(event)
+        ) {
+            return false
+        }
+        val button =
+            fromScan
+                ?: if (synthesized) {
+                    DirectDisplayPointerButton.MIDDLE
+                } else {
+                    null
+                }
+        if (button == null) {
+            return true
+        }
+        val position = lastPointerPosition ?: return true
+        val pressed =
+            event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0
+        if (!pressed && event.action != KeyEvent.ACTION_UP) {
+            return true
+        }
+        applyPointerButton(position, button, pressed)
+        return true
+    }
+
+    /**
+     * Drop a Dispatcher-only Back that followed recent mouse motion, and emit a middle click
+     * when no mouse key event will do it.
+     */
+    private fun consumeSynthesizedMouseBack(): Boolean {
+        if (
+            !directDisplayIsMouseSynthesizedBack(
+                SystemClock.uptimeMillis(),
+                lastMousePointerUptime,
+                activePointerButtonMask,
+            )
+        ) {
+            return false
+        }
+        if (activePointerButtonMask and MotionEvent.BUTTON_TERTIARY == 0) {
+            val position = lastPointerPosition ?: return true
+            applyPointerButton(position, DirectDisplayPointerButton.MIDDLE, true)
+            applyPointerButton(position, DirectDisplayPointerButton.MIDDLE, false)
+        }
+        return true
+    }
+
+    private fun applyPointerButton(
+        position: DirectDisplayPointerPosition,
+        button: DirectDisplayPointerButton,
+        pressed: Boolean,
+    ) {
+        val mask = androidPointerButtonMask(button)
+        reconcilePointerButtons(
+            position,
+            if (pressed) {
+                activePointerButtonMask or mask
+            } else {
+                activePointerButtonMask and mask.inv()
+            },
+        )
+    }
 
     /** Map and submit one physical key without creating a second accessibility-specific path. */
     private fun routePhysicalKeyboardEvent(event: KeyEvent): Boolean {
@@ -710,10 +962,22 @@ class DirectDisplayStreamActivity :
         releaseKeyboardUpdates(keyboardMapper.releaseDevice(deviceId))
     }
 
-    /** Release touch and keyboard ownership before local UI or lifecycle state takes focus. */
+    /** Release pointer, touch, and keyboard ownership before local UI or lifecycle state takes focus. */
     private fun releaseActiveInput() {
         releaseKeyboardUpdates(keyboardMapper.releaseAll())
+        releasePointerButtons()
         cancelActiveTouches()
+    }
+
+    /** Release every Host-owned pointer button at the last known absolute position. */
+    private fun releasePointerButtons() {
+        val position = lastPointerPosition
+        if (position == null) {
+            activePointerButtonMask = 0
+            return
+        }
+        reconcilePointerButtons(position, 0)
+        activePointerButtonMask = 0
     }
 
     /** Submit reliable key releases until the exact input sender stops accepting them. */
@@ -1229,6 +1493,14 @@ class DirectDisplayStreamActivity :
         private const val EXTRA_DISPLAY_ID = "com.limelight.direct_stream.DISPLAY_ID"
         private const val EXTRA_CATALOG_REVISION =
             "com.limelight.direct_stream.CATALOG_REVISION"
+        private val POINTER_BUTTON_MASKS =
+            intArrayOf(
+                MotionEvent.BUTTON_PRIMARY,
+                MotionEvent.BUTTON_TERTIARY,
+                MotionEvent.BUTTON_SECONDARY,
+                MotionEvent.BUTTON_BACK,
+                MotionEvent.BUTTON_FORWARD,
+            )
 
         /**
          * Build an explicit internal Intent containing only canonical selection identity.
@@ -1271,15 +1543,140 @@ class DirectDisplayStreamActivity :
 }
 
 /**
- * Convert Android pointer-wheel axes to protocol high-resolution units.
+ * True only for a physical mouse or touchpad, never a finger contact.
+ *
+ * <p>Android commonly reports a Bluetooth or DeX mouse as [InputDevice.SOURCE_TOUCHSCREEN]
+ * with [MotionEvent.TOOL_TYPE_MOUSE]. Those events must stay on the pointer protocol so
+ * TouchDeck continues to own real touchscreen contacts.
+ */
+internal fun directDisplayIsMouseEvent(event: MotionEvent): Boolean {
+    if (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+        event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
+        event.isFromSource(InputDevice.SOURCE_CLASS_POSITION)
+    ) {
+        return true
+    }
+    return event.pointerCount > 0 &&
+        event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+}
+
+/** True when a key originated from a physical mouse or relative mouse. */
+internal fun directDisplayIsMouseKeyEvent(event: KeyEvent): Boolean =
+    event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+        event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+
+/**
+ * Map a Linux evdev mouse scan code to the protocol button, or null for a synthesized key.
+ *
+ * @param scanCode Hardware scan code from the mouse key event.
+ * @return The real mouse button, or `null` when Android synthesized Back/Forward.
+ */
+/**
+ * True when [androidx.activity.OnBackPressedDispatcher] is echoing a recent mouse button.
+ *
+ * @param nowUptimeMillis Current [android.os.SystemClock.uptimeMillis].
+ * @param lastMousePointerUptime Last mouse hover, move, button, or wheel sample.
+ * @param heldButtonMask Currently held supported mouse buttons.
+ * @return Whether this Back should be dropped instead of toggling the overlay.
+ */
+internal fun directDisplayIsMouseSynthesizedBack(
+    nowUptimeMillis: Long,
+    lastMousePointerUptime: Long,
+    heldButtonMask: Int,
+): Boolean {
+    if (heldButtonMask and NAVIGATION_POINTER_BUTTON_MASK != 0) {
+        return true
+    }
+    if (lastMousePointerUptime <= 0L) {
+        return false
+    }
+    val elapsed = nowUptimeMillis - lastMousePointerUptime
+    return elapsed in 0..MOUSE_SYNTHESIZED_BACK_WINDOW_MS
+}
+
+/**
+ * Reconstruct the post-event mouse button mask without turning a middle or right
+ * [MotionEvent.ACTION_DOWN] into a left click.
+ */
+internal fun directDisplayPointerButtonStateAfter(
+    actionMasked: Int,
+    buttonState: Int,
+    actionButton: Int,
+): Int {
+    val state = buttonState and POINTER_BUTTON_MASK
+    val action = actionButton and POINTER_BUTTON_MASK
+    return when (actionMasked) {
+        MotionEvent.ACTION_DOWN ->
+            when {
+                action != 0 -> state or action
+                state != 0 -> state
+                else -> MotionEvent.BUTTON_PRIMARY
+            }
+
+        MotionEvent.ACTION_UP ->
+            if (action != 0) {
+                state and action.inv()
+            } else {
+                state
+            }
+
+        MotionEvent.ACTION_BUTTON_PRESS -> state or action
+        MotionEvent.ACTION_BUTTON_RELEASE -> state and action.inv()
+        else -> state
+    } and POINTER_BUTTON_MASK
+}
+
+internal fun directDisplayMouseKeyButton(scanCode: Int): DirectDisplayPointerButton? =
+    when (scanCode) {
+        EVDEV_BTN_RIGHT -> DirectDisplayPointerButton.RIGHT
+        EVDEV_BTN_MIDDLE -> DirectDisplayPointerButton.MIDDLE
+        EVDEV_BTN_SIDE -> DirectDisplayPointerButton.X1
+        EVDEV_BTN_EXTRA -> DirectDisplayPointerButton.X2
+        else -> null
+    }
+
+private const val EVDEV_BTN_RIGHT = 0x111
+private const val EVDEV_BTN_MIDDLE = 0x112
+private const val EVDEV_BTN_SIDE = 0x113
+private const val EVDEV_BTN_EXTRA = 0x114
+private const val MOUSE_SYNTHESIZED_BACK_WINDOW_MS = 250L
+internal const val NAVIGATION_POINTER_BUTTON_MASK =
+    MotionEvent.BUTTON_TERTIARY or
+        MotionEvent.BUTTON_SECONDARY or
+        MotionEvent.BUTTON_BACK or
+        MotionEvent.BUTTON_FORWARD
+private const val POINTER_BUTTON_MASK =
+    MotionEvent.BUTTON_PRIMARY or NAVIGATION_POINTER_BUTTON_MASK
+
+/**
+ * Normalize one Surface-local absolute pointer coordinate to canonical wire units.
+ */
+internal fun directDisplayPointerPosition(
+    x: Float,
+    y: Float,
+    width: Int,
+    height: Int,
+): DirectDisplayPointerPosition? {
+    if (!x.isFinite() || !y.isFinite() || width <= 0 || height <= 0) {
+        return null
+    }
+    return DirectDisplayPointerPosition(
+        ((x.toDouble() / width.toDouble()).coerceIn(0.0, 1.0) * 0xffff).roundToInt(),
+        ((y.toDouble() / height.toDouble()).coerceIn(0.0, 1.0) * 0xffff).roundToInt(),
+    )
+}
+
+/**
+ * Convert Android pointer-wheel axes to one positioned protocol high-resolution update.
  *
  * <p>Android reports one conventional detent as one axis unit; protocol-v1 uses 120 units.
  * Direction is preserved unchanged on both axes.
  */
 internal fun directDisplayScrollUpdate(
+    position: DirectDisplayPointerPosition,
     verticalAxis: Float,
     horizontalAxis: Float,
-): DirectDisplayScrollUpdate? {
+): DirectDisplayPointerUpdate.Scroll? {
     if (!verticalAxis.isFinite() || !horizontalAxis.isFinite()) {
         return null
     }
@@ -1294,7 +1691,7 @@ internal fun directDisplayScrollUpdate(
     return if (vertical == 0 && horizontal == 0) {
         null
     } else {
-        DirectDisplayScrollUpdate(vertical, horizontal)
+        DirectDisplayPointerUpdate.Scroll(position, vertical, horizontal)
     }
 }
 
