@@ -41,8 +41,15 @@ internal data class DirectDisplaySettings(
         require(bitrateKbps in DirectDisplayBitratePolicy.BITRATE_KBPS_RANGE) {
             "bitrateKbps is outside the Direct Display product range"
         }
+        require(isSupportedMicrophoneBitrateKbps(microphoneBitrateKbps)) {
+            "microphoneBitrateKbps is outside the Direct Display product allowlist"
+        }
     }
 }
+
+/** Return whether a microphone bitrate is one of the exact values exposed by the product UI. */
+private fun isSupportedMicrophoneBitrateKbps(value: Int): Boolean =
+    value == 32 || value == 64 || value == 96 || value == 128
 
 /**
  * Pure recommendation policy for the Direct Display bitrate slider.
@@ -178,7 +185,10 @@ internal class DirectDisplayPreferenceStore private constructor(
         val enableAudioFx = readBoolean(AUDIO_FX_KEY) ?: DEFAULT_AUDIO_FX
         val enableMicrophone = readBoolean(MIC_ENABLED_KEY) ?: DEFAULT_MIC_ENABLED
         val microphoneBitrateKbps =
-            readInt(MIC_BITRATE_KEY) ?: DEFAULT_MIC_BITRATE
+            readString(MIC_BITRATE_KEY)
+                ?.toIntOrNull()
+                ?.takeIf(::isSupportedMicrophoneBitrateKbps)
+                ?: DEFAULT_MIC_BITRATE
         return DirectDisplaySettings(
             resolution.width,
             resolution.height,

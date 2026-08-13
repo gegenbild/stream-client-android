@@ -594,7 +594,7 @@ interface QuicTransport : Closeable {
      * Send one complete preface-free INPUT_RELIABLE notification.
      *
      * <p>The transport prepends the Reliable Input Lane preface exactly once, on the first
-     * accepted 72-byte notification. Rejection means no bytes from this notification were queued.
+     * accepted notification. Rejection means no bytes from this notification were queued.
      *
      * @param frame Canonical message envelope and payload copied synchronously.
      * @return Whether native retained the complete reliable notification.

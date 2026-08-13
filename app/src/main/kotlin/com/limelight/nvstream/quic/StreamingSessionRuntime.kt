@@ -1,6 +1,7 @@
 package com.limelight.nvstream.quic
 
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveLimits
 import com.limelight.nvstream.quic.transport.VideoReceiveLimits
@@ -59,7 +60,7 @@ class StreamingSessionRequest(
         require(port in MINIMUM_PORT..MAXIMUM_PORT) {
             "port must be between $MINIMUM_PORT and $MAXIMUM_PORT"
         }
-        require(capabilityBits and CAPABILITY_MASK.inv() == 0L) {
+        require(capabilityBits and StreamingAdmissionResponse.CAPABILITY_MASK.inv() == 0L) {
             "capabilityBits contains undefined protocol-v1 bits"
         }
         requireCanonicalSoftwareVersion(retainedSoftwareVersion)
@@ -69,7 +70,6 @@ class StreamingSessionRequest(
         const val HOST_ID_BYTES = 16
         const val MINIMUM_PORT = 1
         const val MAXIMUM_PORT = 65_535
-        const val CAPABILITY_MASK = 0xffL
     }
 }
 
@@ -669,6 +669,14 @@ interface StreamingSessionHandle : Closeable {
     fun confirmVideoRecovery(frameId: Long): Boolean
 
     /**
+     * Submit one reliable physical-keyboard edge to the authenticated direct-display input sender.
+     *
+     * @param update Immutable USB HID edge and post-edge modifier snapshot.
+     * @return Exact input-sender disposition.
+     */
+    fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult
+
+    /**
      * Submit one canonical touch update to the authenticated direct-display input sender.
      *
      * <p>This method is non-blocking. Reliable lifecycle edges are either retained or fail the
@@ -804,6 +812,14 @@ internal interface StreamingSessionActor : Closeable {
      * @return Whether an outstanding recovery consumed the confirmation.
      */
     fun confirmVideoRecovery(frameId: Long): Boolean
+
+    /**
+     * Submit one canonical direct-display physical-keyboard edge.
+     *
+     * @param update Immutable USB HID edge and post-edge modifier snapshot.
+     * @return Exact actor disposition.
+     */
+    fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult
 
     /**
      * Submit one canonical direct-display touch update.
@@ -1001,6 +1017,9 @@ internal class StreamingSessionRuntime(
 
         override fun confirmVideoRecovery(frameId: Long): Boolean = confirmVideoRecoveryFromHandle(session, frameId)
 
+        override fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult =
+            sendDirectDisplayKeyFromHandle(session, update)
+
         override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
             sendDirectDisplayTouchFromHandle(session, update)
 
@@ -1081,7 +1100,7 @@ internal class StreamingSessionRuntime(
         listener: StreamingSessionListener,
     ): StreamingSessionStartResult {
         ClientProofTranscript.requireLength(hostId, HOST_ID_BYTES, "hostId")
-        require(capabilityBits and CAPABILITY_MASK.inv() == 0L) {
+        require(capabilityBits and StreamingAdmissionResponse.CAPABILITY_MASK.inv() == 0L) {
             "capabilityBits contains undefined protocol-v1 bits"
         }
         requireCanonicalSoftwareVersion(softwareVersionUtf8)
@@ -2161,6 +2180,30 @@ internal class StreamingSessionRuntime(
     }
 
     /**
+     * Route one physical-keyboard edge only through the exact current READY session.
+     *
+     * @param session Session captured by the public handle.
+     * @param update Immutable USB HID edge and post-edge modifier snapshot.
+     * @return Exact actor disposition or NOT_READY for a stale handle.
+     */
+    private fun sendDirectDisplayKeyFromHandle(
+        session: Session,
+        update: DirectDisplayKeyUpdate,
+    ): DirectDisplayInputSubmitResult {
+        val actor =
+            synchronized(this) {
+                if (sessions[session.key] !== session ||
+                    session.snapshot.state != StreamingSessionState.READY
+                ) {
+                    null
+                } else {
+                    session.actor
+                }
+            } ?: return DirectDisplayInputSubmitResult.NOT_READY
+        return actor.sendDirectDisplayKey(update)
+    }
+
+    /**
      * Route one input update only through the exact current READY session.
      *
      * <p>The actor performs the stronger direct-session STREAMING and authenticated-input-sender
@@ -2802,7 +2845,6 @@ internal class StreamingSessionRuntime(
 
     companion object {
         private const val HOST_ID_BYTES = 16
-        private const val CAPABILITY_MASK = 0xffL
 
         /** Maximum simultaneous runtime-owned Streaming sessions. */
         const val MAXIMUM_SESSIONS = 32

@@ -32,6 +32,7 @@ import com.limelight.nvstream.quic.audio.DirectDisplayAudioSink
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioStartResult
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
@@ -434,6 +435,48 @@ class DirectDisplayStreamControllerTest {
             assertEquals(1, videoConsumer.replacementCancelCalls.get())
             assertTrue(controller.model.acceptedVideo === predecessor.video)
             assertEquals(0, handle.closeCalls.get())
+        } finally {
+            controller.close()
+        }
+    }
+
+    /** Verifies physical-keyboard edges reach only the SESSION_READY direct session. */
+    @Test
+    fun keyUpdatesRouteOnlyThroughActiveDirectSession() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val controller = controller(gateway)
+        val down = DirectDisplayKeyUpdate(0x0007, 0x0004, true, 0)
+        val up = DirectDisplayKeyUpdate(0x0007, 0x0004, false, 0)
+        try {
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                controller.submitKeyUpdate(down),
+            )
+            negotiateThroughStartResponse(gateway, handle, controller)
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                controller.submitKeyUpdate(down),
+            )
+
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                controller.submitKeyUpdate(down),
+            )
+            handle.keySubmitResult = DirectDisplayInputSubmitResult.FAILED
+            assertEquals(
+                DirectDisplayInputSubmitResult.FAILED,
+                controller.submitKeyUpdate(up),
+            )
+            assertEquals(listOf(down, up), handle.keyUpdates)
+
+            controller.stop()
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                controller.submitKeyUpdate(up),
+            )
+            assertEquals(listOf(down, up), handle.keyUpdates)
         } finally {
             controller.close()
         }
@@ -2301,6 +2344,7 @@ class DirectDisplayStreamControllerTest {
         val replacementPrepareCalls = AtomicInteger()
         val replacementCommitCalls = AtomicInteger()
         val replacementCancelCalls = AtomicInteger()
+        val keyUpdates = ArrayList<DirectDisplayKeyUpdate>()
         val touchUpdates = ArrayList<DirectDisplayTouchUpdate>()
         val closeCalls = AtomicInteger()
         var startRequest: StartSessionRequest? = null
@@ -2316,6 +2360,7 @@ class DirectDisplayStreamControllerTest {
         var requestFreshIdrFailure: RuntimeException? = null
         var confirmedRecoveryFrameId = 0L
         var touchSubmitResult = DirectDisplayInputSubmitResult.ACCEPTED
+        var keySubmitResult = DirectDisplayInputSubmitResult.ACCEPTED
 
         override fun sendGetHostInfoRequest(): Long? = null
 
@@ -2374,6 +2419,11 @@ class DirectDisplayStreamControllerTest {
             confirmVideoRecoveryCalls.incrementAndGet()
             confirmedRecoveryFrameId = frameId
             return false
+        }
+
+        override fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult {
+            keyUpdates.add(update)
+            return keySubmitResult
         }
 
         override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult {

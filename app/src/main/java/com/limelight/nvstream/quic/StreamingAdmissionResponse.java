@@ -18,11 +18,16 @@ public final class StreamingAdmissionResponse {
      * Capability for the client-to-host microphone DATAGRAM.
      */
     public static final long CAPABILITY_MIC_DATAGRAM = 1L << 7;
+    /**
+     * Capability for reliable physical-keyboard HID edges.
+     */
+    public static final long CAPABILITY_PHYSICAL_KEYBOARD = 1L << 8;
+
 
     /**
      * Mask of every defined protocol-v1 capability bit.
      */
-    public static final long CAPABILITY_MASK = 0xffL;
+    public static final long CAPABILITY_MASK = 0x1ffL;
 
     private final long capabilityBits;
     private final byte[] hostId;

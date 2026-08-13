@@ -58,6 +58,8 @@ class DirectDisplayPreferenceStoreTest {
         assertEquals(1L, settings.frameRateDenominator)
         assertEquals(10_000, settings.bitrateKbps)
         assertFalse(settings.enableAudioFx)
+        assertFalse(settings.enableMicrophone)
+        assertEquals(64, settings.microphoneBitrateKbps)
     }
 
     /** Valid allowlisted values are retained exactly, including raw kbps. */
@@ -69,6 +71,8 @@ class DirectDisplayPreferenceStoreTest {
             .putString(DirectDisplayPreferenceStore.FPS_KEY, "90")
             .putInt(DirectDisplayPreferenceStore.BITRATE_KBPS_KEY, 19_999)
             .putBoolean(DirectDisplayPreferenceStore.AUDIO_FX_KEY, true)
+            .putBoolean(DirectDisplayPreferenceStore.MIC_ENABLED_KEY, true)
+            .putString(DirectDisplayPreferenceStore.MIC_BITRATE_KEY, "96")
             .commit()
 
         val settings = store.read()
@@ -79,6 +83,8 @@ class DirectDisplayPreferenceStoreTest {
         assertEquals(1L, settings.frameRateDenominator)
         assertEquals(19_999, settings.bitrateKbps)
         assertTrue(settings.enableAudioFx)
+        assertTrue(settings.enableMicrophone)
+        assertEquals(96, settings.microphoneBitrateKbps)
     }
 
     /** Every value in the exact product arrays is accepted without an implicit alternative. */
@@ -132,17 +138,53 @@ class DirectDisplayPreferenceStoreTest {
             listOf("30", "60", "90", "120"),
             application.resources.getStringArray(R.array.fps_values).toList(),
         )
+        assertEquals(
+            listOf("32", "64", "96", "128"),
+            application.resources.getStringArray(R.array.mic_bitrate_values).toList(),
+        )
     }
 
     /** The typed snapshot cannot be constructed outside the same exact UI allowlist. */
     @Test
     fun typedSettingsEnforceProductAllowlist() {
         assertThrows(IllegalArgumentException::class.java) {
-            DirectDisplaySettings(3440, 1440, 60, 1, 20_000, false)
+            DirectDisplaySettings(3440, 1440, 60, 1, 20_000, false, false, 64)
         }
         assertThrows(IllegalArgumentException::class.java) {
-            DirectDisplaySettings(1920, 1080, 2_997, 50, 20_000, false)
+            DirectDisplaySettings(1920, 1080, 2_997, 50, 20_000, false, false, 64)
         }
+        assertThrows(IllegalArgumentException::class.java) {
+            DirectDisplaySettings(1920, 1080, 60, 1, 20_000, false, true, 48)
+        }
+    }
+
+    /** Microphone bitrate accepts only canonical strings from the product selection list. */
+    @Test
+    fun microphoneBitrateRequiresExactStringAllowlist() {
+        for ((value, expected) in
+            listOf(
+                "32" to 32,
+                "64" to 64,
+                "96" to 96,
+                "128" to 128,
+                "" to 64,
+                "64 " to 64,
+                "48" to 64,
+                "129" to 64,
+            )
+        ) {
+            preferences
+                .edit()
+                .putString(DirectDisplayPreferenceStore.MIC_BITRATE_KEY, value)
+                .commit()
+            assertEquals("microphone bitrate for $value", expected, store.read().microphoneBitrateKbps)
+        }
+
+        preferences
+            .edit()
+            .putInt(DirectDisplayPreferenceStore.MIC_BITRATE_KEY, 96)
+            .commit()
+        assertEquals(64, store.read().microphoneBitrateKbps)
     }
 
     /** A malformed resolution falls back without discarding valid FPS, bitrate, or Audio FX. */
@@ -360,12 +402,14 @@ class DirectDisplayPreferenceStoreTest {
         }
     }
 
-    /** The typed store owns the exact four keys declared by the minimal settings UI. */
+    /** The typed store owns the exact keys declared by the minimal settings UI. */
     @Test
     fun keysRemainStableAtTheSettingsBoundary() {
         assertEquals("list_resolution", DirectDisplayPreferenceStore.RESOLUTION_KEY)
         assertEquals("list_fps", DirectDisplayPreferenceStore.FPS_KEY)
         assertEquals("seekbar_bitrate_kbps", DirectDisplayPreferenceStore.BITRATE_KBPS_KEY)
         assertEquals("checkbox_enable_audiofx", DirectDisplayPreferenceStore.AUDIO_FX_KEY)
+        assertEquals("checkbox_enable_microphone", DirectDisplayPreferenceStore.MIC_ENABLED_KEY)
+        assertEquals("list_mic_bitrate", DirectDisplayPreferenceStore.MIC_BITRATE_KEY)
     }
 }

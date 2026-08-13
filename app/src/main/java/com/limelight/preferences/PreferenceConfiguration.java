@@ -1020,7 +1020,21 @@ private static int getFramePacingValue(Context context) {
         config.stickyModifierKey = prefs.getBoolean(CHECKBOX_ENABLE_STICKY_MODIFIER_KEY_VIRTUAL_KEYBOARD, DEFAULT_ENABLE_STICKY_MODIFIER_KEY_VIRTUAL_KEYBOARD);
         config.enableAudioFx = prefs.getBoolean(ENABLE_AUDIO_FX_PREF_STRING, DEFAULT_ENABLE_AUDIO_FX);
         config.enableMicrophone = prefs.getBoolean(ENABLE_MIC_PREF_STRING, DEFAULT_ENABLE_MIC);
-        config.microphoneBitrate = prefs.getInt(MIC_BITRATE_PREF_STRING, DEFAULT_MIC_BITRATE);
+        Object microphoneBitrate = prefs.getAll().get(MIC_BITRATE_PREF_STRING);
+        if (microphoneBitrate instanceof Number) {
+            config.microphoneBitrate = ((Number) microphoneBitrate).intValue();
+        }
+        else if (microphoneBitrate instanceof String) {
+            try {
+                config.microphoneBitrate = Integer.parseInt((String) microphoneBitrate);
+            }
+            catch (NumberFormatException e) {
+                config.microphoneBitrate = DEFAULT_MIC_BITRATE;
+            }
+        }
+        else {
+            config.microphoneBitrate = DEFAULT_MIC_BITRATE;
+        }
         config.reduceRefreshRate = prefs.getBoolean(REDUCE_REFRESH_RATE_PREF_STRING, DEFAULT_REDUCE_REFRESH_RATE);
         config.fullRange = prefs.getBoolean(FULL_RANGE_PREF_STRING, DEFAULT_FULL_RANGE);
         config.gamepadTouchpadAsMouse = prefs.getBoolean(GAMEPAD_TOUCHPAD_AS_MOUSE_PREF_STRING, DEFAULT_GAMEPAD_TOUCHPAD_AS_MOUSE);

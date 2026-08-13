@@ -1,6 +1,7 @@
 package com.limelight.nvstream.quic
 
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
@@ -818,6 +819,9 @@ class RouteRacingStreamingSessionActorTest {
         override fun requestFreshIdr(): Long? = 12
 
         override fun confirmVideoRecovery(frameId: Long): Boolean = true
+
+        override fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult =
+            DirectDisplayInputSubmitResult.ACCEPTED
 
         override fun sendDirectDisplayTouch(update: DirectDisplayTouchUpdate): DirectDisplayInputSubmitResult =
             DirectDisplayInputSubmitResult.ACCEPTED

@@ -3,6 +3,7 @@ package com.limelight.nvstream.quic
 import com.limelight.LimeLog
 import com.limelight.nvstream.jni.ProtocolV1Bridge
 import com.limelight.nvstream.quic.input.DirectDisplayInputCodec
+import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
@@ -2267,6 +2268,60 @@ internal class StreamingQuicConnectionActor
                 encoded?.let { Arrays.fill(it, 0.toByte()) }
             }
             return correlationId
+        }
+
+        /**
+         * Submit one physical-keyboard edge through the exact active direct-display input sender.
+         *
+         * <p>Keyboard edges are reliable and share the touch input sequence space. Any native
+         * rejection fails the connection closed rather than leaving Host key state ambiguous.
+         *
+         * @param update Immutable USB HID edge and post-edge modifier snapshot.
+         * @return Exact transport disposition.
+         */
+        fun sendDirectDisplayKey(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult {
+            var fatalFailure = false
+            val result =
+                synchronized(terminalPublicationLock) {
+                    if (terminalClaim != TerminalClaim.NONE ||
+                        closeRequested.get() ||
+                        state != State.READY ||
+                        directSessionState != DirectSessionState.STREAMING ||
+                        replacementState == ReplacementState.COMMIT_PENDING ||
+                        !directInputSenderReady ||
+                        !isCapabilityNegotiated(
+                            StreamingAdmissionResponse.CAPABILITY_PHYSICAL_KEYBOARD,
+                        )
+                    ) {
+                        return@synchronized DirectDisplayInputSubmitResult.NOT_READY
+                    }
+                    val sequence = nextInputSequence
+                    val encoded =
+                        try {
+                            inputCodec.encodeReliableKeyEdge(sequence, update)
+                        } catch (_: IllegalArgumentException) {
+                            fatalFailure = true
+                            return@synchronized DirectDisplayInputSubmitResult.FAILED
+                        } catch (_: IllegalStateException) {
+                            fatalFailure = true
+                            return@synchronized DirectDisplayInputSubmitResult.FAILED
+                        }
+                    try {
+                        if (transport.sendDirectInputReliable(encoded)) {
+                            nextInputSequence = incrementInputSequence(sequence)
+                            DirectDisplayInputSubmitResult.ACCEPTED
+                        } else {
+                            fatalFailure = true
+                            DirectDisplayInputSubmitResult.FAILED
+                        }
+                    } finally {
+                        Arrays.fill(encoded, 0.toByte())
+                    }
+                }
+            if (fatalFailure) {
+                requestClose(RESOURCE_LIMIT_CODE)
+            }
+            return result
         }
 
         /**

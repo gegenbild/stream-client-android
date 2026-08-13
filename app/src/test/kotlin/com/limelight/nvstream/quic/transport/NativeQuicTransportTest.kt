@@ -2267,6 +2267,14 @@ class NativeQuicTransportTest {
             return true
         }
 
+        override fun sendDirectMicDatagram(
+            handle: Long,
+            datagram: ByteArray,
+        ): Boolean {
+            assertEquals(0x12345678L, handle)
+            return true
+        }
+
         override fun close(
             handle: Long,
             appCode: Long,

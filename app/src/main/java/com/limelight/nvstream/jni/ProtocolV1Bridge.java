@@ -727,6 +727,40 @@ public final class ProtocolV1Bridge {
     }
 
     /**
+     * Encode one canonical reliable direct-display physical-keyboard edge.
+     *
+     * <p>The returned frame contains the INPUT_RELIABLE notification envelope and its strict
+     * KEY_EDGE payload. It deliberately excludes the Reliable Input Lane preface, which the
+     * transport prepends exactly once.
+     *
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param usagePage Nonzero unsigned 16-bit USB HID usage page.
+     * @param usage Nonzero unsigned 16-bit usage within {@code usagePage}.
+     * @param pressed Whether this is a press rather than a release.
+     * @param modifiers Unsigned 8-bit boot-keyboard modifier state after this edge.
+     * @return Complete preface-free INPUT_RELIABLE notification.
+     */
+    public static byte[] encodeDirectInputKeyEdge(
+            long inputSequence,
+            int usagePage,
+            int usage,
+            boolean pressed,
+            int modifiers) {
+        byte[] encoded =
+                nativeEncodeDirectInputKeyEdge(
+                        inputSequence,
+                        usagePage,
+                        usage,
+                        pressed,
+                        modifiers);
+        if (encoded == null) {
+            throw new IllegalStateException(
+                    "Native protocol-v1 KEY_EDGE encoder returned no result");
+        }
+        return encoded;
+    }
+
+    /**
      * Encode one canonical reliable direct-display touch lifecycle edge.
      *
      * <p>The returned frame contains the INPUT_RELIABLE notification envelope and its strict
@@ -976,6 +1010,13 @@ public final class ProtocolV1Bridge {
     private static native byte[] nativeEncodePostReadyPingResponse(
             long correlationId,
             byte[] token);
+
+    private static native byte[] nativeEncodeDirectInputKeyEdge(
+            long inputSequence,
+            int usagePage,
+            int usage,
+            boolean pressed,
+            int modifiers);
 
     private static native byte[] nativeEncodeDirectInputTouchEdge(
             long inputSequence,

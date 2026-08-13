@@ -3,6 +3,7 @@ package com.limelight
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.hardware.input.InputManager
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.Build
@@ -10,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.View
@@ -26,6 +28,8 @@ import com.limelight.nvstream.quic.audio.DirectDisplayAudioFailure
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioListener
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioRenderer
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayKeyboardMapper
+import com.limelight.nvstream.quic.input.DirectDisplayKeyMappingResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchBatch
 import com.limelight.nvstream.quic.input.DirectDisplayTouchMapper
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
@@ -78,7 +82,9 @@ internal fun DirectDisplaySettings.toDirectDisplayMediaPreferences(): DirectDisp
  * revision and opaque-ID equality before START_SESSION. There is no application launch RPC and
  * no Desktop, primary, label, ordinal, geometry, or index fallback.
  */
-class DirectDisplayStreamActivity : AppCompatActivity() {
+class DirectDisplayStreamActivity :
+    AppCompatActivity(),
+    InputManager.InputDeviceListener {
     private val timeoutHandler = Handler(Looper.getMainLooper())
     private val timeoutScheduler =
         DirectDisplayStreamTimeoutScheduler { delayMillis, action ->
@@ -98,10 +104,13 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
     private lateinit var switchScreenButton: Button
     private val orientationPolicy = DirectDisplayStreamOrientationPolicy()
     private val touchMapper = DirectDisplayTouchMapper()
+    private val keyboardMapper = DirectDisplayKeyboardMapper()
     private var gateway: PairedQuicHostsGateway? = null
     private var launchTarget: DirectDisplayLaunchTarget? = null
     private var videoPreferences: DirectDisplayVideoPreferences? = null
     private var enableAudioFx = false
+    private var inputManager: InputManager? = null
+    private var inputDeviceListenerRegistered = false
     private var controller: DirectDisplayStreamController? = null
     private var decoder: DirectDisplayVideoDecoder? = null
     private var audioRenderer: DirectDisplayAudioRenderer? = null
@@ -156,6 +165,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
         overlayView = findViewById(R.id.direct_display_stream_overlay)
         switchScreenButton = findViewById(R.id.direct_display_stream_switch_screen)
         videoSurface.holder.addCallback(surfaceCallback)
+        inputManager = getSystemService(InputManager::class.java)
         videoSurface.setOnTouchListener(::onVideoSurfaceTouch)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             videoSurface.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
@@ -180,7 +190,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
             }
         }
         switchScreenButton.setOnClickListener {
-            cancelActiveTouches()
+            releaseActiveInput()
             if (controller?.loadReplacementScreens() != true) {
                 Toast
                     .makeText(
@@ -231,6 +241,10 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
      */
     override fun onStart() {
         super.onStart()
+        if (!inputDeviceListenerRegistered) {
+            inputManager?.registerInputDeviceListener(this, timeoutHandler)
+            inputDeviceListenerRegistered = inputManager != null
+        }
         activityStarted = true
         startStreamIfReady()
     }
@@ -252,7 +266,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
      */
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         if (!hasFocus) {
-            cancelActiveTouches()
+            releaseActiveInput()
         }
         super.onWindowFocusChanged(hasFocus)
     }
@@ -263,6 +277,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
     override fun onStop() {
         activityStarted = false
         stopActiveStream()
+        unregisterInputDeviceListener()
         super.onStop()
     }
 
@@ -272,7 +287,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
     override fun onDestroy() {
         activityStarted = false
         activityDestroyed = true
-        stopActiveStream()
+        unregisterInputDeviceListener()
         mediaRetirementCoordinator.close()
         timeoutHandler.removeCallbacksAndMessages(null)
         videoSurface.holder.removeCallback(surfaceCallback)
@@ -456,7 +471,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
      * cannot accumulate stale vendor calls or race new media ownership.
      */
     private fun stopActiveStream() {
-        cancelActiveTouches()
+        releaseActiveInput()
         suppressScreenPickerDismiss = true
         screenPickerDialog?.dismiss()
         screenPickerDialog = null
@@ -594,6 +609,80 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
     }
 
     /**
+     * Route one physical-keyboard event to the active Direct Display Stream.
+     *
+     * <p>Unsupported and non-alphabetic-device keys retain normal Android behavior. Supported
+     * physical keys are consumed even while input is not ready so a streamed key cannot also
+     * activate local Activity UI.
+     *
+     * @param event Android physical-keyboard event.
+     * @return Whether this Activity or Android consumed the event.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val device = event.device ?: inputManager?.getInputDevice(event.deviceId)
+        if (device?.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC ||
+            overlayView.visibility == View.VISIBLE
+        ) {
+            return super.dispatchKeyEvent(event)
+        }
+        return when (val mapping = keyboardMapper.map(event)) {
+            DirectDisplayKeyMappingResult.Unsupported -> super.dispatchKeyEvent(event)
+            DirectDisplayKeyMappingResult.Consumed -> true
+            is DirectDisplayKeyMappingResult.Update -> {
+                if (controller?.submitKeyUpdate(mapping.value) !=
+                    DirectDisplayInputSubmitResult.ACCEPTED
+                ) {
+                    keyboardMapper.clear()
+                }
+                true
+            }
+        }
+    }
+
+    /** Observe a newly attached input device. No state exists until its first accepted key down. */
+    override fun onInputDeviceAdded(deviceId: Int) = Unit
+
+    /** Release owned keys when a device ceases to be an alphabetic keyboard. */
+    override fun onInputDeviceChanged(deviceId: Int) {
+        val device = inputManager?.getInputDevice(deviceId)
+        if (device?.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+            releaseKeyboardUpdates(keyboardMapper.releaseDevice(deviceId))
+        }
+    }
+
+    /** Release every key owned by a detached physical keyboard. */
+    override fun onInputDeviceRemoved(deviceId: Int) {
+        releaseKeyboardUpdates(keyboardMapper.releaseDevice(deviceId))
+    }
+
+    /** Release touch and keyboard ownership before local UI or lifecycle state takes focus. */
+    private fun releaseActiveInput() {
+        releaseKeyboardUpdates(keyboardMapper.releaseAll())
+        cancelActiveTouches()
+    }
+
+    /** Submit reliable key releases until the exact input sender stops accepting them. */
+    private fun releaseKeyboardUpdates(updates: List<com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate>) {
+        val activeController = controller
+        for (update in updates) {
+            if (activeController?.submitKeyUpdate(update) !=
+                DirectDisplayInputSubmitResult.ACCEPTED
+            ) {
+                keyboardMapper.clear()
+                return
+            }
+        }
+    }
+
+    /** Remove this Activity from process-wide input-device callbacks exactly once. */
+    private fun unregisterInputDeviceListener() {
+        if (inputDeviceListenerRegistered) {
+            inputManager?.unregisterInputDeviceListener(this)
+            inputDeviceListenerRegistered = false
+        }
+    }
+
+    /**
      * Emit reliable per-contact cancellation before local input ownership disappears.
      */
     private fun cancelActiveTouches() {
@@ -614,7 +703,7 @@ class DirectDisplayStreamActivity : AppCompatActivity() {
             )
         ) {
             DirectDisplayStreamBackAction.SHOW_OVERLAY -> {
-                cancelActiveTouches()
+                releaseActiveInput()
                 overlayView.visibility = View.VISIBLE
             }
 

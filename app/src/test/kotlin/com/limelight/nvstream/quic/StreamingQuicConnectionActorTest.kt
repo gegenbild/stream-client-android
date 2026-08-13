@@ -2,6 +2,7 @@ package com.limelight.nvstream.quic
 
 import com.limelight.nvstream.quic.input.DirectDisplayInputCodec
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchContact
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
@@ -674,6 +675,80 @@ class StreamingQuicConnectionActorTest {
                     encoded.any { it != 0.toByte() }
                 },
             )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /**
+     * Verifies negotiated keyboard edges share the touch sequence, retain modifier snapshots, and
+     * overwrite every transient reliable frame after native accepts it.
+     */
+    @Test
+    fun directPhysicalKeyboardUsesSharedSequenceAndClearsEncodedArrays() {
+        val fixture =
+            Fixture(
+                clientCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
+                hostCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
+            )
+        val controlDown = DirectDisplayKeyUpdate(0x0007, 0x00e0, true, 0x01)
+        val aDown = DirectDisplayKeyUpdate(0x0007, 0x0004, true, 0x01)
+        val aUp = DirectDisplayKeyUpdate(0x0007, 0x0004, false, 0x01)
+        val controlUp = DirectDisplayKeyUpdate(0x0007, 0x00e0, false, 0x00)
+        try {
+            fixture.becomeDirectStreaming()
+            assertEquals(
+                DirectDisplayInputSubmitResult.ACCEPTED,
+                fixture.actor.sendDirectDisplayTouch(
+                    directTouchUpdate(DirectDisplayTouchPhase.DOWN),
+                ),
+            )
+            for (update in listOf(controlDown, aDown, aUp, controlUp)) {
+                assertEquals(
+                    DirectDisplayInputSubmitResult.ACCEPTED,
+                    fixture.actor.sendDirectDisplayKey(update),
+                )
+            }
+
+            assertEquals(listOf(1L), fixture.inputCodec.calls.map { it.inputSequence })
+            assertEquals(listOf(2L, 3L, 4L, 5L), fixture.inputCodec.keyCalls.map { it.inputSequence })
+            assertEquals(
+                listOf(controlDown, aDown, aUp, controlUp),
+                fixture.inputCodec.keyCalls.map { it.update },
+            )
+            assertEquals(5, fixture.transport.reliableInputFrames.size)
+            assertTrue(
+                fixture.inputCodec.encodedReferences.all { encoded ->
+                    encoded.all { it == 0.toByte() }
+                },
+            )
+            assertTrue(
+                fixture.transport.reliableInputReferences.all { encoded ->
+                    encoded.all { it == 0.toByte() }
+                },
+            )
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    /** Verifies an unnegotiated Host never receives or encodes physical-keyboard input. */
+    @Test
+    fun directPhysicalKeyboardRequiresNegotiatedCapability() {
+        val fixture = Fixture()
+        try {
+            fixture.becomeDirectStreaming()
+
+            assertEquals(
+                DirectDisplayInputSubmitResult.NOT_READY,
+                fixture.actor.sendDirectDisplayKey(
+                    DirectDisplayKeyUpdate(0x0007, 0x0004, true, 0),
+                ),
+            )
+            assertTrue(fixture.inputCodec.keyCalls.isEmpty())
+            assertTrue(fixture.transport.reliableInputFrames.isEmpty())
             assertNull(fixture.failed.get())
         } finally {
             fixture.close()
@@ -4197,6 +4272,8 @@ class StreamingQuicConnectionActorTest {
             return acceptInputDatagram.get()
         }
 
+        override fun sendDirectMicDatagram(datagram: ByteArray): Boolean = true
+
         override fun close(appCode: Long) {
             closeCalls.incrementAndGet()
             lastCloseCode.set(appCode)
@@ -4517,8 +4594,22 @@ class StreamingQuicConnectionActorTest {
             val contact: DirectDisplayTouchContact,
         )
 
+        data class KeyCall(
+            val inputSequence: Long,
+            val update: DirectDisplayKeyUpdate,
+        )
+
         val calls = CopyOnWriteArrayList<Call>()
+        val keyCalls = CopyOnWriteArrayList<KeyCall>()
         val encodedReferences = CopyOnWriteArrayList<ByteArray>()
+
+        override fun encodeReliableKeyEdge(
+            inputSequence: Long,
+            update: DirectDisplayKeyUpdate,
+        ): ByteArray {
+            keyCalls.add(KeyCall(inputSequence, update))
+            return ByteArray(62) { 0x49 }.also(encodedReferences::add)
+        }
 
         override fun encodeReliableTouchEdge(
             inputSequence: Long,

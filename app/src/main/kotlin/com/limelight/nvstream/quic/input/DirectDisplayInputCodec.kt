@@ -20,12 +20,24 @@ enum class DirectDisplayInputSubmitResult {
 }
 
 /**
- * Canonical wire-codec boundary for direct-display touch input.
+ * Canonical wire-codec boundary for direct-display input.
  *
- * <p>The connection actor owns the shared input sequence. Implementations receive one immutable
- * contact and return a newly owned complete frame suitable for the exact QUIC lane.
+ * <p>The connection actor owns the shared input sequence. Implementations return a newly owned
+ * complete frame suitable for the exact QUIC lane.
  */
 internal interface DirectDisplayInputCodec {
+    /**
+     * Encode one reliable physical-keyboard edge.
+     *
+     * @param inputSequence Nonzero unsigned 32-bit shared input sequence.
+     * @param update Immutable USB HID edge and post-edge modifier snapshot.
+     * @return Complete preface-free INPUT_RELIABLE notification.
+     */
+    fun encodeReliableKeyEdge(
+        inputSequence: Long,
+        update: DirectDisplayKeyUpdate,
+    ): ByteArray
+
     /**
      * Encode one reliable touch lifecycle edge.
      *
@@ -57,6 +69,18 @@ internal interface DirectDisplayInputCodec {
  * Production codec backed by the shared moonlight-common-c implementation.
  */
 internal object NativeDirectDisplayInputCodec : DirectDisplayInputCodec {
+    override fun encodeReliableKeyEdge(
+        inputSequence: Long,
+        update: DirectDisplayKeyUpdate,
+    ): ByteArray =
+        ProtocolV1Bridge.encodeDirectInputKeyEdge(
+            inputSequence,
+            update.usagePage,
+            update.usage,
+            update.pressed,
+            update.modifiers,
+        )
+
     override fun encodeReliableTouchEdge(
         inputSequence: Long,
         update: DirectDisplayTouchUpdate,

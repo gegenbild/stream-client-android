@@ -43,6 +43,8 @@ class DirectDisplayStreamActivityTest {
                 1,
                 19_999,
                 true,
+                false,
+                64,
             ).toDirectDisplayMediaPreferences()
 
         assertEquals(2560, selected.video.width)

@@ -163,6 +163,13 @@
    MOONLIGHT_PROTOCOL_V1_CLIENT_HELLO_RESPONSE_PAYLOAD_SIZE)
 
 /**
+ * @brief Exact complete preface-free reliable KEY_EDGE notification size.
+ */
+#define KEY_EDGE_NOTIFICATION_SIZE                                             \
+  (MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +                               \
+   MOONLIGHT_PROTOCOL_V1_KEY_EDGE_PAYLOAD_SIZE)
+
+/**
  * @brief Exact complete preface-free reliable TOUCH_EDGE notification size.
  */
 #define TOUCH_EDGE_NOTIFICATION_SIZE                                           \
@@ -1257,6 +1264,81 @@ static bool touch_geometry_is_in_range(jint x, jint y, jint pressure,
          major <= (jint)UINT16_MAX && minor >= 0 && minor <= (jint)UINT16_MAX &&
          rotation_centidegrees >= (jint)INT16_MIN &&
          rotation_centidegrees <= (jint)INT16_MAX;
+}
+
+/**
+ * @brief Encode one canonical reliable direct-display KEY_EDGE notification.
+ *
+ * @param env JNI environment.
+ * @param clazz Ignored declaring class.
+ * @param input_sequence Nonzero unsigned 32-bit shared input sequence.
+ * @param usage_page Nonzero USB HID usage page.
+ * @param usage Nonzero usage within the page.
+ * @param pressed Whether this is a press edge.
+ * @param modifiers Post-edge USB HID boot-keyboard modifier state.
+ * @return Complete preface-free notification, or null with an exception
+ * pending.
+ */
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeDirectInputKeyEdge(
+    JNIEnv *env, jclass clazz, jlong input_sequence, jint usage_page,
+    jint usage, jboolean pressed, jint modifiers) {
+  MoonlightProtocolV1KeyEdge edge;
+  MoonlightProtocolV1MessageEnvelope envelope;
+  uint8_t encoded[KEY_EDGE_NOTIFICATION_SIZE];
+  size_t payload_size = 0;
+  MoonlightProtocolResult result;
+  jbyteArray output = NULL;
+  (void)clazz;
+  memset(&edge, 0, sizeof(edge));
+  memset(&envelope, 0, sizeof(envelope));
+  memset(encoded, 0, sizeof(encoded));
+
+  if (input_sequence <= 0 || (uint64_t)input_sequence > UINT32_MAX ||
+      usage_page <= 0 || usage_page > (jint)UINT16_MAX ||
+      usage <= 0 || usage > (jint)UINT16_MAX ||
+      modifiers < 0 || modifiers > (jint)UINT8_MAX) {
+    throw_illegal_argument(
+        env, "KEY_EDGE numeric field is outside its wire range");
+    goto cleanup;
+  }
+
+  edge.input_sequence = (uint32_t)input_sequence;
+  edge.usage_page = (uint16_t)usage_page;
+  edge.usage = (uint16_t)usage;
+  edge.pressed = pressed == JNI_FALSE ? 0u : 1u;
+  edge.modifiers = (uint8_t)modifiers;
+  result = MoonlightProtocolV1EncodeKeyEdgePayload(
+      &edge, encoded + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
+      MOONLIGHT_PROTOCOL_V1_KEY_EDGE_PAYLOAD_SIZE, &payload_size);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "KEY_EDGE payload", result);
+    goto cleanup;
+  }
+  if (payload_size != MOONLIGHT_PROTOCOL_V1_KEY_EDGE_PAYLOAD_SIZE) {
+    throw_illegal_state(env, "KEY_EDGE encoder returned a noncanonical size");
+    goto cleanup;
+  }
+
+  envelope.message_type = MOONLIGHT_PROTOCOL_V1_MESSAGE_INPUT_RELIABLE;
+  envelope.flags = MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_NOTIFICATION;
+  envelope.payload_length = (uint32_t)payload_size;
+  envelope.status = MOONLIGHT_PROTOCOL_V1_STATUS_OK;
+  envelope.correlation_id = 0;
+  result = MoonlightProtocolV1EncodeMessageEnvelope(
+      &envelope, MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_PAYLOAD_MAX, encoded,
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE);
+  if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    throw_protocol_result(env, "KEY_EDGE notification envelope", result);
+    goto cleanup;
+  }
+  output = create_byte_array(env, encoded, sizeof(encoded));
+
+cleanup:
+  secure_clear(encoded, sizeof(encoded));
+  secure_clear(&envelope, sizeof(envelope));
+  secure_clear(&edge, sizeof(edge));
+  return output;
 }
 
 /**

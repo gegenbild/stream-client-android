@@ -25,6 +25,7 @@ import com.limelight.nvstream.quic.audio.DirectDisplayAudioSink
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioStartResult
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementCommitResult
@@ -3465,6 +3466,36 @@ internal class DirectDisplayStreamController(
             if (failure is VirtualMachineError || failure is ThreadDeath) {
                 throw failure
             }
+        }
+    }
+
+    /**
+     * Submit one physical-keyboard edge only to the exact active direct-display session.
+     *
+     * @param update Immutable USB HID edge and post-edge modifier snapshot.
+     * @return Exact actor disposition, or NOT_READY outside the active direct session.
+     */
+    fun submitKeyUpdate(update: DirectDisplayKeyUpdate): DirectDisplayInputSubmitResult {
+        val currentHandle =
+            synchronized(lock) {
+                if (!closed &&
+                    (
+                        currentModel.state == DirectDisplayStreamState.WAITING_FOR_VIDEO ||
+                            currentModel.state == DirectDisplayStreamState.STREAMING
+                    )
+                ) {
+                    handle
+                } else {
+                    null
+                }
+            } ?: return DirectDisplayInputSubmitResult.NOT_READY
+        return try {
+            currentHandle.sendDirectDisplayKey(update)
+        } catch (failure: Throwable) {
+            if (failure is VirtualMachineError || failure is ThreadDeath) {
+                throw failure
+            }
+            DirectDisplayInputSubmitResult.FAILED
         }
     }
 

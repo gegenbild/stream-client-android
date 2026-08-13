@@ -41,7 +41,7 @@ class ProductManifestBoundaryTest {
         assertTrue(declaredComponents.containsAll(REQUIRED_PRODUCT_COMPONENTS))
     }
 
-    /** The installed product requests only transport, action-scoped QR capture, and guards. */
+    /** The installed product requests only transport, capture, microphone, and platform guard permissions. */
     @Test
     fun manifestExposesOnlyProductPermissionsAndNoLegacyHardwareRequirements() {
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -57,6 +57,7 @@ class ProductManifestBoundaryTest {
             permissions.all { permission ->
                 permission == Manifest.permission.INTERNET ||
                     permission == Manifest.permission.CAMERA ||
+                    permission == Manifest.permission.RECORD_AUDIO ||
                     permission.endsWith(DYNAMIC_RECEIVER_PERMISSION_SUFFIX)
             },
         )

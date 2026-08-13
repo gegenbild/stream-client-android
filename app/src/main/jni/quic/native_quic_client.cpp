@@ -93,6 +93,10 @@ constexpr std::size_t MAX_NATIVE_HANDLES =
     64; ///< Process-wide Java-owned connection cap.
 constexpr std::size_t MAX_RETIRED_MEDIA_GENERATIONS =
     8; ///< Bounded stale-DATAGRAM wire-ID retirement fence.
+constexpr std::size_t MIN_RELIABLE_INPUT_FRAME_BYTES =
+    MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
+    MOONLIGHT_PROTOCOL_V1_KEY_EDGE_PAYLOAD_SIZE; ///< Exact preface-free
+                                                 ///< KEY_EDGE notification.
 constexpr std::size_t MAX_RELIABLE_INPUT_FRAME_BYTES =
     MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
     MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE; ///< Exact preface-free
@@ -133,6 +137,7 @@ constexpr QUIC_REGISTRATION_CONFIG REGISTRATION_CONFIG{
 
 static_assert(sizeof(REGULAR_EXPORTER_LABEL) == 33);
 static_assert(sizeof(PINNED_MSQUIC_GIT_HASH) == 41);
+static_assert(MIN_RELIABLE_INPUT_FRAME_BYTES == 62);
 static_assert(MAX_RELIABLE_INPUT_FRAME_BYTES == 72);
 static_assert(MAX_INPUT_DATAGRAM_BYTES == 40);
 
@@ -599,27 +604,44 @@ bool valid_host_text(std::string_view host) noexcept {
  * @return Whether the frame is exactly one bounded INPUT_RELIABLE notification.
  */
 bool valid_reliable_input_frame(std::span<const std::uint8_t> frame) noexcept {
-  if (frame.size() != MAX_RELIABLE_INPUT_FRAME_BYTES) {
+  if (frame.size() < MIN_RELIABLE_INPUT_FRAME_BYTES ||
+      frame.size() > MAX_RELIABLE_INPUT_FRAME_BYTES) {
     return false;
   }
   MoonlightProtocolV1MessageEnvelope envelope{};
   if (MoonlightProtocolV1DecodeMessageEnvelope(
           frame.data(), frame.size(),
-          MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE,
+          MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_PAYLOAD_MAX,
           &envelope) != MOONLIGHT_PROTOCOL_RESULT_OK ||
       envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_INPUT_RELIABLE ||
       envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_NOTIFICATION ||
       envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
-      envelope.correlation_id != 0 ||
-      envelope.payload_length !=
-          MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE) {
+      envelope.correlation_id != 0) {
+    return false;
+  }
+  if (
+      frame.size() !=
+      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + envelope.payload_length
+  ) {
     return false;
   }
 
-  MoonlightProtocolV1TouchEdge edge{};
-  return MoonlightProtocolV1DecodeTouchEdgePayload(
-             frame.data() + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-             envelope.payload_length, &edge) == MOONLIGHT_PROTOCOL_RESULT_OK;
+
+  const auto *payload =
+      frame.data() + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE;
+  if (envelope.payload_length == MOONLIGHT_PROTOCOL_V1_KEY_EDGE_PAYLOAD_SIZE) {
+    MoonlightProtocolV1KeyEdge edge{};
+    return MoonlightProtocolV1DecodeKeyEdgePayload(
+               payload, envelope.payload_length, &edge) ==
+           MOONLIGHT_PROTOCOL_RESULT_OK;
+  }
+  if (envelope.payload_length == MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE) {
+    MoonlightProtocolV1TouchEdge edge{};
+    return MoonlightProtocolV1DecodeTouchEdgePayload(
+               payload, envelope.payload_length, &edge) ==
+           MOONLIGHT_PROTOCOL_RESULT_OK;
+  }
+  return false;
 }
 
 /**
@@ -4200,7 +4222,8 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendDirectI
     return JNI_FALSE;
   }
   const jsize length = env->GetArrayLength(frame);
-  if (static_cast<std::size_t>(length) != MAX_RELIABLE_INPUT_FRAME_BYTES) {
+  if (static_cast<std::size_t>(length) < MIN_RELIABLE_INPUT_FRAME_BYTES ||
+      static_cast<std::size_t>(length) > MAX_RELIABLE_INPUT_FRAME_BYTES) {
     return JNI_FALSE;
   }
   std::vector<std::uint8_t> bytes;

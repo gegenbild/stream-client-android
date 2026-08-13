@@ -929,6 +929,8 @@ class PairingQuicConnectionActorTest {
 
         override fun sendDirectInputDatagram(datagram: ByteArray): Boolean = false
 
+        override fun sendDirectMicDatagram(datagram: ByteArray): Boolean = false
+
         override fun close(appCode: Long) {
             closeCalls.incrementAndGet()
             lastCloseCode.set(appCode)

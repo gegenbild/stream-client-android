@@ -27,7 +27,7 @@ class StreamSettingsProductBoundaryTest {
     private val application: Application
         get() = ApplicationProvider.getApplicationContext()
 
-    /** The settings resource contains exactly four Direct Display inputs and two categories. */
+    /** The settings resource contains exactly six Direct Display inputs and two categories. */
     @Test
     fun preferencesExposeOnlyDirectDisplayInputs() {
         assertEquals(
@@ -38,6 +38,8 @@ class StreamSettingsProductBoundaryTest {
                 "seekbar_bitrate_kbps",
                 "category_audio_settings",
                 "checkbox_enable_audiofx",
+                "checkbox_enable_microphone",
+                "list_mic_bitrate",
             ),
             preferenceKeys(),
         )
