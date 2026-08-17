@@ -1,6 +1,7 @@
 [submodule "app/src/main/jni/moonlight-core/moonlight-common-c"]
 	path = app/src/main/jni/moonlight-core/moonlight-common-c
-	url = https://github.com/ClassicOldSong/moonlight-common-c
+	url = git@github.com:0WD0/moonlight-common-c.git
+	branch = sunshine-artemis
 [submodule "third-party/msquic"]
 	path = third-party/msquic
 	url = https://github.com/0WD0/msquic.git
