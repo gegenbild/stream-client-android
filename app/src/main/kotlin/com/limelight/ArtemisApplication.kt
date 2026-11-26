@@ -2,6 +2,7 @@ package com.limelight
 
 import android.app.Application
 import com.limelight.nvstream.quic.QuicSecurityRuntime
+import com.limelight.nvstream.quic.transport.RouteChangeMonitor
 
 /**
  * Process owner for Artemis application services.
@@ -39,5 +40,6 @@ class ArtemisApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         quicSecurityRuntime
+        RouteChangeMonitor.install(this)
     }
 }

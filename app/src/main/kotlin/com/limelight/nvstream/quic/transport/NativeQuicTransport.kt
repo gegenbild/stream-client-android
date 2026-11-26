@@ -62,6 +62,13 @@ internal interface NativeQuicBindings {
     ): Boolean
 
     /**
+     * Move a promoted connection to the local address the system now routes to the Host from.
+     *
+     * @return Whether the connection moved.
+     */
+    fun followCurrentRoute(handle: Long): Boolean
+
+    /**
      * Publish the admitted connection's streams.
      */
     fun promote(handle: Long): Boolean
@@ -300,6 +307,7 @@ class NativeQuicTransport internal constructor(
             throw failure
         }
         handle = createdHandle
+        RouteChangeMonitor.register(this)
     }
 
     override fun start(config: QuicTransportConfig): Boolean = startInternal(config, null)
@@ -634,6 +642,17 @@ class NativeQuicTransport internal constructor(
         }
     }
 
+    /**
+     * Move the connection to the currently routed local address after a network change.
+     *
+     * @return Whether the connection moved.
+     */
+    fun followCurrentRoute(): Boolean =
+        isGenerationActive(generation) &&
+            synchronized(nativeCallLock) {
+                isGenerationActive(generation) && bindings.followCurrentRoute(handle)
+            }
+
     override fun close() {
         close(DEFAULT_APP_CODE)
     }
@@ -841,6 +860,7 @@ class NativeQuicTransport internal constructor(
      * Invalidate callback admission and overwrite every queued owner before native shutdown.
      */
     private fun prepareOwnerClose() {
+        RouteChangeMonitor.unregister(this)
         activeGeneration.compareAndSet(generation, INVALID_GENERATION)
         callbackProxy.invalidate()
         outboundSendBudget.clear()
@@ -1668,6 +1688,9 @@ class NativeQuicTransport internal constructor(
         ): Boolean
 
         @JvmStatic
+        private external fun nativeFollowCurrentRoute(handle: Long): Boolean
+
+        @JvmStatic
         private external fun nativeClose(
             handle: Long,
             appCode: Long,
@@ -1800,6 +1823,9 @@ class NativeQuicTransport internal constructor(
                 handle: Long,
                 datagram: ByteArray,
             ): Boolean = nativeSendDirectMicDatagram(handle, datagram)
+
+            override fun followCurrentRoute(handle: Long): Boolean =
+                nativeFollowCurrentRoute(handle)
 
             override fun close(
                 handle: Long,

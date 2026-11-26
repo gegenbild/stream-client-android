@@ -2282,6 +2282,11 @@ class NativeQuicTransportTest {
             return true
         }
 
+        override fun followCurrentRoute(handle: Long): Boolean {
+            assertEquals(0x12345678L, handle)
+            return false
+        }
+
         override fun close(
             handle: Long,
             appCode: Long,

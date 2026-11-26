@@ -16,6 +16,8 @@
 
 #include <jni.h>
 #include <msquic.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -748,6 +750,30 @@ bool valid_early_hello(std::span<const std::uint8_t> bytes) noexcept {
              bytes.data() + envelope_offset +
                  MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
              envelope.payload_length, &hello) == MOONLIGHT_PROTOCOL_RESULT_OK;
+}
+
+/**
+ * @brief Ask the kernel which local address it would now send from to reach
+ * `remote`.
+ *
+ * Connecting a UDP socket sends nothing; it only resolves the route, so the
+ * answer follows the current default network and any VPN routes the way the
+ * connection's own packets would.
+ */
+bool routed_source_address(const QUIC_ADDR &remote, QUIC_ADDR &source) noexcept {
+  const bool ipv6 = QuicAddrGetFamily(&remote) == QUIC_ADDRESS_FAMILY_INET6;
+  const int fd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return false;
+  }
+  const socklen_t remote_length =
+      ipv6 ? sizeof(remote.Ipv6) : sizeof(remote.Ipv4);
+  socklen_t source_length = sizeof(source);
+  const bool resolved =
+      connect(fd, &remote.Ip, remote_length) == 0 &&
+      getsockname(fd, &source.Ip, &source_length) == 0;
+  ::close(fd);
+  return resolved;
 }
 
 /**
@@ -1625,6 +1651,52 @@ public:
       return false;
     }
     return true;
+  }
+
+  /**
+   * @brief Move the connection to the local address the system now routes to
+   * the Host from.
+   *
+   * After the device changes networks its old address is gone, but MsQuic
+   * keeps sending from it until the idle timeout closes the connection.
+   * Rebinding to the routed address makes MsQuic migrate instead: the Host
+   * validates the new path in one round trip and the session continues. A
+   * connection through a VPN keeps its tunnel address and is left alone.
+   *
+   * @return Whether the connection moved to a new local address.
+   */
+  bool follow_current_route() noexcept {
+    const QUIC_API_TABLE *api = nullptr;
+    HQUIC connection = nullptr;
+    {
+      std::lock_guard lg{state_lock_};
+      if (cleanup_started_ || close_requested_ || phase_ != phase_e::promoted ||
+          !connection_ || !api_) {
+        return false;
+      }
+      api = api_;
+      connection = connection_;
+      ++active_native_calls_;
+    }
+    native_call_release_t release{*this};
+
+    QUIC_ADDR remote{};
+    QUIC_ADDR local{};
+    std::uint32_t remote_size = sizeof(remote);
+    std::uint32_t local_size = sizeof(local);
+    QUIC_ADDR routed{};
+    if (QUIC_FAILED(api->GetParam(connection, QUIC_PARAM_CONN_REMOTE_ADDRESS,
+                                  &remote_size, &remote)) ||
+        QUIC_FAILED(api->GetParam(connection, QUIC_PARAM_CONN_LOCAL_ADDRESS,
+                                  &local_size, &local)) ||
+        !routed_source_address(remote, routed) ||
+        QuicAddrCompareIp(&routed, &local)) {
+      return false;
+    }
+    QuicAddrSetPort(&routed, 0);
+    return QUIC_SUCCEEDED(api->SetParam(connection,
+                                        QUIC_PARAM_CONN_LOCAL_ADDRESS,
+                                        sizeof(routed), &routed));
   }
 
   /**
@@ -4365,6 +4437,25 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendDirectM
   }
   return connection->send_direct_mic_datagram(std::move(bytes)) ? JNI_TRUE
                                                                 : JNI_FALSE;
+}
+
+/**
+ * @brief Move a promoted connection to the currently routed local address.
+ *
+ * @param env Current JNI environment.
+ * @param clazz NativeQuicTransport class.
+ * @param handle Opaque native handle.
+ * @return Whether the connection moved to a new local address.
+ */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeFollowCurrentRoute(
+    JNIEnv *env, jclass clazz, jlong handle) {
+  (void)env;
+  (void)clazz;
+  using namespace artemis::quic;
+  auto connection = resolve_handle(static_cast<std::int64_t>(handle));
+  return connection && connection->follow_current_route() ? JNI_TRUE
+                                                          : JNI_FALSE;
 }
 
 /**
