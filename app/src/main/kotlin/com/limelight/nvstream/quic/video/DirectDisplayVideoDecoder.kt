@@ -28,7 +28,22 @@ internal fun supportsDirectDisplayHevc(width: Int, height: Int, rateNumerator: L
             setInteger(MediaFormat.KEY_PROFILE, if (hdr10) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 else MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
             setFloat(MediaFormat.KEY_FRAME_RATE, rateNumerator.toFloat() / rateDenominator)
         }
-        MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(query) != null
+        val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        if (hdr10) {
+            codecs.codecInfos.any { codec ->
+                !codec.isEncoder &&
+                    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) codec.isHardwareAccelerated
+                     else !DirectDisplayVideoCodecPolicy.isKnownSoftwareCodec(codec.name)) &&
+                    codec.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) } &&
+                    runCatching {
+                        val caps = codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                        caps.profileLevels.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 } &&
+                            caps.isFormatSupported(query)
+                    }.getOrDefault(false)
+            }
+        } else {
+            codecs.findDecoderForFormat(query) != null
+        }
     } catch (_: RuntimeException) {
         false
     }
@@ -711,6 +726,7 @@ private class AndroidMediaCodecVideoBackend(
             } else {
                 !softwareOnly
             }
+        if (format.hdr10 && !hardwareAccelerated) return null
         val alias =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && codecInfo.isAlias
         val capabilities =

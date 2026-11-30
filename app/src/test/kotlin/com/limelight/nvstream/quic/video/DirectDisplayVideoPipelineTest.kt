@@ -354,6 +354,9 @@ class DirectDisplayVideoPipelineTest {
                 acceptedVideo(profile = 0),
                 acceptedVideo(profile = 110),
                 acceptedVideo(bitDepth = 10),
+                acceptedVideo(codec = QuicVideoCodec.HEVC, profile = 2, bitDepth = 10),
+                acceptedVideo(codec = QuicVideoCodec.HEVC, profile = 1, bitDepth = 10, dynamicRange = QuicVideoDynamicRange.HDR10),
+                acceptedVideo(codec = QuicVideoCodec.HEVC, profile = 2, bitDepth = 8, dynamicRange = QuicVideoDynamicRange.HDR10),
                 acceptedVideo(chroma = QuicVideoChroma.YUV444),
                 acceptedVideo(dynamicRange = QuicVideoDynamicRange.HDR10),
             )
@@ -375,6 +378,21 @@ class DirectDisplayVideoPipelineTest {
             } finally {
                 pipeline.close()
             }
+        }
+    }
+
+    @Test
+    fun hdr10RequiresMain10AndReachesDecoderConfiguration() {
+        val factory = FakeBackendFactory()
+        val pipeline = pipeline(factory)
+        try {
+            val hdr = acceptedVideo(codec = QuicVideoCodec.HEVC, profile = 2, bitDepth = 10,
+                dynamicRange = QuicVideoDynamicRange.HDR10)
+            assertEquals(DirectDisplayVideoConfigureResult.ACCEPTED, pipeline.configure(hdr))
+            assertTrue(factory.created.await(2, TimeUnit.SECONDS))
+            assertTrue(factory.formats.single().hdr10)
+        } finally {
+            pipeline.close()
         }
     }
 

@@ -211,7 +211,8 @@ class StartSessionRequest(
      */
     fun accepts(response: StartSessionResponse): Boolean =
         retainedCodecPreferences.contains(response.video.codec) &&
-            response.video.bitrateKbps <= bitrateKbps
+            response.video.bitrateKbps <= bitrateKbps &&
+            response.video.dynamicRange == dynamicRange && response.video.chroma == chroma
 
     override fun toString(): String =
         "StartSessionRequest(width=$width, height=$height, " +

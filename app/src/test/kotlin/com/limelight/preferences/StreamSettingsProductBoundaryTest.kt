@@ -40,6 +40,7 @@ class StreamSettingsProductBoundaryTest {
                 "checkbox_direct_display_immediate_video",
                 "checkbox_legacy_streaming_minor",
                 "video_format",
+                "checkbox_enable_hdr",
                 "category_audio_settings",
                 "checkbox_enable_audiofx",
                 "checkbox_enable_microphone",
