@@ -601,9 +601,11 @@ class DirectDisplayStreamActivity :
         }
         touchMapper.mapMotionEvent(touchedView, event)?.let { batch ->
             if (submitTouchBatch(batch) && trace != null) {
+                // Reliable input acceptance returns synchronously after native StreamSend.
+                val submitReturnedNs = System.nanoTime()
                 val eventNs =
                     if (Build.VERSION.SDK_INT >= 34) event.eventTimeNanos else event.eventTime * 1_000_000L
-                trace.recordTouchDown(eventNs, callbackNs)
+                trace.recordTouchDown(eventNs, callbackNs, submitReturnedNs)
             }
         }
         return true

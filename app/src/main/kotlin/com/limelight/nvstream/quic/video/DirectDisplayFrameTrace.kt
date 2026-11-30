@@ -21,9 +21,11 @@ internal class DirectDisplayFrameTrace private constructor(
     private var touchOrdinal = 0L
 
     /** Single-finger gesture starts, numbered independently of video frames in each trace. */
-    fun recordTouchDown(eventNs: Long, callbackNs: Long) {
+    fun recordTouchDown(eventNs: Long, callbackNs: Long, submitReturnedNs: Long) {
         synchronized(lock) {
-            record("touch_down", ++touchOrdinal, callbackNs, eventNs)
+            val ordinal = ++touchOrdinal
+            record("touch_down", ordinal, callbackNs, eventNs)
+            record("touch_submit_return", ordinal, time = submitReturnedNs)
         }
     }
 
