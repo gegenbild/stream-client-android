@@ -11,7 +11,11 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 REPOSITORY_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 readonly REPOSITORY_ROOT
-readonly MSQUIC_SOURCE="${REPOSITORY_ROOT}/third-party/msquic"
+MSQUIC_SOURCE="${REPOSITORY_ROOT}/third-party/msquic"
+if [[ ! -d "${MSQUIC_SOURCE}/src/inc" ]]; then
+    MSQUIC_SOURCE="$(cd -- "${REPOSITORY_ROOT}/../.." && pwd)/third_party/msquic"
+fi
+readonly MSQUIC_SOURCE
 readonly EXPECTED_MSQUIC_COMMIT="5895bf3e1bc35a4f0701b4054b7bc3369ca4dd95"
 readonly EXPECTED_NDK_REVISION="27.3.13750724"
 readonly BUILD_ROOT="${MSQUIC_ANDROID_BUILD_DIR:-${SCRIPT_DIR}/cmake-build-arm64-api21}"
