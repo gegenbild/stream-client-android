@@ -297,7 +297,7 @@ interface DirectDisplayVideoDecoderListener {
 /**
  * Android-independent immutable codec configuration consumed by a decoder backend.
  *
- * @property profile H.264 `profile_idc`.
+ * @property profile Negotiated AVC or HEVC `profile_idc`.
  * @property width Exact negotiated visible width.
  * @property height Exact negotiated visible height.
  * @property frameRateNumerator Reduced frame-rate numerator.
@@ -638,7 +638,7 @@ internal class DirectDisplayVideoPipeline(
      * <p>The caller must not read or mutate [accessUnit] after invoking this method. Ownership is
      * transferred for every return value, including rejection.
      *
-     * @param accessUnit Complete H.264 Annex-B access unit.
+     * @param accessUnit Complete Annex-B access unit.
      * @param frameId Nonzero protocol frame identifier in `[1, 2^31 - 1]`.
      * @param keyFrame Whether this access unit is independently decodable.
      * @param codecConfigurationGeneration Exact negotiated generation.

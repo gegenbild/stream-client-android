@@ -44,7 +44,7 @@ internal class DirectDisplayAnnexBInputPlan private constructor(
         target: ByteBuffer,
     ) {
         require(target.remaining() >= byteCount) {
-            "target cannot hold the planned H.264 input"
+            "target cannot hold the planned video input"
         }
         ranges.forEach { range ->
             check(
@@ -52,7 +52,7 @@ internal class DirectDisplayAnnexBInputPlan private constructor(
                     range.length > 0 &&
                     range.offset <= source.size - range.length,
             ) {
-                "planned H.264 range is outside its source access unit"
+                "planned video range is outside its source access unit"
             }
             target.put(source, range.offset, range.length)
         }
@@ -73,10 +73,10 @@ internal class DirectDisplayAnnexBInputPlan private constructor(
             byteCount: Int,
         ): DirectDisplayAnnexBInputPlan {
             require(ranges.isNotEmpty()) {
-                "an H.264 input plan requires at least one range"
+                "a video input plan requires at least one range"
             }
             require(byteCount > 0) {
-                "an H.264 input plan requires bytes"
+                "a video input plan requires bytes"
             }
             return DirectDisplayAnnexBInputPlan(kind, ranges.toList(), byteCount)
         }

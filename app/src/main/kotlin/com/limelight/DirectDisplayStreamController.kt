@@ -168,7 +168,7 @@ internal enum class DirectDisplayStreamFailure {
     /** A typed event violated attempt, generation, or correlation ownership. */
     PROTOCOL_FAILED,
 
-    /** The negotiated H.264 configuration could not initialize the decoder. */
+    /** The negotiated video configuration could not initialize the decoder. */
     VIDEO_DECODER_FAILED,
 
     /** The bounded Video pipeline rejected a complete access unit. */
@@ -252,7 +252,7 @@ internal interface DirectDisplayVideoConsumer {
     fun cancelReplacement(): Boolean
 
     /**
-     * Transfer one complete H.264 Annex-B access unit.
+     * Transfer one complete Annex-B access unit.
      *
      * @param accessUnit Independently owned complete access unit.
      * @param frameId Nonzero protocol frame identifier.
@@ -3226,7 +3226,7 @@ internal class DirectDisplayStreamController(
      * Transfer one exact current-generation access unit to the bounded decoder.
      *
      * @param eventAttempt Attempt captured by the runtime listener.
-     * @param event Complete native-reassembled H.264 access unit.
+     * @param event Complete native-reassembled video access unit.
      */
     private fun handleVideoAccessUnit(
         eventAttempt: Long,
@@ -3900,7 +3900,7 @@ internal class DirectDisplayStreamController(
      * @property handle Exact READY handle.
      * @property generation Exact READY generation.
      * @property request Immutable exact-session readiness request.
-     * @property video Exact accepted H.264 configuration.
+     * @property video Exact accepted video configuration.
      * @property startAudio Whether this reservation owns the first AudioTrack start call.
      */
     private data class DecoderConfigure(
