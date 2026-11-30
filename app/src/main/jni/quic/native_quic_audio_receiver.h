@@ -12,6 +12,7 @@
 #include <moonlight/protocol/media.h>
 #include <opus_multistream.h>
 #include <span>
+#include <stream_wire_audio.h>
 
 namespace artemis::quic {
 
@@ -158,197 +159,20 @@ public:
   void reset() noexcept;
 
 private:
-  /** @brief Total fixed rows in one 4+2 Audio FEC block. */
-  static constexpr std::size_t AUDIO_TOTAL_SHARDS =
-      MOONLIGHT_PROTOCOL_V1_AUDIO_DATA_SHARDS +
-      MOONLIGHT_PROTOCOL_V1_AUDIO_PARITY_SHARDS;
-
-  /**
-   * @brief Bounded storage for one canonical coding shard.
-   */
-  struct stored_shard_t {
-    std::array<std::uint8_t, MOONLIGHT_PROTOCOL_V1_AUDIO_CODING_SHARD_MAX>
-        bytes{};    ///< Exact coding bytes in the prefix selected by the block.
-    bool present{}; ///< Whether this wire row has been received.
-  };
-
-  /**
-   * @brief One independently shaped fixed 4+2 Audio FEC block.
-   */
-  struct block_t {
-    std::array<stored_shard_t, AUDIO_TOTAL_SHARDS>
-        shards{}; ///< Six wire-row-ordered bounded coding shards.
-    std::uint64_t first_pcm_sample_index{}; ///< Chronological block authority.
-    std::uint32_t fec_block_id{}; ///< Redundant wrapping wire block serial.
-    std::uint16_t coding_shard_bytes{};  ///< Exact per-block coding size.
-    std::uint8_t received_shard_count{}; ///< Distinct retained wire rows.
-    bool invalid{};     ///< Whether a conflicting shard invalidated this block.
-    bool initialized{}; ///< Whether immutable block metadata is populated.
-  };
-
-  /**
-   * @brief Per-channel duplicate admission classification.
-   */
-  enum class sequence_admission_e {
-    fresh,     ///< Previously unseen serial inside or ahead of the window.
-    duplicate, ///< Exact serial already has a retained descriptor.
-    expired,   ///< Serial is at least 256 positions behind the newest value.
-  };
-
-  /**
-   * @brief Bounded descriptor for one outer Audio channel sequence.
-   */
-  struct sequence_record_t {
-    std::uint64_t first_pcm_sample_index{}; ///< Inner chronological authority.
-    std::uint32_t sequence{};               ///< Exact per-channel outer serial.
-    std::uint32_t fec_block_id{};           ///< Inner wrapping block serial.
-    std::uint16_t shard_index{};            ///< Inner fixed 4+2 wire row.
-    std::uint16_t coding_shard_bytes{};     ///< Inner per-block coding size.
-    bool present{}; ///< Whether this ring entry names [sequence].
-  };
-
-  /**
-   * @brief One independent per-channel 256-sequence reorder window.
-   */
-  struct sequence_window_t {
-    std::array<sequence_record_t, 256>
-        records{}; ///< Sequence-indexed duplicate descriptor ring.
-    std::uint32_t highest_sequence{}; ///< Newest serial observed.
-    bool initialized{}; ///< Whether [highest_sequence] is meaningful.
-  };
-
-  /**
-   * @brief Adopt already validated configuration and decoder ownership.
-   *
-   * @param config Exact active Audio context.
-   * @param callback Synchronous PCM consumer.
-   * @param decoder Created instance-owned Opus decoder.
-   */
   audio_receiver_t(audio_receiver_config_t config, pcm_callback_t callback,
                    OpusMSDecoder *decoder) noexcept;
-
-  /**
-   * @brief Select the independent sequence window for a parsed channel.
-   *
-   * @param is_parity Whether the DATAGRAM belongs to Audio parity.
-   * @return Mutable exact per-channel sequence window.
-   */
-  sequence_window_t &sequence_window(bool is_parity) noexcept;
-
-  /**
-   * @brief Admit or identify one parsed per-channel sequence.
-   *
-   * @param view Fully validated Audio DATAGRAM view.
-   * @return Fresh, duplicate, or expired classification.
-   */
-  sequence_admission_e
-  admit_sequence(const MoonlightProtocolV1AudioDatagramView &view) noexcept;
-
-  /**
-   * @brief Test a duplicate against its retained non-payload descriptor.
-   *
-   * @param view Fully validated duplicate candidate.
-   * @return Whether every recorded header field is identical.
-   */
-  bool duplicate_metadata_matches(
-      const MoonlightProtocolV1AudioDatagramView &view) const noexcept;
-
-  /**
-   * @brief Find a retained block by exact PCM sample authority.
-   *
-   * @param first_pcm_sample_index Candidate aligned block start.
-   * @return Window index or [MAX_IN_FLIGHT_AUDIO_BLOCKS] when absent.
-   */
-  std::size_t find_block(std::uint64_t first_pcm_sample_index) const noexcept;
-
-  /**
-   * @brief Insert one empty block at a sorted bounded window position.
-   *
-   * @param view First parsed shard establishing immutable block metadata.
-   * @param index Insertion index in `[0, block_count_]`.
-   */
-  void begin_block(const MoonlightProtocolV1AudioDatagramView &view,
-                   std::size_t index) noexcept;
-
-  /**
-   * @brief Overwrite and remove one retained block.
-   *
-   * @param index Existing sorted window index.
-   */
-  void remove_block(std::size_t index) noexcept;
-
-  /**
-   * @brief Drop every retained FEC block.
-   */
-  void clear_blocks() noexcept;
-
-  /**
-   * @brief Test whether a block can be decoded or conclusively concealed.
-   *
-   * @param block Candidate retained block.
-   * @return Whether FEC has four survivors or the block is invalid.
-   */
-  static bool block_is_ready(const block_t &block) noexcept;
-
-  /**
-   * @brief Decode and synchronously deliver one retained or wholly absent
-   * block.
-   *
-   * @param block Retained block, or null for four wholly absent intervals.
-   * @param first_pcm_sample_index Exact chronological output position.
-   * @param result Aggregate operation result to update.
-   * @return Whether decode and callback delivery succeeded.
-   */
-  bool emit_block(block_t *block, std::uint64_t first_pcm_sample_index,
-                  audio_receive_result_t &result) noexcept;
-
-  /**
-   * @brief Drain consecutive ready blocks from the chronological window edge.
-   *
-   * @param result Aggregate operation result to update.
-   * @return Whether every attempted output succeeded.
-   */
-  bool drain_ready(audio_receive_result_t &result) noexcept;
-
-  /**
-   * @brief Advance an initialized timeline until a new block fits two
-   * intervals.
-   *
-   * @param newer_first_pcm_sample_index Newer block start requiring room.
-   * @param result Aggregate operation result to update.
-   * @return Whether bounded PLC and callbacks succeeded.
-   */
-  bool make_room_for(std::uint64_t newer_first_pcm_sample_index,
-                     audio_receive_result_t &result) noexcept;
-
-  /**
-   * @brief Reset only the Opus predictive decoder state.
-   *
-   * @return Whether libopus accepted the reset request.
-   */
-  bool reset_decoder() noexcept;
-
-  /**
-   * @brief Reset receiver state after a terminal local output or codec failure.
-   */
-  void reset_after_failure() noexcept;
-
-  audio_receiver_config_t config_; ///< Immutable active protocol context.
-  pcm_callback_t callback_;        ///< Synchronous PCM consumer.
-  OpusMSDecoder *decoder_{}; ///< Instance-owned fixed stereo Opus decoder.
-  std::array<std::uint8_t, 8>
-      coefficient_storage_{}; ///< Canonical fixed 4+2 Cauchy coefficients.
-  MoonlightProtocolV1RsContext
-      rs_context_{}; ///< Immutable fixed 4+2 Reed-Solomon context.
-  std::array<block_t, MAX_IN_FLIGHT_AUDIO_BLOCKS>
-      blocks_{};              ///< Increasing PCM-index reassembly window.
-  std::size_t block_count_{}; ///< Number of populated [blocks_].
-  std::array<sequence_window_t, 2>
-      sequence_windows_{}; ///< Independent data and parity serial windows.
-  std::array<std::int16_t, AUDIO_PCM_VALUES_PER_BLOCK>
-      pcm_scratch_{};                     ///< Reused exact callback PCM block.
-  std::uint64_t next_pcm_sample_index_{}; ///< Next chronological block start,
-                                          ///< initially protocol-defined zero.
+  static std::int32_t playout(void *user, std::uint64_t sample,
+                              const StreamWireAudioPacket *packets,
+                              std::uint8_t recovered) noexcept;
+  audio_receive_result_t finish(StreamWireAudioOutcome outcome) noexcept;
+  audio_receiver_config_t config_;
+  pcm_callback_t callback_;
+  OpusMSDecoder *decoder_;
+  StreamWireAudioReceiver *receiver_;
+  std::array<std::int16_t,
+             AUDIO_CHANNEL_COUNT * MOONLIGHT_PROTOCOL_V1_AUDIO_BLOCK_SAMPLES>
+      pcm_scratch_{};
+  bool in_playout_{};
+  bool reset_pending_{};
 };
-
 } // namespace artemis::quic
