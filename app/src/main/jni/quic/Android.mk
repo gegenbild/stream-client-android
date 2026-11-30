@@ -3,6 +3,20 @@ MOONLIGHT_COMMON_C := ../../../../../../../third_party/moonlight-common-c
 
 ifeq ($(ARTEMIS_QUIC),1)
 
+ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
+STREAM_WIRE_DIR := $(abspath $(LOCAL_PATH)/../../../../../../../network/stream-wire)
+STREAM_WIRE_TARGET := $(abspath $(NDK_OUT)/stream-wire)
+STREAM_WIRE_ARCHIVE := $(STREAM_WIRE_TARGET)/aarch64-linux-android/release/libstream_wire.a
+$(STREAM_WIRE_ARCHIVE): $(STREAM_WIRE_DIR)/Cargo.toml $(STREAM_WIRE_DIR)/Cargo.lock $(STREAM_WIRE_DIR)/src/lib.rs
+	cargo build --locked --manifest-path "$(STREAM_WIRE_DIR)/Cargo.toml" --features c-api --target aarch64-linux-android --release --target-dir "$(STREAM_WIRE_TARGET)"
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := stream-wire
+LOCAL_SRC_FILES := $(STREAM_WIRE_ARCHIVE)
+LOCAL_ALLOW_MISSING_PREBUILT := true
+include $(PREBUILT_STATIC_LIBRARY)
+endif
+
 include $(CLEAR_VARS)
 LOCAL_MODULE := artemis-quic
 
@@ -19,11 +33,11 @@ LOCAL_SRC_FILES := native_quic_client.cpp \
 LOCAL_CPP_FEATURES := exceptions
 LOCAL_CPPFLAGS := -std=c++20 -Wall -Wextra -Werror -Wno-missing-braces \
                   -fvisibility=hidden -fvisibility-inlines-hidden
-LOCAL_CFLAGS := -std=c11 -Wall -Wextra -Werror -fvisibility=hidden
-LOCAL_C_INCLUDES := $(LOCAL_PATH) \
+LOCAL_CFLAGS := -DMOONLIGHT_STREAM_WIRE -std=c11 -Wall -Wextra -Werror -fvisibility=hidden
+LOCAL_C_INCLUDES := $(STREAM_WIRE_DIR)/include $(LOCAL_PATH) \
                     $(LOCAL_PATH)/$(MOONLIGHT_COMMON_C)/include
 LOCAL_SHARED_LIBRARIES := msquic
-LOCAL_STATIC_LIBRARIES := libopus
+LOCAL_STATIC_LIBRARIES := stream-wire libopus
 LOCAL_LDFLAGS += -Wl,--exclude-libs,ALL
 else
 LOCAL_SRC_FILES := native_quic_unsupported.cpp
