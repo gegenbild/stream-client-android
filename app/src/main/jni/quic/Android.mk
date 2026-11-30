@@ -7,7 +7,7 @@ ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
 STREAM_WIRE_DIR := $(abspath $(LOCAL_PATH)/../../../../../../../network/stream-wire)
 STREAM_WIRE_TARGET := $(abspath $(NDK_OUT)/stream-wire)
 STREAM_WIRE_ARCHIVE := $(STREAM_WIRE_TARGET)/aarch64-linux-android/release/libstream_wire.a
-$(STREAM_WIRE_ARCHIVE): $(STREAM_WIRE_DIR)/Cargo.toml $(STREAM_WIRE_DIR)/Cargo.lock $(STREAM_WIRE_DIR)/src/lib.rs
+$(STREAM_WIRE_ARCHIVE): $(STREAM_WIRE_DIR)/Cargo.toml $(STREAM_WIRE_DIR)/Cargo.lock $(wildcard $(STREAM_WIRE_DIR)/src/*.rs $(STREAM_WIRE_DIR)/src/*/*.rs)
 	cargo build --locked --manifest-path "$(STREAM_WIRE_DIR)/Cargo.toml" --features c-api --target aarch64-linux-android --release --target-dir "$(STREAM_WIRE_TARGET)"
 
 include $(CLEAR_VARS)
