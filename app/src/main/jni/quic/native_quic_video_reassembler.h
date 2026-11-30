@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <moonlight/protocol/media.h>
 #include <moonlight/protocol/session.h>
 #include <span>
 #include <stream_wire_video.h>
@@ -41,8 +40,10 @@ static_assert(std::numeric_limits<std::size_t>::max() >=
  * @brief Exact immutable context for one initial-profile H.264 receiver.
  */
 struct video_reassembler_config_t {
-  MoonlightProtocolV1VideoContext
-      context{}; ///< Exact active session, epoch, and shard limits.
+  std::uint32_t session_wire_id{};
+  std::uint32_t media_epoch{};
+  std::uint16_t complete_datagram_limit{};
+  std::uint16_t coding_shard_bytes{};
   std::uint32_t codec_configuration_generation{}; ///< Exact nonzero active
                                                   ///< H.264 generation.
   std::size_t maximum_access_unit_bytes{
@@ -144,6 +145,10 @@ public:
    */
   video_reassembly_result_t
   consume(std::span<const std::uint8_t> payload) noexcept;
+
+  /** @brief Consume a borrowed packet from stream_wire_decode_media. */
+  video_reassembly_result_t
+  consume_packet(const StreamWireMediaPacket *packet) noexcept;
 
   /**
    * @brief Securely overwrite and drop every retained shard.

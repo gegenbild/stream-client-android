@@ -41,8 +41,9 @@ constexpr std::size_t MAX_SYNTHESIZED_AUDIO_GAP_BLOCKS = 2U;
  * @brief Immutable inputs for one fixed-profile Audio receiver.
  */
 struct audio_receiver_config_t {
-  MoonlightProtocolV1AudioContext
-      context{}; ///< Exact active Stream Session and Audio limits.
+  std::uint32_t session_wire_id{};
+  std::uint16_t complete_datagram_limit{};
+  std::uint16_t maximum_packet_bytes{};
 };
 
 /**
@@ -110,8 +111,8 @@ public:
   /**
    * @brief Validate a full fixed Audio profile and allocate its decoder.
    *
-   * Both Audio data and parity channels must be enabled. The decoder is fixed
-   * to 48 kHz stereo with one coupled Opus stream and 240 samples per packet.
+   * The decoder uses 48 kHz stereo with one coupled Opus stream and 240 samples
+   * per packet.
    *
    * @param config Exact active Stream Session and Audio limits.
    * @param callback Synchronous owning PCM handoff.
@@ -139,6 +140,10 @@ public:
    */
   audio_receive_result_t
   consume(std::span<const std::uint8_t> payload) noexcept;
+
+  /** @brief Consume a borrowed packet from stream_wire_decode_media. */
+  audio_receive_result_t
+  consume_packet(const StreamWireMediaPacket *packet) noexcept;
 
   /**
    * @brief Finalize every interval through one inclusive playout deadline.

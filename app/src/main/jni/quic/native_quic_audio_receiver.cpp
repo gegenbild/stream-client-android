@@ -6,7 +6,6 @@
 #include "native_quic_audio_receiver.h"
 
 #include <algorithm>
-#include <limits>
 #include <new>
 #include <utility>
 
@@ -16,9 +15,9 @@ audio_receiver_t::audio_receiver_t(audio_receiver_config_t config,
                                    pcm_callback_t callback,
                                    OpusMSDecoder *decoder) noexcept
     : callback_{std::move(callback)}, decoder_{decoder},
-      receiver_{stream_wire_audio_new(config.context.session_wire_id,
-                                      config.context.complete_datagram_limit,
-                                      config.context.maximum_packet_bytes)} {}
+      receiver_{stream_wire_audio_new(config.session_wire_id,
+                                      config.complete_datagram_limit,
+                                      config.maximum_packet_bytes)} {}
 
 audio_receiver_t::~audio_receiver_t() noexcept {
   stream_wire_audio_free(receiver_);
@@ -32,9 +31,7 @@ audio_receiver_t::~audio_receiver_t() noexcept {
 std::unique_ptr<audio_receiver_t>
 audio_receiver_t::create(audio_receiver_config_t config,
                          pcm_callback_t callback) noexcept {
-  if (!callback || config.context.enabled_channels !=
-                       (MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_DATA |
-                        MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_PARITY)) {
+  if (!callback) {
     return nullptr;
   }
 
@@ -115,10 +112,19 @@ audio_receiver_t::finish(StreamWireAudioOutcome out) noexcept {
 }
 audio_receive_result_t
 audio_receiver_t::consume(std::span<const std::uint8_t> payload) noexcept {
+  StreamWireMediaPacket packet;
+  return consume_packet(
+      stream_wire_decode_media(payload.data(), payload.size(), &packet)
+          ? &packet
+          : nullptr);
+}
+
+audio_receive_result_t
+audio_receiver_t::consume_packet(const StreamWireMediaPacket *packet) noexcept {
   if (in_playout_)
     return {.status = audio_receive_status_e::resource_failure};
   in_playout_ = true;
-  return finish(stream_wire_audio_push(receiver_, payload.data(), payload.size(), playout, this));
+  return finish(stream_wire_audio_push_packet(receiver_, packet, playout, this));
 }
 
 audio_receive_result_t audio_receiver_t::expire_through(

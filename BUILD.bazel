@@ -94,7 +94,7 @@ cc_binary(
     linkstatic = True,
     additional_linker_inputs = [_EXPORTS],
     linkopts = _QUIC_LINKOPTS + [
-        "-Wl,--wrap=stream_wire_video_push",
+        "-Wl,--wrap=stream_wire_video_push_packet",
         "-pthread",
     ],
     deps = [":quic_jni", "//desktop/stream-host/interop:video_erasure"],

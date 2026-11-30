@@ -7,9 +7,6 @@
 
 #include "native_quic_security.h"
 
-#include <algorithm>
-#include <climits>
-#include <limits>
 #include <new>
 #include <utility>
 
@@ -47,9 +44,9 @@ video_reassembler_t::video_reassembler_t(
     video_reassembler_config_t config) noexcept
     : generation_{config.codec_configuration_generation},
       receiver_{stream_wire_video_new(
-          config.context.session_wire_id, config.context.media_epoch,
-          config.context.complete_datagram_limit,
-          config.context.coding_shard_bytes, config.maximum_access_unit_bytes,
+          config.session_wire_id, config.media_epoch,
+          config.complete_datagram_limit, config.coding_shard_bytes,
+          config.maximum_access_unit_bytes,
           config.codec_configuration_generation,
           config.maximum_fec_percentage)} {}
 
@@ -59,15 +56,6 @@ video_reassembler_t::~video_reassembler_t() noexcept {
 
 std::unique_ptr<video_reassembler_t>
 video_reassembler_t::create(video_reassembler_config_t config) noexcept {
-  const unsigned channels =
-      MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_DATA |
-      (config.maximum_fec_percentage
-           ? MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_PARITY
-           : 0);
-  if (config.context.enabled_channels != channels ||
-      config.context.reference_recovery_enabled) {
-    return nullptr;
-  }
   auto receiver = std::unique_ptr<video_reassembler_t>{
       new (std::nothrow) video_reassembler_t{config}};
   if (!receiver || !receiver->receiver_)
@@ -81,10 +69,19 @@ void video_reassembler_t::reset() noexcept {
 
 video_reassembly_result_t
 video_reassembler_t::consume(std::span<const std::uint8_t> payload) noexcept {
+  StreamWireMediaPacket packet;
+  return consume_packet(
+      stream_wire_decode_media(payload.data(), payload.size(), &packet)
+          ? &packet
+          : nullptr);
+}
+
+video_reassembly_result_t video_reassembler_t::consume_packet(
+    const StreamWireMediaPacket *packet) noexcept {
   output_context ctx{.result = {},
                      .generation = generation_};
-  const auto outcome = stream_wire_video_push(
-      receiver_, payload.data(), payload.size(), allocate_access_unit, &ctx);
+  const auto outcome = stream_wire_video_push_packet(
+      receiver_, packet, allocate_access_unit, &ctx);
   ctx.result.status = static_cast<video_reassembly_status_e>(outcome.status);
   ctx.result.recovery_reason =
       static_cast<video_recovery_reason_e>(outcome.recovery_reason);

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include <moonlight/protocol/input.h>
+#include <moonlight/protocol/media.h>
 #include <moonlight/protocol/mic.h>
 #include <moonlight/protocol/control.h>
 #include <moonlight/protocol/wire.h>
@@ -931,19 +932,10 @@ private:
     }
     generation->session_wire_id = session_wire_id;
     generation->video = video_reassembler_t::create({
-        .context =
-            {
-                .session_wire_id = session_wire_id,
-                .media_epoch = media_epoch,
-                .complete_datagram_limit = complete_datagram,
-                .coding_shard_bytes = video_shard,
-                .enabled_channels = static_cast<std::uint8_t>(
-                    MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_DATA |
-                    (maximum_fec_percentage
-                         ? MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_PARITY
-                         : 0)),
-                .reference_recovery_enabled = false,
-            },
+        .session_wire_id = session_wire_id,
+        .media_epoch = media_epoch,
+        .complete_datagram_limit = complete_datagram,
+        .coding_shard_bytes = video_shard,
         .codec_configuration_generation = codec_generation,
         .maximum_access_unit_bytes = maximum_access_unit_bytes,
         .maximum_fec_percentage = maximum_fec_percentage,
@@ -958,15 +950,9 @@ private:
     try {
       generation->audio = audio_receiver_t::create(
           {
-              .context =
-                  {
-                      .session_wire_id = session_wire_id,
-                      .complete_datagram_limit = complete_datagram,
-                      .maximum_packet_bytes = maximum_audio_packet_bytes,
-                      .enabled_channels =
-                          MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_DATA |
-                          MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_PARITY,
-                  },
+              .session_wire_id = session_wire_id,
+              .complete_datagram_limit = complete_datagram,
+              .maximum_packet_bytes = maximum_audio_packet_bytes,
           },
           [this,
            session_wire_id](const decoded_audio_block_view_t &block) noexcept {
@@ -1564,12 +1550,13 @@ private:
 
   void
   handle_datagram_received(std::span<const std::uint8_t> payload) noexcept {
-    StreamWireDatagramHeader header{};
-    if (!stream_wire_media_header(payload.data(), payload.size(), &header)) {
+    StreamWireMediaPacket packet;
+    if (!stream_wire_decode_media(payload.data(), payload.size(), &packet)) {
       begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
       return;
     }
 
+    const auto &header = packet.header;
     switch (header.channel) {
     case MOONLIGHT_PROTOCOL_V1_CHANNEL_VIDEO_DATA:
     case MOONLIGHT_PROTOCOL_V1_CHANNEL_VIDEO_PARITY: {
@@ -1586,7 +1573,7 @@ private:
         if (!generation || !generation->video) {
           result.status = video_reassembly_status_e::protocol_failure;
         } else {
-          result = generation->video->consume(payload);
+          result = generation->video->consume_packet(&packet);
         }
       }
 
@@ -1642,7 +1629,7 @@ private:
         if (!generation || !generation->audio) {
           result.status = audio_receive_status_e::protocol_failure;
         } else {
-          result = generation->audio->consume(payload);
+          result = generation->audio->consume_packet(&packet);
         }
       }
 

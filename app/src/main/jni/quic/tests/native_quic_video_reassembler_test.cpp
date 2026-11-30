@@ -44,6 +44,17 @@ const MoonlightProtocolV1VideoContext TEST_CONTEXT{
  */
 int require(bool condition, int line) noexcept { return condition ? 0 : line; }
 
+artemis::quic::video_reassembler_config_t
+receiver_config(const MoonlightProtocolV1VideoContext &context) {
+  return {
+      .session_wire_id = context.session_wire_id,
+      .media_epoch = context.media_epoch,
+      .complete_datagram_limit = context.complete_datagram_limit,
+      .coding_shard_bytes = context.coding_shard_bytes,
+      .codec_configuration_generation = 7,
+  };
+}
+
 /**
  * @brief Allocate one receiver for an exact Video context.
  *
@@ -55,11 +66,9 @@ std::unique_ptr<artemis::quic::video_reassembler_t>
 make_receiver(const MoonlightProtocolV1VideoContext &context = TEST_CONTEXT,
               std::size_t maximum_bytes =
                   artemis::quic::DEFAULT_VIDEO_ACCESS_UNIT_BYTES) {
-  return artemis::quic::video_reassembler_t::create({
-      .context = context,
-      .codec_configuration_generation = 7,
-      .maximum_access_unit_bytes = maximum_bytes,
-  });
+  auto config = receiver_config(context);
+  config.maximum_access_unit_bytes = maximum_bytes;
+  return artemis::quic::video_reassembler_t::create(config);
 }
 
 /**
@@ -157,25 +166,21 @@ int test_configuration() {
   if (const int failure = require(make_receiver() != nullptr, __LINE__)) {
     return failure;
   }
-  auto config = artemis::quic::video_reassembler_config_t{
-      .context = TEST_CONTEXT,
-      .codec_configuration_generation = 7,
-  };
-  config.context.session_wire_id = 0;
+  auto config = receiver_config(TEST_CONTEXT);
+  config.session_wire_id = 0;
   if (const int failure =
           require(artemis::quic::video_reassembler_t::create(config) == nullptr,
                   __LINE__)) {
     return failure;
   }
-  config.context = TEST_CONTEXT;
-  config.context.enabled_channels |=
-      MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_PARITY;
+  config = receiver_config(TEST_CONTEXT);
+  --config.complete_datagram_limit;
   if (const int failure =
           require(artemis::quic::video_reassembler_t::create(config) == nullptr,
                   __LINE__)) {
     return failure;
   }
-  config.context = TEST_CONTEXT;
+  config = receiver_config(TEST_CONTEXT);
   config.codec_configuration_generation = 0;
   if (const int failure =
           require(artemis::quic::video_reassembler_t::create(config) == nullptr,
@@ -1065,11 +1070,9 @@ int test_recover_short_final_and_missing_first_row() {
   using artemis::quic::video_reassembly_status_e;
   auto context = TEST_CONTEXT;
   context.enabled_channels |= MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_PARITY;
-  auto receiver = artemis::quic::video_reassembler_t::create({
-      .context = context,
-      .codec_configuration_generation = 7,
-      .maximum_fec_percentage = 25,
-  });
+  auto config = receiver_config(context);
+  config.maximum_fec_percentage = 25;
+  auto receiver = artemis::quic::video_reassembler_t::create(config);
   if (!receiver)
     return __LINE__;
   constexpr std::size_t k = 5, m = 2;
@@ -1132,10 +1135,7 @@ int test_frame_scoped_shard_size() {
   auto wide = TEST_CONTEXT;
   wide.coding_shard_bytes = 640;
   wide.complete_datagram_limit = 680;
-  auto dynamic = artemis::quic::video_reassembler_t::create({
-      .context = wide,
-      .codec_configuration_generation = 7,
-  });
+  auto dynamic = make_receiver(wide);
   auto narrow = make_receiver();
   if (!dynamic || !narrow)
     return __LINE__;

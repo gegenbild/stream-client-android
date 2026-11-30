@@ -31,6 +31,12 @@ constexpr MoonlightProtocolV1AudioContext TEST_CONTEXT{
                         MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_PARITY,
 };
 
+constexpr artemis::quic::audio_receiver_config_t TEST_RECEIVER_CONFIG{
+    .session_wire_id = TEST_CONTEXT.session_wire_id,
+    .complete_datagram_limit = TEST_CONTEXT.complete_datagram_limit,
+    .maximum_packet_bytes = TEST_CONTEXT.maximum_packet_bytes,
+};
+
 /** @brief Total fixed Audio FEC rows. */
 constexpr std::size_t TEST_TOTAL_SHARDS =
     MOONLIGHT_PROTOCOL_V1_AUDIO_DATA_SHARDS +
@@ -271,15 +277,13 @@ bool block_is_valid(const encoded_audio_block_t &block) noexcept {
  *
  * @param outputs Destination callback records.
  * @param callback_result Whether the callback accepts each block.
- * @param context Exact receiver context.
  * @return Receiver, or null after unexpected setup failure.
  */
 std::unique_ptr<artemis::quic::audio_receiver_t>
 make_receiver(std::vector<captured_audio_block_t> &outputs,
-              bool callback_result = true,
-              const MoonlightProtocolV1AudioContext &context = TEST_CONTEXT) {
+              bool callback_result = true) {
   return artemis::quic::audio_receiver_t::create(
-      {.context = context},
+      TEST_RECEIVER_CONFIG,
       [&outputs, callback_result](
           const artemis::quic::decoded_audio_block_view_t &block) {
         outputs.push_back({
@@ -306,16 +310,16 @@ int test_configuration() {
     return failure;
   }
 
-  auto config = artemis::quic::audio_receiver_config_t{.context = TEST_CONTEXT};
-  config.context.session_wire_id = 0;
+  auto config = TEST_RECEIVER_CONFIG;
+  config.session_wire_id = 0;
   if (const int failure =
           require(artemis::quic::audio_receiver_t::create(
                       config, [](const auto &) { return true; }) == nullptr,
                   __LINE__)) {
     return failure;
   }
-  config.context = TEST_CONTEXT;
-  config.context.complete_datagram_limit =
+  config = TEST_RECEIVER_CONFIG;
+  config.complete_datagram_limit =
       MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
       MOONLIGHT_PROTOCOL_V1_AUDIO_SHARD_HEADER_SIZE +
       MOONLIGHT_PROTOCOL_V1_CODING_SHARD_MIN - 1U;
@@ -325,16 +329,16 @@ int test_configuration() {
                   __LINE__)) {
     return failure;
   }
-  config.context = TEST_CONTEXT;
-  config.context.maximum_packet_bytes = 0;
+  config = TEST_RECEIVER_CONFIG;
+  config.maximum_packet_bytes = 0;
   if (const int failure =
           require(artemis::quic::audio_receiver_t::create(
                       config, [](const auto &) { return true; }) == nullptr,
                   __LINE__)) {
     return failure;
   }
-  config.context = TEST_CONTEXT;
-  config.context.maximum_packet_bytes =
+  config = TEST_RECEIVER_CONFIG;
+  config.maximum_packet_bytes =
       MOONLIGHT_PROTOCOL_V1_AUDIO_PACKET_MAX + 1U;
   if (const int failure =
           require(artemis::quic::audio_receiver_t::create(
@@ -342,17 +346,8 @@ int test_configuration() {
                   __LINE__)) {
     return failure;
   }
-  config.context = TEST_CONTEXT;
-  config.context.enabled_channels =
-      MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_DATA;
-  if (const int failure =
-          require(artemis::quic::audio_receiver_t::create(
-                      config, [](const auto &) { return true; }) == nullptr,
-                  __LINE__)) {
-    return failure;
-  }
-  config.context = TEST_CONTEXT;
-  config.context.complete_datagram_limit =
+  config = TEST_RECEIVER_CONFIG;
+  config.complete_datagram_limit =
       MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
       MOONLIGHT_PROTOCOL_V1_AUDIO_SHARD_HEADER_SIZE +
       MOONLIGHT_PROTOCOL_V1_CODING_SHARD_MIN;
@@ -362,8 +357,7 @@ int test_configuration() {
                   __LINE__)) {
     return failure;
   }
-  config.context = TEST_CONTEXT;
-  return require(artemis::quic::audio_receiver_t::create(config, {}) == nullptr,
+  return require(artemis::quic::audio_receiver_t::create(TEST_RECEIVER_CONFIG, {}) == nullptr,
                  __LINE__);
 }
 
@@ -1065,7 +1059,7 @@ int test_codec_and_output_failures() {
 
   {
     auto receiver = artemis::quic::audio_receiver_t::create(
-        {.context = TEST_CONTEXT}, [](const auto &) -> bool {
+        TEST_RECEIVER_CONFIG, [](const auto &) -> bool {
           throw std::runtime_error{"test callback failure"};
         });
     artemis::quic::audio_receive_result_t result;
