@@ -15,6 +15,21 @@ LOCAL_MODULE := stream-wire
 LOCAL_SRC_FILES := $(STREAM_WIRE_ARCHIVE)
 LOCAL_ALLOW_MISSING_PREBUILT := true
 include $(PREBUILT_STATIC_LIBRARY)
+
+QUICHE_TRANSPORT_DIR := $(abspath $(LOCAL_PATH)/../../../../../quiche-transport)
+QUICHE_ROOT := $(abspath $(STREAM_WIRE_DIR)/../../third_party/quiche)
+QUICHE_TRANSPORT_TARGET := $(abspath $(NDK_OUT)/quiche-transport)
+QUICHE_TRANSPORT_ARCHIVE := $(QUICHE_TRANSPORT_TARGET)/aarch64-linux-android/release/libartemis_quiche_transport.a
+QUICHE_TRANSPORT_SOURCES := $(shell find "$(QUICHE_TRANSPORT_DIR)/src" "$(QUICHE_ROOT)/quiche/src" "$(QUICHE_ROOT)/octets/src" -name '*.rs')
+$(QUICHE_TRANSPORT_ARCHIVE): $(QUICHE_TRANSPORT_DIR)/Cargo.toml $(QUICHE_TRANSPORT_DIR)/Cargo.lock $(QUICHE_TRANSPORT_DIR)/build-android.sh $(QUICHE_ROOT)/Cargo.toml $(QUICHE_ROOT)/quiche/Cargo.toml $(QUICHE_ROOT)/octets/Cargo.toml $(QUICHE_TRANSPORT_SOURCES)
+	"$(QUICHE_TRANSPORT_DIR)/build-android.sh" "$(NDK_ROOT)" "$(APP_PLATFORM)" "$(QUICHE_TRANSPORT_TARGET)"
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := artemis-quiche-transport
+LOCAL_SRC_FILES := $(QUICHE_TRANSPORT_ARCHIVE)
+LOCAL_EXPORT_C_INCLUDES := $(QUICHE_TRANSPORT_DIR)/include
+LOCAL_ALLOW_MISSING_PREBUILT := true
+include $(PREBUILT_STATIC_LIBRARY)
 endif
 
 include $(CLEAR_VARS)
@@ -36,8 +51,8 @@ LOCAL_CPPFLAGS := -std=c++20 -Wall -Wextra -Werror -Wno-missing-braces \
 LOCAL_CFLAGS := -DMOONLIGHT_STREAM_WIRE -std=c11 -Wall -Wextra -Werror -fvisibility=hidden
 LOCAL_C_INCLUDES := $(STREAM_WIRE_DIR)/include $(LOCAL_PATH) \
                     $(LOCAL_PATH)/$(MOONLIGHT_COMMON_C)/include
-LOCAL_SHARED_LIBRARIES := msquic
-LOCAL_STATIC_LIBRARIES := stream-wire libopus
+LOCAL_STATIC_LIBRARIES := artemis-quiche-transport stream-wire libopus
+LOCAL_LDLIBS := -ldl -llog -lm
 LOCAL_LDFLAGS += -Wl,--exclude-libs,ALL
 else
 LOCAL_SRC_FILES := native_quic_unsupported.cpp

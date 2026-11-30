@@ -72,6 +72,8 @@ android {
     }
 
     packaging {
+        // Older incremental ndk-build outputs can still contain the retired shared library.
+        jniLibs.excludes.add("**/libmsquic.so")
         resources {
             pickFirsts.add('META-INF/versions/9/OSGI-INF/MANIFEST.MF')
         }
@@ -130,12 +132,6 @@ android {
     externalNativeBuild {
         ndkBuild {
             path "src/main/jni/Android.mk"
-        }
-    }
-
-    sourceSets {
-        main {
-            jniLibs.srcDir "src/nonRoot_quic/jniLibs"
         }
     }
 
