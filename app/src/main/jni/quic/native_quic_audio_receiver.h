@@ -63,15 +63,15 @@ struct decoded_audio_block_view_t {
 /**
  * @brief Classifies one Audio receiver operation.
  */
-enum class audio_receive_status_e {
-  invalid_argument, ///< A local playout-deadline argument was invalid.
-  accepted,         ///< A valid shard was retained without producing PCM.
-  dropped,     ///< A stale, expired, or identical duplicate shard was ignored.
-  pcm_emitted, ///< One or more ordered 20 ms PCM blocks were delivered.
-  protocol_failure, ///< A received DATAGRAM violated the active wire context.
-  codec_failure,    ///< Reed-Solomon or Opus rejected otherwise bounded media.
-  output_rejected,  ///< The synchronous PCM consumer rejected one output block.
-  resource_failure, ///< Allocation or a throwing output callback failed.
+enum class audio_receive_status_e : std::int32_t {
+  invalid_argument = STREAM_WIRE_AUDIO_INVALID,
+  accepted = STREAM_WIRE_AUDIO_ACCEPTED,
+  dropped = STREAM_WIRE_AUDIO_DROPPED,
+  pcm_emitted = STREAM_WIRE_AUDIO_PUBLISHED,
+  protocol_failure = STREAM_WIRE_AUDIO_PROTOCOL,
+  codec_failure = STREAM_WIRE_AUDIO_CODEC,
+  output_rejected = STREAM_WIRE_AUDIO_REJECTED,
+  resource_failure = STREAM_WIRE_AUDIO_RESOURCE,
 };
 
 /**

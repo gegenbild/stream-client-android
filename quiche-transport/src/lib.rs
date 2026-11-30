@@ -11,15 +11,16 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+use stream_wire::{
+    input::{MAX_MOTION_DATAGRAM, MOTION_CHANNEL},
+    media::{MAX_MICROPHONE_DATAGRAM, MICROPHONE_CHANNEL},
+};
 use zeroize::Zeroizing;
 
 const OPEN: u64 = u64::MAX;
 const MAX_CONTROL: usize = 128 * 1024;
 const MAX_SESSION: usize = 64 * 1024;
 const MAX_STREAM_CHUNK: usize = 64 * 1024 + stream_wire::reliable::Envelope::SIZE;
-const MAX_INPUT_DATAGRAM: usize = 40;
-const MAX_MIC_DATAGRAM: usize = stream_wire::HEADER_LEN + 1500;
-const DATAGRAM: u64 = u64::MAX;
 type Bytes = Zeroizing<Vec<u8>>;
 
 // Discriminants and flag bits are the stable C ABI declared in
@@ -64,11 +65,36 @@ impl Events {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SendTarget {
+    EarlyHello,
+    Control { fin: bool, tag: Option<i64> },
+    ReliableInput { stream: u64, fin: bool },
+    InputDatagram,
+    MicrophoneDatagram,
+}
+
+impl SendTarget {
+    fn stream(self) -> Option<(u64, bool)> {
+        match self {
+            Self::EarlyHello => Some((0, false)),
+            Self::Control { fin, .. } => Some((0, fin)),
+            Self::ReliableInput { stream, fin } => Some((stream, fin)),
+            Self::InputDatagram | Self::MicrophoneDatagram => None,
+        }
+    }
+
+    fn take_tag(&mut self) -> Option<i64> {
+        match self {
+            Self::Control { tag, .. } => tag.take(),
+            _ => None,
+        }
+    }
+}
+
 struct Send {
-    stream: u64,
+    target: SendTarget,
     bytes: Bytes,
-    fin: bool,
-    tag: Option<i64>,
     reservation: Option<Reservation>,
     offset: usize,
     events: Events,
@@ -83,10 +109,10 @@ impl Drop for Send {
 impl Send {
     fn complete(&mut self, canceled: bool) {
         self.reservation.take();
-        if let Some(tag) = self.tag.take() {
+        if let Some(tag) = self.target.take_tag() {
             self.events.emit(
                 Event::SendComplete,
-                self.stream,
+                0,
                 tag as u64,
                 if canceled { CANCELED } else { 0 },
                 &[],
@@ -177,8 +203,8 @@ pub extern "C" fn aq_new(context: *mut c_void, callback: Option<Callback>) -> *m
         }),
         wake: producer,
         stream_budget: Budget::new(64, 1024 * 1024),
-        input_budget: Budget::new(8, 8 * MAX_INPUT_DATAGRAM),
-        mic_budget: Budget::new(32, 32 * MAX_MIC_DATAGRAM),
+        input_budget: Budget::new(8, 8 * MAX_MOTION_DATAGRAM),
+        mic_budget: Budget::new(32, 32 * MAX_MICROPHONE_DATAGRAM),
         startup: Mutex::new(Some((rx, consumer))),
         worker: Mutex::new(None),
     }))
@@ -255,19 +281,20 @@ pub unsafe extern "C" fn aq_start(
 }
 
 impl AqClient {
-    fn send(
-        &self,
-        stream: u64,
-        data: Bytes,
-        fin: bool,
-        tag: Option<i64>,
-        budget: Option<&Arc<Budget>>,
-    ) -> bool {
+    fn send(&self, target: SendTarget, data: Bytes) -> bool {
         if self.shared.close_code.load(Ordering::Acquire) != OPEN {
             return false;
         }
         let tx = self.shared.tx.lock().unwrap();
         let Some(tx) = tx.as_ref() else { return false };
+        let budget = match target {
+            SendTarget::Control { .. } => Some(&self.stream_budget),
+            // The retiring input lane has one internal empty FIN independent of the data budget.
+            SendTarget::ReliableInput { .. } if !data.is_empty() => Some(&self.stream_budget),
+            SendTarget::InputDatagram => Some(&self.input_budget),
+            SendTarget::MicrophoneDatagram => Some(&self.mic_budget),
+            SendTarget::EarlyHello | SendTarget::ReliableInput { .. } => None,
+        };
         let reservation = match budget {
             Some(budget) => match budget.reserve(data.len()) {
                 Some(slot) => Some(slot),
@@ -276,10 +303,8 @@ impl AqClient {
             None => None,
         };
         let send = Send {
-            stream,
+            target,
             bytes: data,
-            fin,
-            tag,
             reservation,
             offset: 0,
             events: self.events,
@@ -290,7 +315,7 @@ impl AqClient {
             };
             // The caller receives a synchronous rejection and expects no callback.
             if let Command::Send(s) = &mut cmd {
-                s.tag = None;
+                let _ = s.target.take_tag();
             }
             return false;
         }
@@ -316,10 +341,15 @@ pub unsafe extern "C" fn aq_send(
     if (stream != 0 && stream % 4 != 2) || (n == 0 && !fin) {
         return false;
     }
-    // The retiring input lane has one internal empty FIN independent of the data budget.
-    let budget = (stream == 0 || n != 0).then_some(&client.stream_budget);
-    unsafe { copied(data, n, MAX_STREAM_CHUNK) }
-        .is_some_and(|bytes| client.send(stream, bytes, fin, (stream == 0).then_some(tag), budget))
+    let target = if stream == 0 {
+        SendTarget::Control {
+            fin,
+            tag: Some(tag),
+        }
+    } else {
+        SendTarget::ReliableInput { stream, fin }
+    };
+    unsafe { copied(data, n, MAX_STREAM_CHUNK) }.is_some_and(|bytes| client.send(target, bytes))
 }
 
 /// # Safety
@@ -329,15 +359,15 @@ pub unsafe extern "C" fn aq_datagram(p: *mut AqClient, data: *const u8, n: usize
     let Some(client) = (unsafe { p.as_ref() }) else {
         return false;
     };
-    let Some(bytes) = (unsafe { copied(data, n, MAX_MIC_DATAGRAM) }) else {
+    let Some(bytes) = (unsafe { copied(data, n, MAX_MICROPHONE_DATAGRAM) }) else {
         return false;
     };
-    let budget = match bytes.first() {
-        Some(5) if n <= MAX_INPUT_DATAGRAM => &client.input_budget,
-        Some(8) => &client.mic_budget,
+    let target = match bytes.first() {
+        Some(&MOTION_CHANNEL) if n <= MAX_MOTION_DATAGRAM => SendTarget::InputDatagram,
+        Some(&MICROPHONE_CHANNEL) => SendTarget::MicrophoneDatagram,
         _ => return false,
     };
-    client.send(DATAGRAM, bytes, false, None, Some(budget))
+    client.send(target, bytes)
 }
 
 /// # Safety
@@ -438,5 +468,33 @@ mod tests {
         assert!(!unsafe { aq_send(client, 0, ptr::null(), 0, true, 42) });
         unsafe { aq_free(client) };
         assert_eq!(*observed.lock().unwrap(), [(0, 0), (i64::MIN, CANCELED)]);
+    }
+
+    #[test]
+    fn input_and_microphone_use_independent_bounded_queues() {
+        let observed = Mutex::new(Vec::<(i64, u32)>::new());
+        let client = aq_new((&raw const observed).cast_mut().cast(), Some(completion));
+        let client_ref = unsafe { &*client };
+        let (rx, _) = client_ref.startup.lock().unwrap().take().unwrap();
+        let send = |bytes: &[u8]| unsafe { aq_datagram(client, bytes.as_ptr(), bytes.len()) };
+        let input = [MOTION_CHANNEL; MAX_MOTION_DATAGRAM];
+        let mic = [MICROPHONE_CHANNEL; MAX_MICROPHONE_DATAGRAM];
+        assert!(!send(&[MOTION_CHANNEL; MAX_MOTION_DATAGRAM + 1]));
+        assert!(!send(&[MICROPHONE_CHANNEL; MAX_MICROPHONE_DATAGRAM + 1]));
+        assert!(!send(&[0]));
+        for _ in 0..8 {
+            assert!(send(&input));
+        }
+        assert!(!send(&input));
+        for _ in 0..32 {
+            assert!(send(&mic));
+        }
+        assert!(!send(&mic));
+        drop(rx.recv().unwrap());
+        assert!(send(&input));
+        assert!(!send(&mic));
+        drop(rx);
+        unsafe { aq_free(client) };
+        assert!(observed.lock().unwrap().is_empty());
     }
 }

@@ -12,9 +12,8 @@
 #include <moonlight/protocol/media.h>
 #include <moonlight/protocol/session.h>
 #include <span>
+#include <stream_wire_video.h>
 #include <vector>
-
-struct StreamWireVideoReceiver;
 
 namespace artemis::quic {
 
@@ -67,28 +66,26 @@ struct reassembled_video_access_unit_t {
  * @brief Stable reason that bounded reassembly requires a fresh key frame.
  */
 enum class video_recovery_reason_e : std::uint32_t {
-  window_exhausted =
-      1, ///< A third ordinary frame exceeded the two-frame window.
-  conflicting_shard =
-      2, ///< Individually valid shards disagreed within one frame.
-  invalid_access_unit =
-      3, ///< Complete bytes were not a canonical Annex-B access unit.
-  key_frame_missing =
-      4, ///< Predicted Video arrived before any complete key frame.
+  /// A third ordinary frame exceeded the two-frame window.
+  window_exhausted = STREAM_WIRE_VIDEO_WINDOW,
+  /// Individually valid shards disagreed within one frame.
+  conflicting_shard = STREAM_WIRE_VIDEO_CONFLICT,
+  /// Complete bytes were not a canonical Annex-B access unit.
+  invalid_access_unit = STREAM_WIRE_VIDEO_INVALID_ACCESS_UNIT,
+  /// Predicted Video arrived before any complete key frame.
+  key_frame_missing = STREAM_WIRE_VIDEO_MISSING_KEY,
 };
 
 /**
  * @brief Classifies one received DATAGRAM reassembly attempt.
  */
-enum class video_reassembly_status_e {
-  accepted, ///< A valid shard was retained or an identical duplicate was
-            ///< ignored.
-  dropped,  ///< A stale or bounded-window shard was discarded without closing.
-  access_unit_ready, ///< The result owns one or two ordered complete access
-                     ///< units.
-  recovery_required, ///< One coalesced fresh-key-frame request must be sent.
-  protocol_failure,  ///< Peer input violated the active protocol context.
-  resource_failure,  ///< A bounded allocation failed.
+enum class video_reassembly_status_e : std::int32_t {
+  accepted = STREAM_WIRE_VIDEO_ACCEPTED,
+  dropped = STREAM_WIRE_VIDEO_DROPPED,
+  access_unit_ready = STREAM_WIRE_VIDEO_READY,
+  recovery_required = STREAM_WIRE_VIDEO_REQUEST_IDR,
+  protocol_failure = STREAM_WIRE_VIDEO_PROTOCOL,
+  resource_failure = STREAM_WIRE_VIDEO_RESOURCE,
 };
 
 /**

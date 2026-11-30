@@ -1,5 +1,5 @@
 use super::{
-    Bytes, Command, DATAGRAM, Event, Events, OPEN, PEER_CLOSED, Send, Shared, Start,
+    Bytes, Command, Event, Events, OPEN, PEER_CLOSED, Send, SendTarget, Shared, Start,
     TRANSPORT_FAILED,
 };
 use boring::rand::rand_bytes;
@@ -178,23 +178,17 @@ impl App {
         let mut blocked = BTreeSet::new();
         for _ in 0..self.writes.len() {
             let mut w = self.writes.pop_front().unwrap();
-            if w.stream == DATAGRAM {
-                match c.dgram_send(&w.bytes) {
-                    Ok(()) => w.complete(false),
-                    Err(quiche::Error::Done | quiche::Error::BufferTooShort) => w.complete(true),
-                    Err(e) => return Err(e.into()),
-                }
-            } else {
-                if !blocked.contains(&w.stream) {
-                    match c.stream_send(w.stream, &w.bytes[w.offset..], w.fin) {
+            if let Some((stream, fin)) = w.target.stream() {
+                if !blocked.contains(&stream) {
+                    match c.stream_send(stream, &w.bytes[w.offset..], fin) {
                         Ok(n) => {
                             w.offset += n;
-                            if w.stream != 0 {
-                                c.stream_priority(w.stream, 0, false)?;
+                            if stream != 0 {
+                                c.stream_priority(stream, 0, false)?;
                             }
                             if w.offset == w.bytes.len() {
-                                if w.fin {
-                                    self.closing_streams.insert(w.stream);
+                                if fin {
+                                    self.closing_streams.insert(stream);
                                 }
                                 w.complete(false);
                                 continue;
@@ -203,9 +197,15 @@ impl App {
                         Err(quiche::Error::Done) => (),
                         Err(e) => return Err(e.into()),
                     }
-                    blocked.insert(w.stream);
+                    blocked.insert(stream);
                 }
                 self.writes.push_back(w);
+            } else {
+                match c.dgram_send(&w.bytes) {
+                    Ok(()) => w.complete(false),
+                    Err(quiche::Error::Done | quiche::Error::BufferTooShort) => w.complete(true),
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         Ok(())
@@ -260,10 +260,8 @@ pub(super) fn drive(
     };
     if !start.early.is_empty() {
         app.writes.push_back(Send {
-            stream: 0,
+            target: SendTarget::EarlyHello,
             bytes: start.early,
-            fin: false,
-            tag: None,
             reservation: None,
             offset: 0,
             events,

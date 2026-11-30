@@ -11,7 +11,6 @@
 #include <climits>
 #include <limits>
 #include <new>
-#include <stream_wire_video.h>
 #include <utility>
 
 namespace artemis::quic {

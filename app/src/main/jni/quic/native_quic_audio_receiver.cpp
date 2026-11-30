@@ -74,7 +74,7 @@ std::int32_t audio_receiver_t::playout(void *user, std::uint64_t sample,
     return opus_multistream_decoder_ctl(self.decoder_, OPUS_RESET_STATE) ==
                    OPUS_OK
                ? 0
-               : static_cast<int>(audio_receive_status_e::codec_failure);
+               : STREAM_WIRE_AUDIO_CODEC;
   std::uint8_t concealed = 0;
   for (std::size_t i = 0; i < MOONLIGHT_PROTOCOL_V1_AUDIO_DATA_SHARDS; ++i) {
     if (!packets[i].data)
@@ -85,7 +85,7 @@ std::int32_t audio_receiver_t::playout(void *user, std::uint64_t sample,
             i * AUDIO_PACKET_SAMPLES * AUDIO_CHANNEL_COUNT,
         AUDIO_PACKET_SAMPLES, 0);
     if (samples != static_cast<int>(AUDIO_PACKET_SAMPLES))
-      return static_cast<int>(audio_receive_status_e::codec_failure);
+      return STREAM_WIRE_AUDIO_CODEC;
   }
   try {
     return self.callback_({.first_pcm_sample_index = sample,
@@ -93,9 +93,9 @@ std::int32_t audio_receiver_t::playout(void *user, std::uint64_t sample,
                            .recovered_packet_count = recovered,
                            .concealed_packet_count = concealed})
                ? 0
-               : static_cast<int>(audio_receive_status_e::output_rejected);
+               : STREAM_WIRE_AUDIO_REJECTED;
   } catch (...) {
-    return static_cast<int>(audio_receive_status_e::resource_failure);
+    return STREAM_WIRE_AUDIO_RESOURCE;
   }
 }
 
