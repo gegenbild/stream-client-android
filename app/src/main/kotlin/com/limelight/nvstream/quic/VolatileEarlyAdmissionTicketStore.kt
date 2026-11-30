@@ -189,7 +189,6 @@ internal class VolatileEarlyAdmissionTicketStore(
         val key: BindingKey,
         var ticket: ByteArray,
         val insertedAtNanos: Long,
-        val minor: Int,
         val authorizationGeneration: Long,
     ) : Closeable {
         override fun close() {
@@ -221,23 +220,8 @@ internal class VolatileEarlyAdmissionTicketStore(
         }
     }
 
-    /** Non-owning view of the same bounded cache for one exact Streaming minor. */
-    fun forMinor(minor: Int): EarlyAdmissionTicketStore {
-        require(minor == 1 || minor == 2)
-        return object : EarlyAdmissionTicketStore {
-            override fun take(binding: HostSecurityBinding) = takeForMinor(binding, minor)
-
-            override fun replace(binding: HostSecurityBinding, ticket: ByteArray) =
-                replaceForMinor(binding, ticket, minor)
-
-            override fun close() = Unit
-        }
-    }
-
-    override fun take(binding: HostSecurityBinding) = takeForMinor(binding, 1)
-
     @Synchronized
-    private fun takeForMinor(binding: HostSecurityBinding, minor: Int): VolatileEarlyAdmissionTicket? {
+    override fun take(binding: HostSecurityBinding): VolatileEarlyAdmissionTicket? {
         if (closed) {
             return null
         }
@@ -246,7 +230,6 @@ internal class VolatileEarlyAdmissionTicketStore(
         val lookup = BindingKey.from(binding)
         val entry =
             try {
-                if (entries[lookup]?.minor != minor) return null
                 entries.remove(lookup)
             } finally {
                 lookup.close()
@@ -258,14 +241,10 @@ internal class VolatileEarlyAdmissionTicketStore(
         return VolatileEarlyAdmissionTicket(entry.takeTicket())
     }
 
-    override fun replace(binding: HostSecurityBinding, ticket: ByteArray) =
-        replaceForMinor(binding, ticket, 1)
-
     @Synchronized
-    private fun replaceForMinor(
+    override fun replace(
         binding: HostSecurityBinding,
         ticket: ByteArray,
-        minor: Int,
     ): Boolean {
         var unownedCopy: ByteArray? = null
         var replacement: Entry? = null
@@ -281,7 +260,7 @@ internal class VolatileEarlyAdmissionTicketStore(
             val owned = ticket.clone()
             unownedCopy = owned
             val key = BindingKey.from(binding)
-            val candidate = Entry(key, owned, now, minor, binding.observedAuthorizationGeneration)
+            val candidate = Entry(key, owned, now, binding.observedAuthorizationGeneration)
             replacement = candidate
             unownedCopy = null
             val previous = entries.remove(candidate.key)

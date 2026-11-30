@@ -146,25 +146,9 @@ public final class ProtocolV1Bridge {
             CredentialScheme scheme,
             byte[] credentialDigest,
             byte[] admissionHash) {
-        return buildStreamingProofTranscript(1, exporter, hostId, hostIdentity, principalId,
-                credentialEpoch, authorizationGeneration, scheme, credentialDigest, admissionHash);
-    }
-
-    public static byte[] buildStreamingProofTranscript(
-            int minor,
-            byte[] exporter,
-            byte[] hostId,
-            byte[] hostIdentity,
-            byte[] principalId,
-            long credentialEpoch,
-            long authorizationGeneration,
-            CredentialScheme scheme,
-            byte[] credentialDigest,
-            byte[] admissionHash) {
-        requireStreamingMinor(minor);
         requireScheme(scheme);
         return nativeBuildStreamingProofTranscript(
-                minor, exporter,
+                exporter,
                 hostId,
                 hostIdentity,
                 principalId,
@@ -259,12 +243,7 @@ public final class ProtocolV1Bridge {
      * @return Canonical 24-byte request envelope followed by its payload.
      */
     public static byte[] encodeStreamingAdmission(long capabilityBits, byte[] softwareVersionUtf8) {
-        return encodeStreamingAdmission(1, capabilityBits, softwareVersionUtf8);
-    }
-
-    public static byte[] encodeStreamingAdmission(int minor, long capabilityBits, byte[] softwareVersionUtf8) {
-        requireStreamingMinor(minor);
-        return nativeEncodeStreamingAdmission(minor, capabilityBits, softwareVersionUtf8);
+        return nativeEncodeStreamingAdmission(capabilityBits, softwareVersionUtf8);
     }
 
     /**
@@ -346,18 +325,7 @@ public final class ProtocolV1Bridge {
      */
     public static StreamingAdmissionResponse decodeStreamingAdmissionResponse(
             byte[] responseBytes) {
-        return decodeStreamingAdmissionResponse(1, responseBytes);
-    }
-
-    public static StreamingAdmissionResponse decodeStreamingAdmissionResponse(int minor, byte[] responseBytes) {
-        requireStreamingMinor(minor);
-        return nativeDecodeStreamingAdmissionResponse(minor, responseBytes);
-    }
-
-    private static void requireStreamingMinor(int minor) {
-        if (minor != 1 && minor != 2) {
-            throw new IllegalArgumentException("Unsupported Streaming protocol minor");
-        }
+        return nativeDecodeStreamingAdmissionResponse(responseBytes);
     }
 
     /**
@@ -1036,7 +1004,6 @@ public final class ProtocolV1Bridge {
             byte[] admissionHash);
 
     private static native byte[] nativeBuildStreamingProofTranscript(
-            int minor,
             byte[] exporter,
             byte[] hostId,
             byte[] hostIdentity,
@@ -1068,7 +1035,6 @@ public final class ProtocolV1Bridge {
             byte[] clientNameUtf8);
 
     private static native byte[] nativeEncodeStreamingAdmission(
-            int minor,
             long capabilityBits,
             byte[] softwareVersionUtf8);
 
@@ -1087,7 +1053,6 @@ public final class ProtocolV1Bridge {
             byte[] envelopeBytes);
 
     private static native StreamingAdmissionResponse nativeDecodeStreamingAdmissionResponse(
-            int minor,
             byte[] responseBytes);
 
     private static native HostInfoResponse nativeDecodePostReadyHostInfoResponse(

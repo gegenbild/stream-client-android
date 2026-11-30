@@ -27,7 +27,8 @@ public final class ClientProofTranscript {
 
     private static final byte PROOF_FORMAT = 1;
     private static final byte PROTOCOL_MAJOR = 1;
-    private static final short PROTOCOL_MINOR = 1;
+    private static final short PAIRING_MINOR = 1;
+    private static final short STREAMING_MINOR = 2;
     private static final byte[] PAIRING_CONTEXT =
             "Sunshine-Pairing-Proof-v1".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] STREAMING_CONTEXT =
@@ -74,7 +75,7 @@ public final class ClientProofTranscript {
         transcript.put((byte) PAIRING_ALPN.length);
         transcript.put(PAIRING_ALPN);
         transcript.put(PROTOCOL_MAJOR);
-        transcript.putShort(PROTOCOL_MINOR);
+        transcript.putShort(PAIRING_MINOR);
         transcript.put(hostId);
         transcript.put(hostIdentity);
         transcript.put((byte) credentialScheme.getWireValue());
@@ -108,24 +109,6 @@ public final class ClientProofTranscript {
             CredentialScheme credentialScheme,
             byte[] credentialDigest,
             byte[] admissionHash) {
-        return buildStreaming(PROTOCOL_MINOR, exporter, hostId, hostIdentity, principalId, credentialEpoch,
-                observedAuthorizationGeneration, credentialScheme, credentialDigest, admissionHash);
-    }
-
-    public static byte[] buildStreaming(
-            int minor,
-            byte[] exporter,
-            byte[] hostId,
-            byte[] hostIdentity,
-            byte[] principalId,
-            long credentialEpoch,
-            long observedAuthorizationGeneration,
-            CredentialScheme credentialScheme,
-            byte[] credentialDigest,
-            byte[] admissionHash) {
-        if (minor != 1 && minor != 2) {
-            throw new IllegalArgumentException("Unsupported Streaming minor");
-        }
         requireLength(exporter, 32, "exporter");
         requireLength(hostId, 16, "hostId");
         requireLength(hostIdentity, 32, "hostIdentity");
@@ -149,7 +132,7 @@ public final class ClientProofTranscript {
         transcript.put((byte) STREAMING_ALPN.length);
         transcript.put(STREAMING_ALPN);
         transcript.put(PROTOCOL_MAJOR);
-        transcript.putShort((short) minor);
+        transcript.putShort(STREAMING_MINOR);
         transcript.put(hostId);
         transcript.put(hostIdentity);
         transcript.put(principalId);

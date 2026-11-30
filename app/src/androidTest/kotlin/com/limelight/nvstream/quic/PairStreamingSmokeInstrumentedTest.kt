@@ -552,6 +552,7 @@ class PairStreamingSmokeInstrumentedTest {
                     )
                 }
 
+                is StreamingSessionEvent.CursorUpdated,
                 is StreamingSessionEvent.StartSessionSucceeded,
                 is StreamingSessionEvent.StartSessionRequestFailed,
                 is StreamingSessionEvent.SessionReadySucceeded,

@@ -36,10 +36,9 @@ public final class StreamingAdmissionResponse {
     /**
      * Mask of every defined protocol-v1 capability bit.
      */
-    public static final long CAPABILITY_MASK_V1 = 0x7ffL;
     public static final long CAPABILITY_VIDEO_RS_FEC = 1L << 11;
     public static final long CAPABILITY_FRAME_SCOPED_VIDEO_SHARDS = 1L << 12;
-    public static final long CAPABILITY_MASK = CAPABILITY_MASK_V1
+    public static final long CAPABILITY_MASK = 0x7ffL
             | CAPABILITY_VIDEO_RS_FEC | CAPABILITY_FRAME_SCOPED_VIDEO_SHARDS;
 
     private final long capabilityBits;

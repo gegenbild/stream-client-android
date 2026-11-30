@@ -477,22 +477,16 @@ class StreamingQuicConnectionActorTest {
     }
 
     @Test
-    fun unsupportedCatalogExtensionRetriesLegacyWithSamePublicCorrelation() {
+    fun unsupportedCatalogExtensionReportsTheErrorWithoutDowngrading() {
         val fixture = Fixture(offeredDisplayExtensions = DisplayCatalogSnapshot.KNOWN_EXTENSIONS)
         try {
             fixture.becomeReady()
             assertEquals(3L, fixture.actor.sendGetDisplayListRequest())
             assertTrue(waitUntil { fixture.transport.sends.size == 2 })
             fixture.emitNextDirectControlFrame(controlFrame(0x0204, 3, 3, byteArrayOf(), status = 2))
-            assertTrue(waitUntil { fixture.controlCodec.displayListRequestCalls.get() == 1 })
-            fixture.controlCodec.displayCatalogSnapshot = DisplayCatalogSnapshot(4, 7, emptyList())
-            fixture.emitNextDirectControlFrame(controlResponseFrame(0x0203, 4, byteArrayOf(9)))
-            assertTrue(waitUntil { fixture.displayCatalogs.size == 1 })
-            val result = fixture.displayCatalogs.single().snapshot
-            assertEquals(3L, result.correlationId)
-            assertEquals(0L, result.extensionBits)
-            assertEquals(5L, fixture.actor.sendGetDisplayListRequest())
-            assertEquals(2, fixture.controlCodec.displayListRequestCalls.get())
+            assertTrue(waitUntil { fixture.events.any { it is StreamingConnectionEvent.DisplayCatalogRequestFailed } })
+            assertEquals(0, fixture.controlCodec.displayListRequestCalls.get())
+            assertEquals(4L, fixture.actor.sendGetDisplayListRequest())
             assertNull(fixture.failed.get())
         } finally {
             fixture.close()

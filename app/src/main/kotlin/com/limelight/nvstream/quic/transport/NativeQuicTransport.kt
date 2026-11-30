@@ -1628,7 +1628,6 @@ class NativeQuicTransport internal constructor(
             codecConfigurationGeneration: Long,
             maximumVideoAccessUnitBytes: Int,
             maximumFecPercentage: Int,
-            frameScopedShards: Boolean,
             audioEnabled: Boolean,
             maximumAudioPacketBytes: Int,
         ): Boolean
@@ -1643,7 +1642,6 @@ class NativeQuicTransport internal constructor(
             codecConfigurationGeneration: Long,
             maximumVideoAccessUnitBytes: Int,
             maximumFecPercentage: Int,
-            frameScopedShards: Boolean,
             audioEnabled: Boolean,
             maximumAudioPacketBytes: Int,
         ): Boolean
@@ -1765,7 +1763,6 @@ class NativeQuicTransport internal constructor(
                     config.video.codecConfigurationGeneration,
                     config.video.maximumVideoAccessUnitBytes,
                     config.video.maximumFecPercentage,
-                    config.video.frameScopedShards,
                     config.audio != null,
                     config.audio?.maximumPacketBytes ?: 0,
                 )
@@ -1783,7 +1780,6 @@ class NativeQuicTransport internal constructor(
                     config.video.codecConfigurationGeneration,
                     config.video.maximumVideoAccessUnitBytes,
                     config.video.maximumFecPercentage,
-                    config.video.frameScopedShards,
                     config.audio != null,
                     config.audio?.maximumPacketBytes ?: 0,
                 )

@@ -3,7 +3,6 @@ package com.limelight.nvstream.quic
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import androidx.preference.PreferenceManager
 import com.limelight.BuildConfig
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
@@ -1284,22 +1283,16 @@ class QuicSecurityRuntime private constructor(
                     earlyAdmissionPolicy,
                     listener,
                     ->
-                    val preferences = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-                    val minor = if (preferences.getBoolean("checkbox_legacy_streaming_minor", false)) 1 else 2
-                    val tickets = earlyTicketStore.forMinor(minor)
-                    val minorCapabilities =
-                        if (minor == 1) capabilityBits and StreamingAdmissionResponse.CAPABILITY_MASK_V1 else capabilityBits
                     val actor =
                         StreamingQuicConnectionActor(
                             routeHost,
                             port,
                             binding,
-                            minorCapabilities,
+                            capabilityBits,
                             softwareVersionUtf8,
-                            ClientProofQueueScheduler(queue, minor),
+                            ClientProofQueueScheduler(queue),
                             listener,
-                            admissionCodec = NativeStreamingAdmissionCodec(minor),
-                            offeredDisplayExtensions = if (minor >= 2) DisplayCatalogSnapshot.KNOWN_EXTENSIONS else 0L,
+                            offeredDisplayExtensions = DisplayCatalogSnapshot.KNOWN_EXTENSIONS,
                             authorizationUpdater =
                                 ObservedAuthorizationUpdater {
                                     hostId,
@@ -1316,9 +1309,9 @@ class QuicSecurityRuntime private constructor(
                                 },
                             earlyTicketStore =
                                 if (earlyAdmissionPolicy == StreamingEarlyAdmissionPolicy.ALLOW) {
-                                    tickets
+                                    earlyTicketStore
                                 } else {
-                                    OneRttEarlyAdmissionTicketStore(tickets)
+                                    OneRttEarlyAdmissionTicketStore(earlyTicketStore)
                                 },
                         )
                     object : StreamingSessionActor {

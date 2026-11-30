@@ -50,7 +50,6 @@ struct video_reassembler_config_t {
       DEFAULT_VIDEO_ACCESS_UNIT_BYTES}; ///< Exact Client-selected complete
                                         ///< access-unit ceiling.
   std::uint8_t maximum_fec_percentage{};
-  bool frame_scoped_shards{};
 };
 
 /**

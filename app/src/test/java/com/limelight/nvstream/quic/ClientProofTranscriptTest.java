@@ -49,7 +49,7 @@ public class ClientProofTranscriptTest {
         assertEquals(ClientProofTranscript.STREAMING_SIZE, actual.length);
         assertArrayEquals(QuicTestData.fromHex(QuicTestData.STREAMING_GOLDEN_HEX), actual);
         assertEquals(
-                "c6ae10b145465f543e74c7849ef9e9ff2b33dbd9a090132f87767c735b6413f6",
+                "7edf83660b043b18256618af4b0805d5604e026c19aea21d47307cf2a87404e5",
                 QuicTestData.toHex(ClientProofTranscript.sha256(actual)));
     }
 

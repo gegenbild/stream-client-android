@@ -266,7 +266,6 @@ class ClientProofWorkQueue @JvmOverloads constructor(
      * @param callback Terminal completion callback.
      * @return Cancellation handle.
      */
-    @JvmOverloads
     fun submitStreaming(
         generation: Long,
         binding: HostSecurityBinding,
@@ -274,7 +273,6 @@ class ClientProofWorkQueue @JvmOverloads constructor(
         admissionHash: ByteArray,
         callbackExecutor: Executor,
         callback: ClientProofCallback,
-        minor: Int = 1,
     ): ClientProofSubmission {
         ClientProofTranscript.requireLength(exporter, 32, "exporter")
         ClientProofTranscript.requireLength(admissionHash, 32, "admissionHash")
@@ -288,7 +286,7 @@ class ClientProofWorkQueue @JvmOverloads constructor(
             arrayOf(exporterCopy, admissionHashCopy),
         ) {
             signer
-                .signStreaming(binding, exporterCopy, admissionHashCopy, minor)
+                .signStreaming(binding, exporterCopy, admissionHashCopy)
                 .encodePayload()
         }
     }

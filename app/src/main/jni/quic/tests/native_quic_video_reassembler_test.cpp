@@ -1135,7 +1135,6 @@ int test_frame_scoped_shard_size() {
   auto dynamic = artemis::quic::video_reassembler_t::create({
       .context = wide,
       .codec_configuration_generation = 7,
-      .frame_scoped_shards = true,
   });
   auto exact = make_receiver(wide);
   if (!dynamic || !exact)

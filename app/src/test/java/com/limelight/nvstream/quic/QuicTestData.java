@@ -19,7 +19,7 @@ final class QuicTestData {
     static final String STREAMING_GOLDEN_HEX =
             "53756e7368696e652d53747265616d696e672d50726f6f662d763101" +
             "909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeaf" +
-            "1173756e7368696e652d73747265616d2f31010001" +
+            "1173756e7368696e652d73747265616d2f31010002" +
             "b0b1b2b3b4b5b6b7b8b9babbbcbdbe" +
             "bfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcddde" +
             "dfe0e1e2e3e4e5e6e7e8e9eaebecedeeef" +

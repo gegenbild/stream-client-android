@@ -117,8 +117,7 @@ video_reassembler_t::consume(std::span<const std::uint8_t> payload) noexcept {
   auto context = config_.context;
   constexpr auto headers = MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
                            MOONLIGHT_PROTOCOL_V1_VIDEO_SHARD_HEADER_SIZE;
-  if (config_.frame_scoped_shards &&
-      payload.size() >=
+  if (payload.size() >=
           headers + MOONLIGHT_PROTOCOL_V1_VIDEO_CODING_SHARD_MIN &&
       payload.size() <= headers + context.coding_shard_bytes &&
       (payload.size() - headers) % 16 == 0) {

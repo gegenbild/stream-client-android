@@ -38,7 +38,6 @@ class StreamSettingsProductBoundaryTest {
                 "list_fps",
                 "seekbar_bitrate_kbps",
                 "checkbox_direct_display_immediate_video",
-                "checkbox_legacy_streaming_minor",
                 "video_format",
                 "checkbox_enable_hdr",
                 "category_audio_settings",

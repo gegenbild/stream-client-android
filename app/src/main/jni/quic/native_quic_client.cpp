@@ -663,12 +663,12 @@ public:
       std::uint32_t session_wire_id, std::uint32_t media_epoch,
       std::uint16_t complete_datagram, std::uint16_t video_shard,
       std::uint32_t codec_generation, std::uint32_t maximum_access_unit_bytes,
-      std::uint8_t maximum_fec_percentage, bool frame_scoped_shards,
+      std::uint8_t maximum_fec_percentage,
       bool audio_enabled, std::uint16_t maximum_audio_packet_bytes) noexcept {
     auto generation = create_media_receive_generation(
         session_wire_id, media_epoch, complete_datagram, video_shard,
         codec_generation, maximum_access_unit_bytes, maximum_fec_percentage,
-        frame_scoped_shards, audio_enabled, maximum_audio_packet_bytes);
+        audio_enabled, maximum_audio_packet_bytes);
     if (!generation) {
       return false;
     }
@@ -704,12 +704,12 @@ public:
       std::uint32_t session_wire_id, std::uint32_t media_epoch,
       std::uint16_t complete_datagram, std::uint16_t video_shard,
       std::uint32_t codec_generation, std::uint32_t maximum_access_unit_bytes,
-      std::uint8_t maximum_fec_percentage, bool frame_scoped_shards,
+      std::uint8_t maximum_fec_percentage,
       bool audio_enabled, std::uint16_t maximum_audio_packet_bytes) noexcept {
     auto generation = create_media_receive_generation(
         session_wire_id, media_epoch, complete_datagram, video_shard,
         codec_generation, maximum_access_unit_bytes, maximum_fec_percentage,
-        frame_scoped_shards, audio_enabled, maximum_audio_packet_bytes);
+        audio_enabled, maximum_audio_packet_bytes);
     if (!generation) {
       return false;
     }
@@ -989,7 +989,7 @@ private:
       std::uint32_t session_wire_id, std::uint32_t media_epoch,
       std::uint16_t complete_datagram, std::uint16_t video_shard,
       std::uint32_t codec_generation, std::uint32_t maximum_access_unit_bytes,
-      std::uint8_t maximum_fec_percentage, bool frame_scoped_shards,
+      std::uint8_t maximum_fec_percentage,
       bool audio_enabled, std::uint16_t maximum_audio_packet_bytes) noexcept {
     if (session_wire_id == 0 ||
         audio_enabled != (maximum_audio_packet_bytes != 0)) {
@@ -1019,7 +1019,6 @@ private:
         .codec_configuration_generation = codec_generation,
         .maximum_access_unit_bytes = maximum_access_unit_bytes,
         .maximum_fec_percentage = maximum_fec_percentage,
-        .frame_scoped_shards = frame_scoped_shards,
     });
     if (!generation->video) {
       return nullptr;
@@ -2093,7 +2092,7 @@ unregister_handle(std::int64_t handle) noexcept {
 bool valid_media_receive_generation_arguments(
     jlong session_wire_id, jlong media_epoch, jint complete_datagram,
     jint video_shard, jlong codec_generation, jint maximum_access_unit_bytes,
-    jint maximum_fec_percentage, jboolean frame_scoped_shards,
+    jint maximum_fec_percentage,
     jboolean audio_enabled, jint maximum_audio_packet_bytes) noexcept {
   constexpr jlong MAX_UNSIGNED_INT =
       static_cast<jlong>(std::numeric_limits<std::uint32_t>::max());
@@ -2106,7 +2105,6 @@ bool valid_media_receive_generation_arguments(
       maximum_fec_percentage < 0 ||
       maximum_fec_percentage >
           static_cast<jint>(MOONLIGHT_PROTOCOL_V1_VIDEO_FEC_MAX) ||
-      (frame_scoped_shards != JNI_FALSE && frame_scoped_shards != JNI_TRUE) ||
       codec_generation <= 0 || codec_generation > MAX_UNSIGNED_INT ||
       maximum_access_unit_bytes <
           static_cast<jint>(MIN_VIDEO_ACCESS_UNIT_BYTES) ||
@@ -2400,7 +2398,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeInstallInit
     JNIEnv *env, jclass clazz, jlong handle, jlong session_wire_id,
     jlong media_epoch, jint complete_datagram, jint video_shard,
     jlong codec_generation, jint maximum_access_unit_bytes,
-    jint maximum_fec_percentage, jboolean frame_scoped_shards,
+    jint maximum_fec_percentage,
     jboolean audio_enabled, jint maximum_audio_packet_bytes) {
   (void)env;
   (void)clazz;
@@ -2408,7 +2406,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeInstallInit
   if (!valid_media_receive_generation_arguments(
           session_wire_id, media_epoch, complete_datagram, video_shard,
           codec_generation, maximum_access_unit_bytes, maximum_fec_percentage,
-          frame_scoped_shards, audio_enabled, maximum_audio_packet_bytes)) {
+          audio_enabled, maximum_audio_packet_bytes)) {
     return JNI_FALSE;
   }
 
@@ -2422,7 +2420,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeInstallInit
                      static_cast<std::uint32_t>(codec_generation),
                      static_cast<std::uint32_t>(maximum_access_unit_bytes),
                      static_cast<std::uint8_t>(maximum_fec_percentage),
-                     frame_scoped_shards == JNI_TRUE, audio_enabled == JNI_TRUE,
+                     audio_enabled == JNI_TRUE,
                      static_cast<std::uint16_t>(maximum_audio_packet_bytes))
              ? JNI_TRUE
              : JNI_FALSE;
@@ -2450,7 +2448,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativePrepareMedi
     JNIEnv *env, jclass clazz, jlong handle, jlong session_wire_id,
     jlong media_epoch, jint complete_datagram, jint video_shard,
     jlong codec_generation, jint maximum_access_unit_bytes,
-    jint maximum_fec_percentage, jboolean frame_scoped_shards,
+    jint maximum_fec_percentage,
     jboolean audio_enabled, jint maximum_audio_packet_bytes) {
   (void)env;
   (void)clazz;
@@ -2458,7 +2456,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativePrepareMedi
   if (!valid_media_receive_generation_arguments(
           session_wire_id, media_epoch, complete_datagram, video_shard,
           codec_generation, maximum_access_unit_bytes, maximum_fec_percentage,
-          frame_scoped_shards, audio_enabled, maximum_audio_packet_bytes)) {
+          audio_enabled, maximum_audio_packet_bytes)) {
     return JNI_FALSE;
   }
 
@@ -2472,7 +2470,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativePrepareMedi
                      static_cast<std::uint32_t>(codec_generation),
                      static_cast<std::uint32_t>(maximum_access_unit_bytes),
                      static_cast<std::uint8_t>(maximum_fec_percentage),
-                     frame_scoped_shards == JNI_TRUE, audio_enabled == JNI_TRUE,
+                     audio_enabled == JNI_TRUE,
                      static_cast<std::uint16_t>(maximum_audio_packet_bytes))
              ? JNI_TRUE
              : JNI_FALSE;

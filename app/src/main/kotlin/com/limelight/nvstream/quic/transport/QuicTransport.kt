@@ -287,7 +287,6 @@ class H264VideoReceiveConfig @JvmOverloads constructor(
     val codecConfigurationGeneration: Long,
     val maximumVideoAccessUnitBytes: Int,
     val maximumFecPercentage: Int = 0,
-    val frameScopedShards: Boolean = false,
 ) {
     init {
         require(maximumFecPercentage in 0..40) { "invalid video FEC percentage" }

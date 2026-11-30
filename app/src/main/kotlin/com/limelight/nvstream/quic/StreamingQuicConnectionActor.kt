@@ -105,9 +105,8 @@ interface StreamingProofScheduler {
  *
  * @param queue Process-wide bounded Keystore worker.
  */
-class ClientProofQueueScheduler @JvmOverloads constructor(
+class ClientProofQueueScheduler(
     private val queue: ClientProofWorkQueue,
-    private val minor: Int = 1,
 ) : StreamingProofScheduler {
     override fun submit(
         generation: Long,
@@ -125,7 +124,6 @@ class ClientProofQueueScheduler @JvmOverloads constructor(
                 admissionHash,
                 callbackExecutor,
                 callback,
-                minor,
             )
         return StreamingProofCancellation { submission.cancel() }
     }
@@ -291,14 +289,13 @@ interface StreamingAdmissionCodec {
 /**
  * Production Streaming admission codec backed by moonlight-common-c.
  */
-class NativeStreamingAdmissionCodec(private val minor: Int = 1) : StreamingAdmissionCodec {
+class NativeStreamingAdmissionCodec : StreamingAdmissionCodec {
     override fun prepare(
         capabilityBits: Long,
         softwareVersionUtf8: ByteArray,
     ): StreamingAdmissionRequest {
         val admission =
             ProtocolV1Bridge.encodeStreamingAdmission(
-                minor,
                 capabilityBits,
                 softwareVersionUtf8,
             )
@@ -341,7 +338,7 @@ class NativeStreamingAdmissionCodec(private val minor: Int = 1) : StreamingAdmis
         }
 
     override fun decodeResponse(responseBytes: ByteArray): StreamingAdmissionResponse =
-        ProtocolV1Bridge.decodeStreamingAdmissionResponse(minor, responseBytes)
+        ProtocolV1Bridge.decodeStreamingAdmissionResponse(responseBytes)
 }
 
 /**
@@ -1557,7 +1554,7 @@ internal class StreamingQuicConnectionActor
             data object HostInfo : PendingResponse(ProtocolV1Bridge.MESSAGE_GET_HOST_INFO)
 
             /** Strict GET_DISPLAY_LIST response expected for this correlation. */
-            class DisplayCatalog(val logicalCorrelation: Long, val offered: Long) : PendingResponse(
+            class DisplayCatalog(val offered: Long) : PendingResponse(
                 if (offered != 0L) DisplayCatalogExtensions.MESSAGE_TYPE else ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST,
             )
 
@@ -1658,7 +1655,6 @@ internal class StreamingQuicConnectionActor
         private var controlFinReceived = false
         private var controlAssembler: StreamingControlFrameAssembler? = null
         private var admittedHostCapabilities: Long? = null
-        private var legacyDisplayCatalog = false
         private var displayCatalogConfirmed = false
         private var negotiatedDisplayExtensions = 0L
         private var proofSendCompleted = false
@@ -1818,9 +1814,7 @@ internal class StreamingQuicConnectionActor
          *
          * @return Newly allocated correlation ID, or `null` on lifecycle or budget rejection.
          */
-        fun sendGetDisplayListRequest(): Long? = queueDisplayCatalog(null)
-
-        private fun queueDisplayCatalog(logicalCorrelation: Long?): Long? {
+        fun sendGetDisplayListRequest(): Long? {
             var encoded: ByteArray? = null
             var correlationId: Long? = null
             try {
@@ -1831,7 +1825,7 @@ internal class StreamingQuicConnectionActor
                     outboundApiCallInProgress = true
                     try {
                         val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
-                        val offered = if (legacyDisplayCatalog) 0L else offeredDisplayExtensions
+                        val offered = offeredDisplayExtensions
                         val frame =
                             try {
                                 if (offered == 0L) {
@@ -1849,7 +1843,7 @@ internal class StreamingQuicConnectionActor
                             !reserveOutboundLocked(
                                 frame,
                                 allocatedCorrelationId,
-                                PendingResponse.DisplayCatalog(logicalCorrelation ?: allocatedCorrelationId, offered),
+                                PendingResponse.DisplayCatalog(offered),
                                 fin = false,
                             )
                         ) {
@@ -4510,17 +4504,6 @@ internal class StreamingQuicConnectionActor
                     checkNotNull(ProtocolV1FailureStatus.fromWireValue(envelope.status)) {
                         "Typed error response status is undefined"
                     }
-                if (expectedResponse is PendingResponse.DisplayCatalog && expectedResponse.offered != 0L &&
-                    status == ProtocolV1FailureStatus.UNSUPPORTED_MESSAGE
-                ) {
-                    synchronized(terminalPublicationLock) {
-                        check(pendingResponses.remove(envelope.correlationId) === expectedResponse)
-                        check(!displayCatalogConfirmed || legacyDisplayCatalog)
-                        legacyDisplayCatalog = true
-                    }
-                    checkNotNull(queueDisplayCatalog(expectedResponse.logicalCorrelation))
-                    return
-                }
                 if (expectedResponse is PendingResponse.SessionReady) {
                     check(
                         status == ProtocolV1FailureStatus.INVALID_STATE ||
@@ -4690,7 +4673,7 @@ internal class StreamingQuicConnectionActor
                         is PendingResponse.DisplayCatalog -> {
                             StreamingConnectionEvent.DisplayCatalogRequestFailed(
                                 transport.generation,
-                                expectedResponse.logicalCorrelation,
+                                envelope.correlationId,
                                 status,
                             )
                         }
@@ -5209,16 +5192,11 @@ internal class StreamingQuicConnectionActor
                     negotiatedDisplayExtensions = snapshot.extensionBits
                     displayCatalogConfirmed = true
                 }
-                val published = if (expectedResponse.logicalCorrelation == envelope.correlationId) {
-                    snapshot
-                } else {
-                    DisplayCatalogSnapshot(expectedResponse.logicalCorrelation, snapshot.catalogRevision, snapshot.displays, snapshot.extensionBits)
-                }
                 check(
                     publishIfOpen(
                         StreamingConnectionEvent.DisplayCatalogReceived(
                             transport.generation,
-                            published,
+                            snapshot,
                         ),
                     ),
                 ) {
@@ -5771,8 +5749,6 @@ internal class StreamingQuicConnectionActor
                         proposal.video.codecConfigurationGeneration,
                     maximumVideoAccessUnitBytes = ready.maximumVideoAccessUnitBytes,
                     maximumFecPercentage = proposal.video.maximumFecPercentage,
-                    frameScopedShards =
-                        isCapabilityNegotiated(StreamingAdmissionResponse.CAPABILITY_FRAME_SCOPED_VIDEO_SHARDS),
                 )
             val audioConfig =
                 if (

@@ -281,10 +281,18 @@ public class ClientCredentialInstrumentedTest {
                             encodedStreamingResponse);
             assertArrayEquals(hostId, streamingResponse.getHostId());
             assertEquals(
-                    StreamingAdmissionResponse.CAPABILITY_MASK_V1,
+                    StreamingAdmissionResponse.CAPABILITY_MASK,
                     streamingResponse.getCapabilityBits());
             assertEquals(65536, streamingResponse.getMaximumControlPayload());
             assertEquals(16777216, streamingResponse.getMaximumBulkPayload());
+            byte[] obsolete = encodedStreamingResponse.clone();
+            obsolete[57] = 1;
+            try {
+                ProtocolV1Bridge.decodeStreamingAdmissionResponse(obsolete);
+                throw new AssertionError("Obsolete Streaming minor was accepted");
+            } catch (IllegalArgumentException expected) {
+                assertNotNull(expected.getMessage());
+            }
             encodedStreamingResponse[23] ^= 1;
             try {
                 ProtocolV1Bridge.decodeStreamingAdmissionResponse(encodedStreamingResponse);
@@ -380,12 +388,12 @@ public class ClientCredentialInstrumentedTest {
 
     private static byte[] successfulStreamingResponse(byte[] hostId) {
         ByteBuffer payload = ByteBuffer.allocate(74).order(ByteOrder.BIG_ENDIAN);
-        putTlv(payload, 1, ByteBuffer.allocate(2).putShort((short) 1).array());
+        putTlv(payload, 1, ByteBuffer.allocate(2).putShort((short) 2).array());
         putTlv(
                 payload,
                 2,
                 ByteBuffer.allocate(8)
-                        .putLong(StreamingAdmissionResponse.CAPABILITY_MASK_V1)
+                        .putLong(StreamingAdmissionResponse.CAPABILITY_MASK)
                         .array());
         putTlv(payload, 3, hostId);
         putTlv(payload, 4, ByteBuffer.allocate(4).putInt(65536).array());
