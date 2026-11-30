@@ -1286,6 +1286,7 @@ class QuicSecurityRuntime private constructor(
                     ->
                     val preferences = PreferenceManager.getDefaultSharedPreferences(applicationContext)
                     val minor = if (preferences.getBoolean("checkbox_legacy_streaming_minor", false)) 1 else 2
+                    val tickets = earlyTicketStore.forMinor(minor)
                     val minorCapabilities =
                         if (minor == 1) capabilityBits and StreamingAdmissionResponse.CAPABILITY_MASK_V1 else capabilityBits
                     val actor =
@@ -1313,13 +1314,10 @@ class QuicSecurityRuntime private constructor(
                                     )
                                 },
                             earlyTicketStore =
-                                if (minor == 2) {
-                                    // Existing tickets were issued for exact Streaming minor 1.
-                                    UnavailableEarlyAdmissionTicketStore
-                                } else if (earlyAdmissionPolicy == StreamingEarlyAdmissionPolicy.ALLOW) {
-                                    earlyTicketStore
+                                if (earlyAdmissionPolicy == StreamingEarlyAdmissionPolicy.ALLOW) {
+                                    tickets
                                 } else {
-                                    OneRttEarlyAdmissionTicketStore(earlyTicketStore)
+                                    OneRttEarlyAdmissionTicketStore(tickets)
                                 },
                         )
                     object : StreamingSessionActor {

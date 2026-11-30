@@ -161,6 +161,21 @@ class VolatileEarlyAdmissionTicketStoreTest {
     }
 
     /** Create one valid binding with independently varied cryptographic tuple bytes. */
+    @Test
+    fun onlyTheIssuingMinorMayConsumeTheCurrentTicket() {
+        VolatileEarlyAdmissionTicketStore().use { store ->
+            val legacy = store.forMinor(1)
+            val current = store.forMinor(2)
+            val host = binding(2)
+            assertTrue(legacy.replace(host, byteArrayOf(1)))
+            assertNull(current.take(host))
+            assertTrue(current.replace(host, byteArrayOf(2)))
+            assertNull(legacy.take(host))
+            assertArrayEquals(byteArrayOf(2), requireNotNull(current.take(host)).takeBytes())
+            assertNull(current.take(host))
+        }
+    }
+
     private fun binding(seed: Int): HostSecurityBinding =
         HostSecurityBinding(
             ByteArray(16) { (seed + it).toByte() },
