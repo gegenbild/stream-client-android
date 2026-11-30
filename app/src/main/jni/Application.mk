@@ -1,3 +1,0 @@
-APP_PLATFORM := android-23
-APP_SUPPORT_FLEXIBLE_PAGE_SIZES := true
-APP_STL := c++_static

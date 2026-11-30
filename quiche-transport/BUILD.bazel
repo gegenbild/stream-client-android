@@ -1,0 +1,29 @@
+load("@artemis_crates//:defs.bzl", "all_crate_deps", "all_crate_features")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_rs//rs:rust_static_library.bzl", "rust_static_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+
+exports_files(["Cargo.toml", "Cargo.lock"])
+
+rust_static_library(
+    name = "transport",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "artemis_quiche_transport",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    crate_features = all_crate_features(),
+    deps = all_crate_deps(normal = True),
+    visibility = ["//android/artemis:__subpackages__"],
+)
+
+cc_library(
+    name = "headers",
+    hdrs = glob(["include/*.h"]),
+    strip_include_prefix = "include",
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "transport_test",
+    crate = ":transport",
+)

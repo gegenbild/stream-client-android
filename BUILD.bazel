@@ -1,0 +1,110 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+_JNI = "app/src/main/jni/"
+_QUIC = _JNI + "quic/"
+_OPUS = _JNI + "opus/"
+
+cc_import(
+    name = "android_opus",
+    static_library = _OPUS + "arm64-v8a/libopus.a",
+    hdrs = glob([_OPUS + "include/*.h"]),
+    includes = [_OPUS + "include"],
+    target_compatible_with = ["@platforms//os:android", "@platforms//cpu:aarch64"],
+)
+
+alias(
+    name = "opus",
+    actual = select({
+        "@platforms//os:android": ":android_opus",
+        "//conditions:default": "@artemis_opus//:deps",
+    }),
+)
+
+cc_library(
+    name = "media",
+    srcs = [_QUIC + name + ".cpp" for name in [
+        "native_quic_audio_receiver",
+        "native_quic_video_reassembler",
+        "native_quic_security",
+    ]],
+    hdrs = glob([_QUIC + "*.h"]),
+    includes = [_QUIC],
+    copts = ["-std=c++20"],
+    deps = [
+        ":opus",
+        "//network/stream-wire:headers",
+        "//third_party/moonlight-common-c:protocol",
+    ],
+    visibility = ["//desktop/stream-host/interop:__pkg__"],
+)
+
+cc_library(
+    name = "quic_jni",
+    srcs = [
+        _QUIC + "native_quic_client.cpp",
+        _QUIC + "protocol_v1_jni.c",
+        _QUIC + "OpusEncoder.c",
+    ],
+    conlyopts = ["-std=c11"],
+    cxxopts = ["-std=c++20"],
+    copts = ["-Wall", "-Wextra", "-Werror", "-Wno-missing-braces", "-fvisibility=hidden"],
+    deps = [
+        ":media",
+        ":opus",
+        "//android/artemis/quiche-transport:headers",
+        "//android/artemis/quiche-transport:transport",
+        "//network/stream-wire:headers",
+        "//third_party/moonlight-common-c:protocol",
+    ] + select({
+        "@platforms//os:android": [],
+        "//conditions:default": ["@bazel_tools//tools/jdk:jni"],
+    }),
+    alwayslink = True,
+)
+
+_EXPORTS = _QUIC + "exports.map"
+_QUIC_LINKOPTS = [
+    "-Wl,--version-script,$(location " + _EXPORTS + ")",
+    "-Wl,-z,defs",
+    "-Wl,-soname,libartemis-quic.so",
+    "-ldl",
+    "-lm",
+]
+
+cc_binary(
+    name = "libartemis-quic.so",
+    linkshared = True,
+    linkstatic = True,
+    additional_linker_inputs = [_EXPORTS],
+    linkopts = _QUIC_LINKOPTS + select({
+        "@platforms//os:android": ["-Wl,-z,max-page-size=16384", "-llog"],
+        "//conditions:default": ["-pthread"],
+    }),
+    deps = [":quic_jni"],
+    visibility = ["//visibility:public"],
+)
+
+cc_binary(
+    name = "libartemis-quic-fec-test.so",
+    testonly = True,
+    linkshared = True,
+    linkstatic = True,
+    additional_linker_inputs = [_EXPORTS],
+    linkopts = _QUIC_LINKOPTS + [
+        "-Wl,--wrap=stream_wire_video_push",
+        "-pthread",
+    ],
+    deps = [":quic_jni", "//desktop/stream-host/interop:video_erasure"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+)
+
+[cc_test(
+    name = "native_quic_" + test + "_test",
+    srcs = [_QUIC + "tests/native_quic_" + test + "_test.cpp"],
+    copts = ["-std=c++20"],
+    deps = [":media", "//network/stream-wire:stream-wire"],
+) for test in ["audio_receiver", "video_reassembler"]]

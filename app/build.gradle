@@ -20,12 +20,6 @@ android {
             abiFilters "arm64-v8a"
         }
 
-        externalNativeBuild {
-            ndkBuild {
-                targets "artemis-quic"
-            }
-        }
-
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
         ndk.debugSymbolLevel = 'FULL'
     }
@@ -75,36 +69,7 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         release {
-            // To whomever is releasing/using an APK in release mode with
-            // Moonlight's official application ID, please stop. I see every
-            // single one of your crashes in my Play Console and it makes
-            // Moonlight's reliability look worse and makes it more difficult
-            // to distinguish real crashes from your crashy VR app. Seriously,
-            // 44 of the *same* native crash in 72 hours and a few each of
-            // several other crashes.
-            //
-            // This is technically not your fault. I would have hoped Google
-            // would validate the signature of the APK before attributing
-            // the crash to it. I asked their Play Store support about this
-            // and they said they don't and don't have plans to, so that sucks.
-            //
-            // In any case, it's bad form to release an APK using someone
-            // else's application ID. There is no legitimate reason, that
-            // anyone would need to comment out the following line, except me
-            // when I release an official signed Moonlight build. If you feel
-            // like doing so would solve something, I can tell you it will not.
-            // You can't upgrade an app while retaining data without having the
-            // same signature as the official version. Nor can you post it on
-            // the Play Store, since that application ID is already taken.
-            // Reputable APK hosting websites similarly validate the signature
-            // is consistent with the Play Store and won't allow an APK that
-            // isn't signed the same as the original.
-            //
-            // I wish any and all people using Moonlight as the basis of other
-            // cool projects the best of luck with their efforts. All I ask
-            // is to please change the applicationId before you publish.
-            //
-            // TL;DR: Leave the following line alone!
+            // The release ID owns the paired host database and Android Keystore credentials.
             applicationIdSuffix ".noir"
             resValue "string", "app_label", "Artemis"
 
@@ -113,15 +78,41 @@ android {
         }
     }
 
-    externalNativeBuild {
-        ndkBuild {
-            path "src/main/jni/Android.mk"
-        }
-    }
-
     testOptions {
         unitTests.includeAndroidResources = true
     }
+}
+
+// Bazel tracks the Rust, C and C++ inputs and the NDK toolchain for this artifact.
+abstract class ArtemisJni extends DefaultTask {
+    @Internal abstract DirectoryProperty getWorkspace()
+    @Internal abstract DirectoryProperty getNdk()
+    @OutputDirectory abstract DirectoryProperty getJniDirectory()
+    @javax.inject.Inject abstract ExecOperations getExecOperations()
+
+    @TaskAction
+    void buildLibrary() {
+        def library = 'libartemis-quic.so'
+        execOperations.exec {
+            workingDir workspace.get().asFile
+            environment 'ANDROID_NDK_HOME', ndk.get().asFile.canonicalPath
+            commandLine 'bazel', 'build', '--config=artemis-android', '-c', 'opt',
+                "--symlink_prefix=${temporaryDir}/bazel-", "//android/artemis:${library}"
+        }
+        def abiDir = jniDirectory.dir('arm64-v8a').get().asFile.toPath()
+        java.nio.file.Files.createDirectories(abiDir)
+        java.nio.file.Files.copy(new File(temporaryDir, "bazel-bin/android/artemis/${library}").toPath(),
+            abiDir.resolve(library), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def jniTask = tasks.register("build${variant.name.capitalize()}ArtemisJni", ArtemisJni) {
+        workspace.set(rootProject.layout.projectDirectory.dir('../..'))
+        ndk.set(androidComponents.sdkComponents.ndkDirectory)
+        outputs.upToDateWhen { false } // Ask Bazel to check its transitive inputs.
+    }
+    variant.sources.jniLibs.addGeneratedSourceDirectory(jniTask) { it.jniDirectory }
 }
 
 dependencies {
