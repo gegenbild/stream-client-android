@@ -69,7 +69,7 @@ public final class HostInfoResponseTest {
         expectIllegalArgument(() -> response(new byte[15]));
         expectIllegalArgument(() -> responseWithPort(0));
         expectIllegalArgument(() -> responseWithPort(65536));
-        expectIllegalArgument(() -> responseWithCapabilities(0x200));
+        expectIllegalArgument(() -> responseWithCapabilities(0x2000));
         expectIllegalArgument(() -> responseWithSessions(0, 0));
         expectIllegalArgument(() -> responseWithSessions(9, 0));
         expectIllegalArgument(() -> responseWithSessions(8, -1));

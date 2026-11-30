@@ -1,9 +1,9 @@
 package com.limelight.nvstream.quic
 
-import androidx.preference.PreferenceManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import androidx.preference.PreferenceManager
 import com.limelight.BuildConfig
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
@@ -210,7 +210,6 @@ internal interface PairedHostEndpointDirectory {
  * @param clientProofWorkQueue Process-wide bounded proof worker.
  * @param pairingPersistence Cross-resource activation coordinator.
  * @param pairingProofScheduler Pairing proof scheduler adapter.
- * @param streamingProofScheduler Streaming proof scheduler sharing the same bounded worker.
  * @param earlyTicketStore Process-memory-only single-use Streaming ticket store.
  * @param actorFactory Unstarted Pairing actor factory.
  * @param endpointDirectory Read-only trusted reconnect endpoint directory.
@@ -229,7 +228,6 @@ class QuicSecurityRuntime private constructor(
     private val clientProofWorkQueue: ClientProofWorkQueue?,
     private val pairingPersistence: AndroidPairingSecurityPersistence?,
     private val pairingProofScheduler: ClientProofQueuePairingScheduler?,
-    private val streamingProofScheduler: ClientProofQueueScheduler?,
     private val earlyTicketStore: EarlyAdmissionTicketStore,
     private val actorFactory: PairingSessionActorFactory,
     private val endpointDirectory: PairedHostEndpointDirectory?,
@@ -1191,7 +1189,6 @@ class QuicSecurityRuntime private constructor(
             val queue = ClientProofWorkQueue(signer)
             val persistence = AndroidPairingSecurityPersistence(store, manager)
             val pairingProofScheduler = ClientProofQueuePairingScheduler(queue)
-            val streamingProofScheduler = ClientProofQueueScheduler(queue)
             val earlyTicketStore = VolatileEarlyAdmissionTicketStore()
             val routeRaceScheduler = ScheduledRouteRaceScheduler()
             val routeReadyRecorder =
@@ -1393,7 +1390,6 @@ class QuicSecurityRuntime private constructor(
                 queue,
                 persistence,
                 pairingProofScheduler,
-                streamingProofScheduler,
                 earlyTicketStore,
                 actorFactory,
                 endpointDirectory,
@@ -1470,7 +1466,6 @@ class QuicSecurityRuntime private constructor(
                     maximumPendingControlBytes = maximumStreamingControlBytes,
                 )
             return QuicSecurityRuntime(
-                null,
                 null,
                 null,
                 null,

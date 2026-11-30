@@ -75,6 +75,7 @@ class ProductManifestBoundaryTest {
         assertTrue(
             permissions.all { permission ->
                 permission == Manifest.permission.INTERNET ||
+                    permission == Manifest.permission.ACCESS_NETWORK_STATE ||
                     permission == Manifest.permission.CAMERA ||
                     permission == Manifest.permission.RECORD_AUDIO ||
                     permission.endsWith(DYNAMIC_RECEIVER_PERMISSION_SUFFIX)

@@ -105,7 +105,7 @@ interface StreamingProofScheduler {
  *
  * @param queue Process-wide bounded Keystore worker.
  */
-class ClientProofQueueScheduler(
+class ClientProofQueueScheduler @JvmOverloads constructor(
     private val queue: ClientProofWorkQueue,
     private val minor: Int = 1,
 ) : StreamingProofScheduler {

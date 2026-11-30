@@ -613,7 +613,10 @@ class QuicSecurityRuntimeTest {
                     StreamingAdmissionResponse.CAPABILITY_AUDIO_DATAGRAM or
                     StreamingAdmissionResponse.CAPABILITY_MIC_DATAGRAM or
                     StreamingAdmissionResponse.CAPABILITY_PHYSICAL_KEYBOARD or
-                    StreamingAdmissionResponse.CAPABILITY_POINTER_SCROLL,
+                    StreamingAdmissionResponse.CAPABILITY_POINTER_SCROLL or
+                    StreamingAdmissionResponse.CAPABILITY_POINTER_INPUT or
+                    StreamingAdmissionResponse.CAPABILITY_VIDEO_RS_FEC or
+                    StreamingAdmissionResponse.CAPABILITY_FRAME_SCOPED_VIDEO_SHARDS,
                 capturedCapabilities,
             )
             assertEquals("Artemis/${BuildConfig.VERSION_NAME}", capturedSoftwareVersion)
