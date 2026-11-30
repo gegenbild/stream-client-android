@@ -36,6 +36,7 @@ import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayKeyMappingResult
 import com.limelight.nvstream.quic.input.DirectDisplayTouchBatch
 import com.limelight.nvstream.quic.input.DirectDisplayTouchMapper
+import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.video.DirectDisplayVideoConfigureResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoder
 import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderFailure
@@ -575,6 +576,8 @@ class DirectDisplayStreamActivity :
         touchedView: View,
         event: MotionEvent,
     ): Boolean {
+        val trace = if (BuildConfig.DEBUG && event.actionMasked == MotionEvent.ACTION_DOWN) decoder?.frameTrace else null
+        val callbackNs = if (trace != null) System.nanoTime() else 0L
         if (directDisplayIsMouseEvent(event)) {
             return routePointerMotionEvent(touchedView, event)
         }
@@ -596,9 +599,13 @@ class DirectDisplayStreamActivity :
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             touchedView.requestUnbufferedDispatch(event)
         }
-        touchMapper
-            .mapMotionEvent(touchedView, event)
-            ?.let(::submitTouchBatch)
+        touchMapper.mapMotionEvent(touchedView, event)?.let { batch ->
+            if (submitTouchBatch(batch) && trace != null) {
+                val eventNs =
+                    if (Build.VERSION.SDK_INT >= 34) event.eventTimeNanos else event.eventTime * 1_000_000L
+                trace.recordTouchDown(eventNs, callbackNs)
+            }
+        }
         return true
     }
 
@@ -793,25 +800,24 @@ class DirectDisplayStreamActivity :
      * Submit an ordered mapper batch without turning coalescible MOVE loss into stream failure.
      *
      * @param batch Immutable touch updates from one Android event.
+     * @return Whether the input actor accepted a DOWN in this batch.
      */
-    private fun submitTouchBatch(batch: DirectDisplayTouchBatch) {
-        val activeController = controller ?: return
+    private fun submitTouchBatch(batch: DirectDisplayTouchBatch): Boolean {
+        val activeController = controller ?: return false
+        var acceptedDown = false
         for (update in batch.updates) {
             when (activeController.submitTouchUpdate(update)) {
-                DirectDisplayInputSubmitResult.ACCEPTED,
-                DirectDisplayInputSubmitResult.DROPPED,
-                -> {
-                    Unit
-                }
-
+                DirectDisplayInputSubmitResult.ACCEPTED -> if (update.phase == DirectDisplayTouchPhase.DOWN) acceptedDown = true
+                DirectDisplayInputSubmitResult.DROPPED -> Unit
                 DirectDisplayInputSubmitResult.NOT_READY,
                 DirectDisplayInputSubmitResult.FAILED,
                 -> {
                     touchMapper.cancelActiveContacts()
-                    return
+                    return false
                 }
             }
         }
+        return acceptedDown
     }
 
     /**

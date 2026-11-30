@@ -52,7 +52,8 @@ class DirectDisplayVideoDecoder
         limits: DirectDisplayVideoDecoderLimits = DirectDisplayVideoDecoderLimits(),
     ) : Closeable {
         private val pipeline: DirectDisplayVideoPipeline
-        @Volatile private var frameTrace: DirectDisplayFrameTrace? = null
+        @Volatile internal var frameTrace: DirectDisplayFrameTrace? = null
+            private set
         private var traceRetired = false
 
         @Synchronized

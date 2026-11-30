@@ -18,6 +18,14 @@ internal class DirectDisplayFrameTrace private constructor(
     private var pending = ArrayList<Event>()
     private var dropped = 0L
     private var closed = false
+    private var touchOrdinal = 0L
+
+    /** Single-finger gesture starts, numbered independently of video frames in each trace. */
+    fun recordTouchDown(eventNs: Long, callbackNs: Long) {
+        synchronized(lock) {
+            record("touch_down", ++touchOrdinal, callbackNs, eventNs)
+        }
+    }
 
     fun record(stage: String, frame: Long, value: Long = 0, time: Long = System.nanoTime()) {
         synchronized(lock) {
