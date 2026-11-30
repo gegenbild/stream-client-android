@@ -10,6 +10,12 @@
         android:layout_height="match_parent"
         android:layout_gravity="center" />
 
+    <com.limelight.DirectDisplayCursorView
+        android:id="@+id/direct_display_cursor"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no" />
+
     <LinearLayout
         android:id="@+id/direct_display_stream_overlay"
         android:layout_width="match_parent"

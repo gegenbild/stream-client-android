@@ -674,6 +674,8 @@ enum class SessionReplacementLocalFailureReason {
  * Published state or promoted control-stream data from a Streaming actor.
  */
 sealed class StreamingConnectionEvent {
+    class CursorUpdated(val generation: Long, val cursor: RemoteCursorUpdate) : StreamingConnectionEvent()
+
     /**
      * The transport is authenticated, admitted, and promoted.
      *
@@ -1219,6 +1221,7 @@ internal class StreamingQuicConnectionActor
         threadFactory: ThreadFactory = ActorThreadFactory(),
         private val scheduler: ScheduledExecutorService = deadlineScheduler,
         private val monotonicNanos: () -> Long = { System.nanoTime() },
+        private val offeredDisplayExtensions: Long = 0,
     ) : Closeable {
         private enum class State {
             NEW,
@@ -1554,8 +1557,9 @@ internal class StreamingQuicConnectionActor
             data object HostInfo : PendingResponse(ProtocolV1Bridge.MESSAGE_GET_HOST_INFO)
 
             /** Strict GET_DISPLAY_LIST response expected for this correlation. */
-            data object DisplayCatalog :
-                PendingResponse(ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST)
+            class DisplayCatalog(val logicalCorrelation: Long, val offered: Long) : PendingResponse(
+                if (offered != 0L) DisplayCatalogExtensions.MESSAGE_TYPE else ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST,
+            )
 
             /**
              * Strict START_SESSION response expected for this correlation.
@@ -1654,6 +1658,9 @@ internal class StreamingQuicConnectionActor
         private var controlFinReceived = false
         private var controlAssembler: StreamingControlFrameAssembler? = null
         private var admittedHostCapabilities: Long? = null
+        private var legacyDisplayCatalog = false
+        private var displayCatalogConfirmed = false
+        private var negotiatedDisplayExtensions = 0L
         private var proofSendCompleted = false
         private val outboundSends = LinkedHashMap<Long, PendingOutboundSend>()
         private val pendingResponses = LinkedHashMap<Long, PendingResponse>()
@@ -1811,7 +1818,9 @@ internal class StreamingQuicConnectionActor
          *
          * @return Newly allocated correlation ID, or `null` on lifecycle or budget rejection.
          */
-        fun sendGetDisplayListRequest(): Long? {
+        fun sendGetDisplayListRequest(): Long? = queueDisplayCatalog(null)
+
+        private fun queueDisplayCatalog(logicalCorrelation: Long?): Long? {
             var encoded: ByteArray? = null
             var correlationId: Long? = null
             try {
@@ -1822,11 +1831,14 @@ internal class StreamingQuicConnectionActor
                     outboundApiCallInProgress = true
                     try {
                         val allocatedCorrelationId = allocateCorrelationIdLocked() ?: return null
+                        val offered = if (legacyDisplayCatalog) 0L else offeredDisplayExtensions
                         val frame =
                             try {
-                                controlCodec.encodeGetDisplayListRequest(
-                                    allocatedCorrelationId,
-                                )
+                                if (offered == 0L) {
+                                    controlCodec.encodeGetDisplayListRequest(allocatedCorrelationId)
+                                } else {
+                                    DisplayCatalogExtensions.encodeRequest(allocatedCorrelationId, offered)
+                                }
                             } catch (_: IllegalArgumentException) {
                                 return null
                             } catch (_: IllegalStateException) {
@@ -1837,7 +1849,7 @@ internal class StreamingQuicConnectionActor
                             !reserveOutboundLocked(
                                 frame,
                                 allocatedCorrelationId,
-                                PendingResponse.DisplayCatalog,
+                                PendingResponse.DisplayCatalog(logicalCorrelation ?: allocatedCorrelationId, offered),
                                 fin = false,
                             )
                         ) {
@@ -4421,6 +4433,17 @@ internal class StreamingQuicConnectionActor
             envelope: StreamingControlEnvelope,
             frame: ByteArray,
         ) {
+            if (envelope.flags == 4 && envelope.messageType == RemoteCursorUpdate.MESSAGE) {
+                check(negotiatedDisplayExtensions and DisplayCatalogSnapshot.EXT_CURSOR != 0L)
+                val cursor = RemoteCursorUpdate.decode(frame)
+                synchronized(terminalPublicationLock) {
+                    if (retiredSessionWireIds.contains(cursor.wireId)) return
+                    check(directSessionState == DirectSessionState.STREAMING &&
+                        acceptedStartSession?.sessionWireId == cursor.wireId)
+                }
+                publishIfOpen(StreamingConnectionEvent.CursorUpdated(transport.generation, cursor))
+                return
+            }
             if (envelope.isRequest) {
                 check(envelope.messageType == ProtocolV1Bridge.MESSAGE_PING) {
                     "Host sent an unsupported Control request"
@@ -4470,7 +4493,7 @@ internal class StreamingQuicConnectionActor
 
             if (envelope.isErrorResponse) {
                 check(
-                    expectedResponse === PendingResponse.DisplayCatalog ||
+                    expectedResponse is PendingResponse.DisplayCatalog ||
                         expectedResponse is PendingResponse.StartSession ||
                         expectedResponse is PendingResponse.SessionReady ||
                         expectedResponse is PendingResponse.PrepareReplacement ||
@@ -4487,6 +4510,17 @@ internal class StreamingQuicConnectionActor
                     checkNotNull(ProtocolV1FailureStatus.fromWireValue(envelope.status)) {
                         "Typed error response status is undefined"
                     }
+                if (expectedResponse is PendingResponse.DisplayCatalog && expectedResponse.offered != 0L &&
+                    status == ProtocolV1FailureStatus.UNSUPPORTED_MESSAGE
+                ) {
+                    synchronized(terminalPublicationLock) {
+                        check(pendingResponses.remove(envelope.correlationId) === expectedResponse)
+                        check(!displayCatalogConfirmed || legacyDisplayCatalog)
+                        legacyDisplayCatalog = true
+                    }
+                    checkNotNull(queueDisplayCatalog(expectedResponse.logicalCorrelation))
+                    return
+                }
                 if (expectedResponse is PendingResponse.SessionReady) {
                     check(
                         status == ProtocolV1FailureStatus.INVALID_STATE ||
@@ -4653,10 +4687,10 @@ internal class StreamingQuicConnectionActor
                 }
                 val event =
                     when (expectedResponse) {
-                        PendingResponse.DisplayCatalog -> {
+                        is PendingResponse.DisplayCatalog -> {
                             StreamingConnectionEvent.DisplayCatalogRequestFailed(
                                 transport.generation,
-                                envelope.correlationId,
+                                expectedResponse.logicalCorrelation,
                                 status,
                             )
                         }
@@ -5154,24 +5188,37 @@ internal class StreamingQuicConnectionActor
                 return
             }
 
-            if (expectedResponse === PendingResponse.DisplayCatalog) {
-                val snapshot = controlCodec.decodeGetDisplayListResponse(frame)
+            if (expectedResponse is PendingResponse.DisplayCatalog) {
+                val snapshot = if (expectedResponse.offered != 0L) {
+                    DisplayCatalogExtensions.decodeResponse(frame, expectedResponse.offered, controlCodec::decodeGetDisplayListResponse)
+                } else {
+                    controlCodec.decodeGetDisplayListResponse(frame)
+                }
+                check(snapshot.extensionBits and DisplayCatalogSnapshot.EXT_VIRTUAL_DISPLAY != 0L ||
+                    snapshot.displays.none { it.flags and QuicDisplayTarget.FLAG_VIRTUAL != 0 })
                 check(snapshot.correlationId == envelope.correlationId) {
                     "GET_DISPLAY_LIST decoders disagree about correlation"
                 }
                 synchronized(terminalPublicationLock) {
                     check(
-                        pendingResponses.remove(envelope.correlationId) ===
-                            PendingResponse.DisplayCatalog,
+                        pendingResponses.remove(envelope.correlationId) === expectedResponse,
                     ) {
                         "GET_DISPLAY_LIST correlation ownership changed during decode"
                     }
+                    check(!displayCatalogConfirmed || negotiatedDisplayExtensions == snapshot.extensionBits)
+                    negotiatedDisplayExtensions = snapshot.extensionBits
+                    displayCatalogConfirmed = true
+                }
+                val published = if (expectedResponse.logicalCorrelation == envelope.correlationId) {
+                    snapshot
+                } else {
+                    DisplayCatalogSnapshot(expectedResponse.logicalCorrelation, snapshot.catalogRevision, snapshot.displays, snapshot.extensionBits)
                 }
                 check(
                     publishIfOpen(
                         StreamingConnectionEvent.DisplayCatalogReceived(
                             transport.generation,
-                            snapshot,
+                            published,
                         ),
                     ),
                 ) {

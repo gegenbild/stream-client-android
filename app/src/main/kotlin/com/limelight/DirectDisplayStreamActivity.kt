@@ -24,6 +24,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.limelight.nvstream.quic.RemoteCursorUpdate
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioFailure
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioListener
@@ -69,7 +70,7 @@ internal data class DirectDisplayMediaPreferences(
  *
  * @return Video and Audio preferences with bitrate retained in kilobits per second.
  */
-internal fun DirectDisplaySettings.toDirectDisplayMediaPreferences(hevcSupported: Boolean = false): DirectDisplayMediaPreferences =
+internal fun DirectDisplaySettings.toDirectDisplayMediaPreferences(hevcSupported: Boolean = false, hdr10Supported: Boolean = false): DirectDisplayMediaPreferences =
     DirectDisplayMediaPreferences(
         DirectDisplayVideoPreferences(
             width,
@@ -78,6 +79,7 @@ internal fun DirectDisplaySettings.toDirectDisplayMediaPreferences(hevcSupported
             frameRateDenominator,
             bitrateKbps.toLong(),
             preferHevc = preferHevc && hevcSupported,
+            hdr10Supported = enableHdr && hdr10Supported,
         ),
         enableAudioFx,
     )
@@ -108,6 +110,7 @@ class DirectDisplayStreamActivity :
         }
     private lateinit var statusView: TextView
     private lateinit var screenView: TextView
+    private lateinit var cursorView: DirectDisplayCursorView
     private lateinit var videoSurface: StreamView
     private lateinit var overlayView: View
     private lateinit var switchScreenButton: Button
@@ -175,6 +178,8 @@ class DirectDisplayStreamActivity :
         statusView = findViewById(R.id.direct_display_stream_status)
         screenView = findViewById(R.id.direct_display_stream_screen)
         videoSurface = findViewById(R.id.direct_display_stream_video)
+        cursorView = findViewById(R.id.direct_display_cursor)
+        cursorView.bind(videoSurface)
         overlayView = findViewById(R.id.direct_display_stream_overlay)
         switchScreenButton = findViewById(R.id.direct_display_stream_switch_screen)
         videoSurface.holder.addCallback(surfaceCallback)
@@ -243,6 +248,11 @@ class DirectDisplayStreamActivity :
             }
         val selectedMediaPreferences =
             selectedSettings.toDirectDisplayMediaPreferences(
+                hdr10Supported = selectedSettings.enableHdr &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                    windowManager.defaultDisplay.hdrCapabilities.supportedHdrTypes.contains(android.view.Display.HdrCapabilities.HDR_TYPE_HDR10) &&
+                    supportsDirectDisplayHevc(selectedSettings.width, selectedSettings.height,
+                        selectedSettings.frameRateNumerator, selectedSettings.frameRateDenominator, hdr10 = true),
                 hevcSupported = selectedSettings.preferHevc && supportsDirectDisplayHevc(
                     selectedSettings.width, selectedSettings.height,
                     selectedSettings.frameRateNumerator, selectedSettings.frameRateDenominator,
@@ -344,7 +354,7 @@ class DirectDisplayStreamActivity :
         }
         val currentGateway = gateway ?: return
         val currentTarget = launchTarget ?: return
-        val currentPreferences = videoPreferences ?: return
+        val currentPreferences = videoPreferences?.copy(clientMode = clientDisplayMode()) ?: return
         val createdAttemptGate = DirectDisplayStreamAttemptGate()
         var attemptController: DirectDisplayStreamController? = null
         val decoderLimits = DirectDisplayVideoDecoderLimits()
@@ -400,6 +410,10 @@ class DirectDisplayStreamActivity :
             }
         val videoConsumer =
             object : DirectDisplayVideoConsumer {
+                override fun cursorUpdated(update: RemoteCursorUpdate) {
+                    runOnUiThread { createdAttemptGate.dispatch { cursorView.update(update) } }
+                }
+
                 override val maximumAccessUnitBytes: Int =
                     decoderLimits.maximumAccessUnitBytes
 
@@ -502,6 +516,7 @@ class DirectDisplayStreamActivity :
      * cannot accumulate stale vendor calls or race new media ownership.
      */
     private fun stopActiveStream() {
+        cursorView.configure(0, 0, 0)
         releaseActiveInput()
         suppressScreenPickerDismiss = true
         screenPickerDialog?.dismiss()
@@ -678,6 +693,7 @@ class DirectDisplayStreamActivity :
                 sourceView.width,
                 sourceView.height,
             ) ?: return true
+        cursorView.predict(event.getX(0), event.getY(0))
         submitPointerMove(position)
         lastMousePointerUptime = event.eventTime
         val buttonState = pointerButtonStateAfter(event)
@@ -1091,6 +1107,8 @@ class DirectDisplayStreamActivity :
             return
         }
         model.acceptedVideo?.let(::applyAcceptedVideoPresentation)
+        cursorView.configure(model.sessionReady?.sessionWireId ?: 0L,
+            model.acceptedVideo?.width ?: 0, model.acceptedVideo?.height ?: 0)
         statusView.text = replacementStatusText(model) ?: run {
             when (model.state) {
                 DirectDisplayStreamState.STOPPED -> {
@@ -1360,6 +1378,35 @@ class DirectDisplayStreamActivity :
                 currentPresentationOrientation(),
             ),
         )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun clientDisplayMode(): ClientDisplayMode? {
+        val display = videoSurface.display ?: return null
+        val bounds = android.graphics.Rect()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = windowManager.currentWindowMetrics
+            bounds.set(metrics.bounds)
+            val safe = metrics.windowInsets.getInsets(
+                android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout(),
+            )
+            bounds.set(bounds.left + safe.left, bounds.top + safe.top, bounds.right - safe.right, bounds.bottom - safe.bottom)
+        } else {
+            window.decorView.getWindowVisibleDisplayFrame(bounds)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.decorView.rootWindowInsets?.displayCutout?.let { cutout ->
+                    val size = android.graphics.Point()
+                    display.getRealSize(size)
+                    bounds.intersect(cutout.safeInsetLeft, cutout.safeInsetTop,
+                        size.x - cutout.safeInsetRight, size.y - cutout.safeInsetBottom)
+                }
+            }
+        }
+        val width = bounds.width().coerceAtMost(8192) and -2
+        val height = bounds.height().coerceAtMost(8192) and -2
+        val refresh = display.refreshRate
+        if (width < 320 || height < 240 || !refresh.isFinite() || refresh !in 10f..240f) return null
+        return ClientDisplayMode(width, height, refresh)
     }
 
     /**

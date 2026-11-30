@@ -42,7 +42,7 @@ enum class QuicVideoCodec(
     internal fun supportsDirectDisplayProfile(profile: Int): Boolean =
         when (this) {
             H264 -> profile == 66 || profile == 77 || profile == 88 || profile == 100
-            HEVC -> profile == 1 // Main, 8-bit
+            HEVC -> profile == 1 || profile == 2 // Main and Main 10
             AV1 -> false
         }
 

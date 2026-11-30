@@ -35,6 +35,12 @@
             app:useSimpleSummaryProvider="true"
             app:iconSpaceReserved="false" />
 
+        <androidx.preference.SwitchPreferenceCompat
+            android:defaultValue="false"
+            android:key="checkbox_enable_hdr"
+            android:title="@string/title_enable_hdr"
+            android:summary="@string/summary_enable_hdr" />
+
         <CheckBoxPreference
             android:defaultValue="false"
             android:key="checkbox_legacy_streaming_minor"

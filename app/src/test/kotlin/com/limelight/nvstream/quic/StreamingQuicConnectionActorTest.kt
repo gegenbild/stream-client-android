@@ -476,6 +476,52 @@ class StreamingQuicConnectionActorTest {
         }
     }
 
+    @Test
+    fun unsupportedCatalogExtensionRetriesLegacyWithSamePublicCorrelation() {
+        val fixture = Fixture(offeredDisplayExtensions = DisplayCatalogSnapshot.KNOWN_EXTENSIONS)
+        try {
+            fixture.becomeReady()
+            assertEquals(3L, fixture.actor.sendGetDisplayListRequest())
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            fixture.emitNextDirectControlFrame(controlFrame(0x0204, 3, 3, byteArrayOf(), status = 2))
+            assertTrue(waitUntil { fixture.controlCodec.displayListRequestCalls.get() == 1 })
+            fixture.controlCodec.displayCatalogSnapshot = DisplayCatalogSnapshot(4, 7, emptyList())
+            fixture.emitNextDirectControlFrame(controlResponseFrame(0x0203, 4, byteArrayOf(9)))
+            assertTrue(waitUntil { fixture.displayCatalogs.size == 1 })
+            val result = fixture.displayCatalogs.single().snapshot
+            assertEquals(3L, result.correlationId)
+            assertEquals(0L, result.extensionBits)
+            assertEquals(5L, fixture.actor.sendGetDisplayListRequest())
+            assertEquals(2, fixture.controlCodec.displayListRequestCalls.get())
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun extendedCatalogAcceptsOnlyTheOfferedFlags() {
+        val supported = DisplayCatalogSnapshot.EXT_CURSOR
+        val fixture = Fixture(offeredDisplayExtensions = supported)
+        try {
+            fixture.becomeReady()
+            val payload = ByteBuffer.allocate(32).putShort(1).putShort(0).putInt(8).putLong(7)
+                .putShort(3).putShort(0).putInt(8).putLong(supported).array()
+            assertEquals(3L, fixture.actor.sendGetDisplayListRequest())
+            fixture.controlCodec.displayCatalogSnapshot = DisplayCatalogSnapshot(3, 7, emptyList())
+            fixture.emitNextDirectControlFrame(controlResponseFrame(0x0204, 3, payload))
+            assertTrue(waitUntil { fixture.displayCatalogs.size == 1 })
+            assertEquals(supported, fixture.displayCatalogs.single().snapshot.extensionBits)
+            assertEquals(4L, fixture.actor.sendGetDisplayListRequest())
+            ByteBuffer.wrap(payload).putLong(24, DisplayCatalogSnapshot.KNOWN_EXTENSIONS)
+            fixture.emitNextDirectControlFrame(controlResponseFrame(0x0204, 4, payload))
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(1, fixture.displayCatalogs.size)
+        } finally {
+            fixture.close()
+        }
+    }
+
     /**
      * Verifies START_SESSION and SESSION_READY advance only through their exact typed response
      * owners.
@@ -3861,6 +3907,7 @@ class StreamingQuicConnectionActorTest {
         timeoutMillis: Long = 1_000,
         connectionTimeoutMillis: Long = 1_000,
         actorQueueCapacity: Int = 32,
+        offeredDisplayExtensions: Long = 0,
         clientCapabilityBits: Long = 0x7f,
         hostCapabilityBits: Long = 0x7f,
         observedAcl: Long = 0x7f,
@@ -3962,6 +4009,8 @@ class StreamingQuicConnectionActorTest {
                         is StreamingConnectionEvent.Ready -> {
                             ready.set(it)
                         }
+
+                        is StreamingConnectionEvent.CursorUpdated -> Unit
 
                         is StreamingConnectionEvent.ControlData -> {
                             controlData.add(it)
@@ -4095,6 +4144,7 @@ class StreamingQuicConnectionActorTest {
                     },
                 earlyTicketStore = earlyTicketStore,
                 actorQueueCapacity = actorQueueCapacity,
+                offeredDisplayExtensions = offeredDisplayExtensions,
                 connectionTimeoutMillis = connectionTimeoutMillis,
                 admissionTimeoutMillis = timeoutMillis,
                 threadFactory =

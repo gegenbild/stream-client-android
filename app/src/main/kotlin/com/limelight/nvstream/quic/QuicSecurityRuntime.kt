@@ -1299,6 +1299,7 @@ class QuicSecurityRuntime private constructor(
                             ClientProofQueueScheduler(queue, minor),
                             listener,
                             admissionCodec = NativeStreamingAdmissionCodec(minor),
+                            offeredDisplayExtensions = if (minor >= 2) DisplayCatalogSnapshot.KNOWN_EXTENSIONS else 0L,
                             authorizationUpdater =
                                 ObservedAuthorizationUpdater {
                                     hostId,

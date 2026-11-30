@@ -45,6 +45,10 @@ class QuicDisplayTarget(
     val metadataKnown: Boolean
         get() = flags and FLAG_METADATA_KNOWN != 0
 
+    /** An independent output created at the client window's geometry during START_SESSION. */
+    val onDemand: Boolean
+        get() = flags and FLAG_VIRTUAL != 0
+
     /** Whether the operating system reports this as the primary Display. */
     val primary: Boolean
         get() = flags and FLAG_PRIMARY != 0
@@ -72,6 +76,7 @@ class QuicDisplayTarget(
         require(flags and FLAG_MASK.inv() == 0) {
             "Display flags contain undefined bits"
         }
+        require(!onDemand || flags == FLAG_VIRTUAL)
         if (metadataKnown) {
             require(
                 width > 0 &&
@@ -89,7 +94,7 @@ class QuicDisplayTarget(
                     refreshRateDenominator == 0L &&
                     originX == 0 &&
                     originY == 0 &&
-                    flags == 0,
+                    (flags == 0 || onDemand),
             ) {
                 "Unknown Display metadata must use the canonical zero representation"
             }
@@ -150,8 +155,10 @@ class QuicDisplayTarget(
         /** Authoritative geometry and refresh metadata flag. */
         const val FLAG_METADATA_KNOWN = 0x04
 
+        const val FLAG_VIRTUAL = 0x08
+
         /** Mask containing every defined Display flag. */
-        const val FLAG_MASK = FLAG_PRIMARY or FLAG_HDR_ENABLED or FLAG_METADATA_KNOWN
+        const val FLAG_MASK = FLAG_PRIMARY or FLAG_HDR_ENABLED or FLAG_METADATA_KNOWN or FLAG_VIRTUAL
 
         /** Largest unsigned 32-bit integer represented in a Kotlin Long. */
         private const val UNSIGNED_INT_MAX = 0xffff_ffffL
@@ -170,10 +177,11 @@ class QuicDisplayTarget(
  * @param catalogRevision Nonzero opaque snapshot revision bits.
  * @param displays Zero to 32 Displays in strict raw Display-ID byte order.
  */
-class DisplayCatalogSnapshot(
+class DisplayCatalogSnapshot @JvmOverloads constructor(
     val correlationId: Long,
     val catalogRevision: Long,
     displays: List<QuicDisplayTarget>,
+    val extensionBits: Long = 0,
 ) {
     private val retainedDisplays: List<QuicDisplayTarget>
 
@@ -217,6 +225,10 @@ class DisplayCatalogSnapshot(
     }
 
     companion object {
+        const val EXT_CURSOR = 1L shl 13
+        const val EXT_VIRTUAL_DISPLAY = 1L shl 14
+        const val KNOWN_EXTENSIONS = EXT_CURSOR or EXT_VIRTUAL_DISPLAY
+
         /** First Client request correlation available after proof-first admission. */
         const val FIRST_POST_READY_CORRELATION_ID = 3L
 

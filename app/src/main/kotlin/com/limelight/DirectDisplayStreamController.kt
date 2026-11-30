@@ -15,6 +15,7 @@ import com.limelight.nvstream.quic.StartSessionRequest
 import com.limelight.nvstream.quic.StartSessionResponse
 import com.limelight.nvstream.quic.StreamingAdmissionResponse
 import com.limelight.nvstream.quic.StreamingConnectionFailure
+import com.limelight.nvstream.quic.RemoteCursorUpdate
 import com.limelight.nvstream.quic.StreamingSessionEvent
 import com.limelight.nvstream.quic.StreamingSessionHandle
 import com.limelight.nvstream.quic.StreamingSessionListener
@@ -211,6 +212,8 @@ internal fun interface DirectDisplayStreamTimeoutScheduler {
  * rejected array before returning and an accepted array after its final codec use.
  */
 internal interface DirectDisplayVideoConsumer {
+    fun cursorUpdated(update: RemoteCursorUpdate) {}
+
     /**
      * Largest complete encoded access unit this exact consumer can retain.
      *
@@ -311,6 +314,8 @@ internal data class DirectDisplayStreamModel(
  * @property frameRateDenominator Reduced positive frame-rate denominator.
  * @property bitrateKbps Requested Video bitrate ceiling.
  */
+internal data class ClientDisplayMode(val width: Int, val height: Int, val refreshHz: Float)
+
 internal data class DirectDisplayVideoPreferences(
     val width: Int,
     val height: Int,
@@ -318,6 +323,8 @@ internal data class DirectDisplayVideoPreferences(
     val frameRateDenominator: Long,
     val bitrateKbps: Long,
     val preferHevc: Boolean = false,
+    val clientMode: ClientDisplayMode? = null,
+    val hdr10Supported: Boolean = false,
 ) {
     init {
         require(width in StartSessionRequest.VIDEO_WIDTH_MIN..StartSessionRequest.VIDEO_WIDTH_MAX) {
@@ -347,19 +354,26 @@ internal data class DirectDisplayVideoPreferences(
      * @param target Exact picker handoff whose identity was freshly revalidated.
      * @return Immutable typed request.
      */
-    fun createStartRequest(target: DirectDisplayLaunchTarget): StartSessionRequest {
+    fun createStartRequest(target: DirectDisplayLaunchTarget, onDemand: Boolean = false, hdrEnabled: Boolean = false): StartSessionRequest {
+        val useHdr = hdr10Supported && hdrEnabled
+        val mode = clientMode.takeIf { onDemand }
+        val rate = mode?.let { frameRateRational(it.refreshHz) }
         val displayId = target.copyDisplayId()
         return try {
             StartSessionRequest(
                 displayId,
                 target.catalogRevision,
-                width,
-                height,
-                frameRateNumerator,
-                frameRateDenominator,
+                mode?.width ?: width,
+                mode?.height ?: height,
+                rate?.first ?: frameRateNumerator,
+                rate?.second ?: frameRateDenominator,
                 bitrateKbps,
-                if (preferHevc) listOf(QuicVideoCodec.HEVC, QuicVideoCodec.H264) else listOf(QuicVideoCodec.H264),
-                QuicVideoDynamicRange.SDR,
+                when {
+                    useHdr -> listOf(QuicVideoCodec.HEVC)
+                    preferHevc -> listOf(QuicVideoCodec.HEVC, QuicVideoCodec.H264)
+                    else -> listOf(QuicVideoCodec.H264)
+                },
+                if (useHdr) QuicVideoDynamicRange.HDR10 else QuicVideoDynamicRange.SDR,
                 QuicVideoChroma.YUV420,
             )
         } finally {
@@ -628,7 +642,7 @@ internal class DirectDisplayStreamController(
                 } finally {
                     Arrays.fill(selectedId, 0.toByte())
                 }
-            val request = videoPreferences.createStartRequest(successorTarget)
+            val request = videoPreferences.createStartRequest(successorTarget, selected.onDemand, selected.hdrEnabled)
             replacementStartRequest = request
             replacementTarget = successorTarget
             replacementScreenLabel = selected.label
@@ -890,6 +904,14 @@ internal class DirectDisplayStreamController(
 
             is StreamingSessionEvent.HostPingRequest -> {
                 handleHostPing(eventAttempt, event)
+            }
+
+            is StreamingSessionEvent.CursorUpdated -> {
+                val active = synchronized(lock) {
+                    !closed && eventAttempt == attempt && event.generation == readyGeneration &&
+                        event.cursor.wireId == currentModel.sessionReady?.sessionWireId
+                }
+                if (active) videoConsumer.cursorUpdated(event.cursor)
             }
 
             is StreamingSessionEvent.VideoAccessUnit -> {
@@ -2165,7 +2187,7 @@ internal class DirectDisplayStreamController(
                 catalogCorrelationId = null
                 val request =
                     try {
-                        videoPreferences.createStartRequest(target)
+                        videoPreferences.createStartRequest(target, exactDisplay.onDemand, exactDisplay.hdrEnabled)
                     } catch (_: IllegalArgumentException) {
                         detachedFailureHandle =
                             failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)

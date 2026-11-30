@@ -124,6 +124,8 @@ class StreamingSessionSnapshot internal constructor(
  * Sanitized event published by one runtime-owned Streaming session.
  */
 sealed class StreamingSessionEvent {
+    class CursorUpdated(val generation: Long, val cursor: RemoteCursorUpdate) : StreamingSessionEvent()
+
     /**
      * One immutable lifecycle transition.
      *
@@ -1683,6 +1685,13 @@ internal class StreamingSessionRuntime(
                             event.correlationId,
                             event.status,
                         )
+                    }
+
+                    is StreamingConnectionEvent.CursorUpdated -> {
+                        if (session.snapshot.state != StreamingSessionState.READY ||
+                            session.snapshot.generation != event.generation
+                        ) return
+                        StreamingSessionEvent.CursorUpdated(event.generation, event.cursor)
                     }
 
                     is StreamingConnectionEvent.VideoAccessUnit -> {

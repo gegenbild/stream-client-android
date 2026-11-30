@@ -32,6 +32,7 @@ internal data class DirectDisplaySettings(
     val microphoneBitrateKbps: Int,
     val immediateVideoPresentation: Boolean = false,
     val preferHevc: Boolean = false,
+    val enableHdr: Boolean = false,
 ) {
     init {
         require(isSupportedResolution(width, height)) {
@@ -202,6 +203,7 @@ internal class DirectDisplayPreferenceStore private constructor(
             microphoneBitrateKbps,
             immediateVideoPresentation = readBoolean(IMMEDIATE_VIDEO_KEY) ?: false,
             preferHevc = readString(VIDEO_FORMAT_KEY) == "forceh265",
+            enableHdr = readBoolean(HDR_KEY) ?: false,
         )
     }
 
@@ -284,6 +286,7 @@ internal class DirectDisplayPreferenceStore private constructor(
 
         /** Base preference key selecting Android's effect-capable audio path. */
         const val AUDIO_FX_KEY = "checkbox_enable_audiofx"
+        const val HDR_KEY = "checkbox_enable_hdr"
         const val VIDEO_FORMAT_KEY = "video_format"
         const val IMMEDIATE_VIDEO_KEY = "checkbox_direct_display_immediate_video"
         const val MIC_ENABLED_KEY = "checkbox_enable_microphone"

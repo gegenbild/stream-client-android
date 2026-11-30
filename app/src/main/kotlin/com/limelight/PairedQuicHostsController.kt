@@ -832,6 +832,7 @@ internal class PairedQuicHostsController(
                 echoHostPing(entry, attempt, event)
             }
 
+            is StreamingSessionEvent.CursorUpdated,
             is StreamingSessionEvent.ControlData -> {
                 Unit
             }

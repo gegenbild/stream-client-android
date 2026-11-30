@@ -22,10 +22,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.ceil
 
 /** Opt in to Main only if Android lists a decoder for the requested picture and rate. */
-internal fun supportsDirectDisplayHevc(width: Int, height: Int, rateNumerator: Long, rateDenominator: Long): Boolean =
+internal fun supportsDirectDisplayHevc(width: Int, height: Int, rateNumerator: Long, rateDenominator: Long, hdr10: Boolean = false): Boolean =
     try {
         val query = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
-            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+            setInteger(MediaFormat.KEY_PROFILE, if (hdr10) MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 else MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
             setFloat(MediaFormat.KEY_FRAME_RATE, rateNumerator.toFloat() / rateDenominator)
         }
         MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(query) != null
@@ -318,7 +318,9 @@ private class AndroidMediaCodecVideoBackend(
     private val mimeType =
         if (format.codec == QuicVideoCodec.HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
     private val requiredProfile =
-        if (format.codec == QuicVideoCodec.HEVC) {
+        if (format.hdr10) {
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+        } else if (format.codec == QuicVideoCodec.HEVC) {
             MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
         } else {
             androidProfile(format.profile)
@@ -839,6 +841,11 @@ private class AndroidMediaCodecVideoBackend(
      */
     private fun createConfiguredMediaFormat(candidate: AndroidMediaCodecVideoCandidate): MediaFormat =
         createSelectionMediaFormat().apply {
+            if (format.hdr10) {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            }
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, format.maximumAccessUnitBytes)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             setFloat(MediaFormat.KEY_OPERATING_RATE, frameRate().toFloat())

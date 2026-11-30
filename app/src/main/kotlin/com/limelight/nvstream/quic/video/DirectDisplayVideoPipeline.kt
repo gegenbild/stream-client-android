@@ -314,6 +314,7 @@ internal data class DirectDisplayVideoFormat(
     val codecConfigurationGeneration: Long,
     val maximumAccessUnitBytes: Int,
     val codec: QuicVideoCodec = QuicVideoCodec.H264,
+    val hdr10: Boolean = false,
 )
 
 /**
@@ -1329,17 +1330,18 @@ internal class DirectDisplayVideoPipeline(
     ) {
         companion object {
             /**
-             * Validate the negotiated AVC or HEVC SDR 8-bit 4:2:0 profile.
+             * Validate the negotiated SDR or HDR10 4:2:0 profile.
              */
             fun from(
                 candidate: AcceptedVideoConfiguration,
                 limits: DirectDisplayVideoDecoderLimits,
             ): SupportedConfiguration? {
+                val main10 = candidate.codec == QuicVideoCodec.HEVC && candidate.profile == 2
+                val hdr10 = candidate.dynamicRange == QuicVideoDynamicRange.HDR10
                 if (
                     !candidate.codec.supportsDirectDisplayProfile(candidate.profile) ||
-                    candidate.bitDepth != SUPPORTED_BIT_DEPTH ||
-                    candidate.chroma != QuicVideoChroma.YUV420 ||
-                    candidate.dynamicRange != QuicVideoDynamicRange.SDR
+                    candidate.chroma != QuicVideoChroma.YUV420 || main10 != hdr10 ||
+                    candidate.bitDepth != (if (hdr10) 10 else 8)
                 ) {
                     return null
                 }
@@ -1353,6 +1355,7 @@ internal class DirectDisplayVideoPipeline(
                         candidate.codecConfigurationGeneration,
                         limits.maximumAccessUnitBytes,
                         candidate.codec,
+                        hdr10,
                     )
                 return SupportedConfiguration(
                     candidate.codec,
@@ -1395,7 +1398,6 @@ internal class DirectDisplayVideoPipeline(
         const val INPUT_RETRY_INTERVAL_MILLIS = 2L
         const val OUTPUT_POLL_INTERVAL_MILLIS = 4L
         const val DEFAULT_CLOSE_WAIT_MILLIS = 2_000L
-        const val SUPPORTED_BIT_DEPTH = 8
 
         /**
          * Check the canonical three- or four-byte Annex-B prefix.
