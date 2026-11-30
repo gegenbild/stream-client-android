@@ -118,6 +118,7 @@ class DirectDisplayStreamActivity :
     private var gateway: PairedQuicHostsGateway? = null
     private var launchTarget: DirectDisplayLaunchTarget? = null
     private var videoPreferences: DirectDisplayVideoPreferences? = null
+    private var immediateVideoPresentation = false
     private var enableAudioFx = false
     private var inputManager: InputManager? = null
     private var inputDeviceListenerRegistered = false
@@ -248,6 +249,7 @@ class DirectDisplayStreamActivity :
         gateway = RuntimePairedQuicHostsGateway(runtime)
         launchTarget = target
         videoPreferences = selectedMediaPreferences.video
+        immediateVideoPresentation = selectedSettings.immediateVideoPresentation
         enableAudioFx = selectedMediaPreferences.enableAudioFx
     }
 
@@ -379,6 +381,7 @@ class DirectDisplayStreamActivity :
                         }
                     },
                     limits = decoderLimits,
+                    immediatePresentation = immediateVideoPresentation,
                 )
             } catch (failure: Throwable) {
                 createdAttemptGate.detach()

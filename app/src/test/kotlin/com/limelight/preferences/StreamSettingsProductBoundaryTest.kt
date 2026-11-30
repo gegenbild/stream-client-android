@@ -1,6 +1,7 @@
 package com.limelight.preferences
 
 import android.app.Application
+import androidx.preference.CheckBoxPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceManager
 import androidx.preference.SeekBarPreference
@@ -27,7 +28,7 @@ class StreamSettingsProductBoundaryTest {
     private val application: Application
         get() = ApplicationProvider.getApplicationContext()
 
-    /** The settings resource contains exactly six Direct Display inputs and two categories. */
+    /** The settings resource contains the Direct Display inputs and two categories. */
     @Test
     fun preferencesExposeOnlyDirectDisplayInputs() {
         assertEquals(
@@ -36,6 +37,7 @@ class StreamSettingsProductBoundaryTest {
                 "list_resolution",
                 "list_fps",
                 "seekbar_bitrate_kbps",
+                "checkbox_direct_display_immediate_video",
                 "category_audio_settings",
                 "checkbox_enable_audiofx",
                 "checkbox_enable_microphone",
@@ -67,6 +69,31 @@ class StreamSettingsProductBoundaryTest {
             assertNotNull(replacementFragment)
             assertTrue(replacementFragment is StreamSettings.SettingsFragment)
             assertNotSame(firstFragment, replacementFragment)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun immediateVideoSelectionIsReadByTheNextStream() {
+        val preferences = PreferenceManager.getDefaultSharedPreferences(application)
+        preferences.edit().remove(DirectDisplayPreferenceStore.IMMEDIATE_VIDEO_KEY).commit()
+        val controller = Robolectric.buildActivity(StreamSettings::class.java).setup()
+        try {
+            val activity = controller.get()
+            activity.supportFragmentManager.executePendingTransactions()
+            val fragment = activity.supportFragmentManager.findFragmentById(R.id.stream_settings)
+                as StreamSettings.SettingsFragment
+            val option = requireNotNull(fragment.findPreference<CheckBoxPreference>(
+                DirectDisplayPreferenceStore.IMMEDIATE_VIDEO_KEY,
+            ))
+            val store = DirectDisplayPreferenceStore.from(application)
+            assertEquals(false, option.isChecked)
+            assertEquals(false, store.read().immediateVideoPresentation)
+            option.isChecked = true
+            assertEquals(true, store.read().immediateVideoPresentation)
+            option.isChecked = false
+            assertEquals(false, store.read().immediateVideoPresentation)
         } finally {
             controller.pause().stop().destroy()
         }

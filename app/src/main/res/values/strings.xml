@@ -945,4 +945,6 @@
     <string name="direct_display_stream_failure_video_start_timeout">The selected screen did not produce decoded output for the display in time.</string>
     <string name="direct_display_stream_failure_protocol">The Host response did not match this exact stream attempt.</string>
     <string name="paired_quic_hosts_pc_view_button">Open Paired Hosts and choose a screen</string>
+    <string name="title_direct_display_immediate_video">Present decoded frames immediately</string>
+    <string name="summary_direct_display_immediate_video">Reduce display latency. Frames that arrive close together may appear unevenly.</string>
 </resources>

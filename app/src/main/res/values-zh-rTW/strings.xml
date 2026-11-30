@@ -792,4 +792,6 @@
 
 	<string name="title_checkbox_full_screen">啟用全螢幕</string>
 	<string name="summary_checkbox_full_screen">以沉浸模式隱藏系統列</string>
+    <string name="title_direct_display_immediate_video">解碼後立即顯示</string>
+    <string name="summary_direct_display_immediate_video">降低顯示延遲。影格到達時間接近時，畫面的流暢度可能下降。</string>
 </resources>

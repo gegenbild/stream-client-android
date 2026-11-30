@@ -42,6 +42,7 @@ internal const val DIRECT_DISPLAY_CALLBACK_THREAD_NAME =
  * @param listener Decoder lifecycle listener.
  * @param callbackExecutor Executor receiving listener callbacks.
  * @param limits Hard encoded-frame ownership limits.
+ * @param immediatePresentation Present decoded frames as soon as the Surface can latch them.
  */
 class DirectDisplayVideoDecoder
     @JvmOverloads
@@ -50,6 +51,7 @@ class DirectDisplayVideoDecoder
         listener: DirectDisplayVideoDecoderListener,
         callbackExecutor: Executor = AndroidMainThreadExecutor(),
         limits: DirectDisplayVideoDecoderLimits = DirectDisplayVideoDecoderLimits(),
+        immediatePresentation: Boolean = false,
     ) : Closeable {
         private val pipeline: DirectDisplayVideoPipeline
         @Volatile internal var frameTrace: DirectDisplayFrameTrace? = null
@@ -80,7 +82,7 @@ class DirectDisplayVideoDecoder
                     limits,
                     callbackExecutor,
                     listener,
-                    AndroidMediaCodecVideoBackendFactory(surface) { frameTrace },
+                    AndroidMediaCodecVideoBackendFactory(surface, immediatePresentation) { frameTrace },
                 )
         }
 
@@ -237,6 +239,7 @@ internal object DirectDisplayBoundedThreadShutdown {
  */
 private class AndroidMediaCodecVideoBackendFactory(
     private val surface: Surface,
+    private val immediatePresentation: Boolean,
     private val frameTrace: () -> DirectDisplayFrameTrace?,
 ) : DirectDisplayVideoBackendFactory {
     override fun create(
@@ -258,6 +261,7 @@ private class AndroidMediaCodecVideoBackendFactory(
         return AndroidMediaCodecVideoBackend(
             surface,
             format,
+            immediatePresentation,
             frameTrace(),
             onFrameReleasedToSurface,
             onFrameRendered,
@@ -289,6 +293,7 @@ private data class AndroidMediaCodecVideoCandidate(
 private class AndroidMediaCodecVideoBackend(
     private val surface: Surface,
     private val format: DirectDisplayVideoFormat,
+    immediatePresentation: Boolean,
     private val frameTrace: DirectDisplayFrameTrace?,
     private val onFrameReleasedToSurface: (Long) -> Unit,
     private val onFrameRendered: (Long) -> Unit,
@@ -298,7 +303,9 @@ private class AndroidMediaCodecVideoBackend(
     private val firstRenderReported = AtomicBoolean(false)
     private val bufferInfo = MediaCodec.BufferInfo()
     private val submissionPlanner = DirectDisplayH264SubmissionPlanner()
-    private val surfacePacer = DirectDisplaySurfacePacer(format.frameRateNumerator, format.frameRateDenominator)
+    private val surfacePacer = DirectDisplaySurfacePacer(
+        format.frameRateNumerator, format.frameRateDenominator, immediatePresentation,
+    )
     private var codec: MediaCodec? = null
     private var started = false
     private var renderCallbackThread: HandlerThread? = null

@@ -30,6 +30,7 @@ internal data class DirectDisplaySettings(
     val enableAudioFx: Boolean,
     val enableMicrophone: Boolean,
     val microphoneBitrateKbps: Int,
+    val immediateVideoPresentation: Boolean = false,
 ) {
     init {
         require(isSupportedResolution(width, height)) {
@@ -198,6 +199,7 @@ internal class DirectDisplayPreferenceStore private constructor(
             enableAudioFx,
             enableMicrophone,
             microphoneBitrateKbps,
+            immediateVideoPresentation = readBoolean(IMMEDIATE_VIDEO_KEY) ?: false,
         )
     }
 
@@ -280,6 +282,7 @@ internal class DirectDisplayPreferenceStore private constructor(
 
         /** Base preference key selecting Android's effect-capable audio path. */
         const val AUDIO_FX_KEY = "checkbox_enable_audiofx"
+        const val IMMEDIATE_VIDEO_KEY = "checkbox_direct_display_immediate_video"
         const val MIC_ENABLED_KEY = "checkbox_enable_microphone"
         const val MIC_BITRATE_KEY = "list_mic_bitrate"
 

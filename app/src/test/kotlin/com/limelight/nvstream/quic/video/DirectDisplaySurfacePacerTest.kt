@@ -49,6 +49,18 @@ class DirectDisplaySurfacePacerTest {
     }
 
     @Test
+    fun immediateModeUsesEachOutputReleaseTimeWithoutBuildingALead() {
+        val pacer = DirectDisplaySurfacePacer(60, 1, immediatePresentation = true)
+        val releases = listOf(1L to 300_000_000L, 2L to 316_666_667L,
+            3L to 316_700_000L, 8L to 900_000_000L)
+        for ((frameId, release) in releases) {
+            assertEquals(release, pacer.targetNs(frameId, release))
+        }
+        pacer.reset()
+        assertEquals(905_000_000L, pacer.targetNs(9, 905_000_000L))
+    }
+
+    @Test
     fun stallsDiscontinuitiesAndCodecFlushRestartImmediately() {
         val pacer = DirectDisplaySurfacePacer(50, 1)
         val start = 23_000_000_000L
