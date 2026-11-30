@@ -297,6 +297,7 @@ private class AndroidMediaCodecVideoBackend(
     private val firstRenderReported = AtomicBoolean(false)
     private val bufferInfo = MediaCodec.BufferInfo()
     private val submissionPlanner = DirectDisplayH264SubmissionPlanner()
+    private val surfacePacer = DirectDisplaySurfacePacer(format.frameRateNumerator, format.frameRateDenominator)
     private var codec: MediaCodec? = null
     private var started = false
     private var renderCallbackThread: HandlerThread? = null
@@ -312,6 +313,7 @@ private class AndroidMediaCodecVideoBackend(
             }
         } finally {
             submissionPlanner.reset()
+            surfacePacer.reset()
         }
     }
 
@@ -952,22 +954,22 @@ private class AndroidMediaCodecVideoBackend(
                 bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
         val render =
             !codecConfiguration && !emptyEndOfStream
-        val presentationTimeUs = bufferInfo.presentationTimeUs
-        activeCodec.releaseOutputBuffer(outputIndex, render)
-        if (render) {
-            handleFrameReleasedToSurface(presentationTimeUs)
+        val frameId = DirectDisplayPresentationTime.frameIdFrom(bufferInfo.presentationTimeUs)
+        if (render && frameId != null) {
+            val targetNs = surfacePacer.targetNs(frameId, System.nanoTime())
+            activeCodec.releaseOutputBuffer(outputIndex, targetNs)
+            handleFrameReleasedToSurface(frameId, targetNs)
+        } else {
+            activeCodec.releaseOutputBuffer(outputIndex, render)
         }
     }
 
     /**
      * Decode one released output timestamp and report successful Surface handoff at most once.
      */
-    private fun handleFrameReleasedToSurface(presentationTimeUs: Long) {
-        val frameId =
-            DirectDisplayPresentationTime.frameIdFrom(presentationTimeUs)
-                ?: return
+    private fun handleFrameReleasedToSurface(frameId: Long, targetNs: Long) {
         if (closed.get()) return
-        frameTrace?.record("release", frameId)
+        frameTrace?.record("release", frameId, targetNs)
         if (!firstSurfaceReleaseReported.compareAndSet(false, true)) {
             return
         }
