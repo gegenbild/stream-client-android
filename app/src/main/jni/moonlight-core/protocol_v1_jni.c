@@ -1877,7 +1877,7 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeBuildPairingProofTranscri
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeBuildStreamingProofTranscript(
-    JNIEnv *env, jclass clazz, jbyteArray exporter, jbyteArray host_id,
+    JNIEnv *env, jclass clazz, jint minor, jbyteArray exporter, jbyteArray host_id,
     jbyteArray host_identity, jbyteArray principal_id, jlong credential_epoch,
     jlong authorization_generation, jint credential_scheme,
     jbyteArray credential_digest, jbyteArray admission_hash) {
@@ -1914,8 +1914,8 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeBuildStreamingProofTransc
   }
 
   MoonlightProtocolResult result =
-      MoonlightProtocolV1BuildStreamingProofTranscript(&transcript, encoded,
-                                                       sizeof(encoded));
+      MoonlightProtocolV1BuildStreamingProofTranscriptForMinor(
+          (uint16_t)minor, &transcript, encoded, sizeof(encoded));
   secure_clear(&transcript, sizeof(transcript));
   if (result != MOONLIGHT_PROTOCOL_RESULT_OK) {
     secure_clear(encoded, sizeof(encoded));
@@ -2075,7 +2075,7 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePairingAdmission(
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeStreamingAdmission(
-    JNIEnv *env, jclass clazz, jlong capability_bits,
+    JNIEnv *env, jclass clazz, jint minor, jlong capability_bits,
     jbyteArray software_version_utf8) {
   MoonlightProtocolV1ClientHelloRequest request;
   MoonlightProtocolV1MessageEnvelope envelope;
@@ -2087,7 +2087,7 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodeStreamingAdmission(
   memset(&request, 0, sizeof(request));
   memset(&envelope, 0, sizeof(envelope));
   memset(encoded, 0, sizeof(encoded));
-  request.protocol_minor = MOONLIGHT_PROTOCOL_V1_MINOR;
+  request.protocol_minor = (uint16_t)minor;
   request.capability_bits = (uint64_t)capability_bits;
 
   if (!copy_bounded(env, software_version_utf8, request.software_version,
@@ -2518,7 +2518,7 @@ cleanup:
 
 JNIEXPORT jobject JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodeStreamingAdmissionResponse(
-    JNIEnv *env, jclass clazz, jbyteArray response_bytes_input) {
+    JNIEnv *env, jclass clazz, jint minor, jbyteArray response_bytes_input) {
   uint8_t response_bytes[STREAMING_ADMISSION_RESPONSE_SIZE];
   MoonlightProtocolV1ClientHelloResponse response;
   jclass response_class = NULL;
@@ -2551,6 +2551,10 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeDecodeStreamingAdmissionR
     goto cleanup;
   }
 
+  if (response.protocol_minor != minor) {
+    throw_illegal_argument(env, "Host did not echo the signed Streaming minor");
+    goto cleanup;
+  }
   response_class = (*env)->FindClass(
       env, "com/limelight/nvstream/quic/StreamingAdmissionResponse");
   if (response_class == NULL) {

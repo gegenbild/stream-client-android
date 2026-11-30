@@ -1,5 +1,6 @@
 package com.limelight.nvstream.quic
 
+import androidx.preference.PreferenceManager
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -1286,15 +1287,20 @@ class QuicSecurityRuntime private constructor(
                     earlyAdmissionPolicy,
                     listener,
                     ->
+                    val preferences = PreferenceManager.getDefaultSharedPreferences(applicationContext)
+                    val minor = if (preferences.getBoolean("checkbox_legacy_streaming_minor", false)) 1 else 2
+                    val minorCapabilities =
+                        if (minor == 1) capabilityBits and StreamingAdmissionResponse.CAPABILITY_MASK_V1 else capabilityBits
                     val actor =
                         StreamingQuicConnectionActor(
                             routeHost,
                             port,
                             binding,
-                            capabilityBits,
+                            minorCapabilities,
                             softwareVersionUtf8,
-                            streamingProofScheduler,
+                            ClientProofQueueScheduler(queue, minor),
                             listener,
+                            admissionCodec = NativeStreamingAdmissionCodec(minor),
                             authorizationUpdater =
                                 ObservedAuthorizationUpdater {
                                     hostId,
@@ -1310,7 +1316,10 @@ class QuicSecurityRuntime private constructor(
                                     )
                                 },
                             earlyTicketStore =
-                                if (earlyAdmissionPolicy == StreamingEarlyAdmissionPolicy.ALLOW) {
+                                if (minor == 2) {
+                                    // Existing tickets were issued for exact Streaming minor 1.
+                                    UnavailableEarlyAdmissionTicketStore
+                                } else if (earlyAdmissionPolicy == StreamingEarlyAdmissionPolicy.ALLOW) {
                                     earlyTicketStore
                                 } else {
                                     OneRttEarlyAdmissionTicketStore(earlyTicketStore)
@@ -1620,7 +1629,9 @@ class QuicSecurityRuntime private constructor(
                 StreamingAdmissionResponse.CAPABILITY_MIC_DATAGRAM or
                 StreamingAdmissionResponse.CAPABILITY_PHYSICAL_KEYBOARD or
                 StreamingAdmissionResponse.CAPABILITY_POINTER_SCROLL or
-                StreamingAdmissionResponse.CAPABILITY_POINTER_INPUT
+                StreamingAdmissionResponse.CAPABILITY_POINTER_INPUT or
+                StreamingAdmissionResponse.CAPABILITY_VIDEO_RS_FEC or
+                StreamingAdmissionResponse.CAPABILITY_FRAME_SCOPED_VIDEO_SHARDS
         private const val STREAMING_SOFTWARE_NAME = "Artemis"
         private const val MAXIMUM_SESSIONS = 32
         private const val MAXIMUM_OBSERVERS_PER_SESSION = 8

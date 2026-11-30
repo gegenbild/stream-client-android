@@ -115,12 +115,20 @@ public final class ClientProofSigner {
             HostSecurityBinding binding,
             byte[] exporter,
             byte[] admissionHash) throws java.security.GeneralSecurityException {
+        return signStreaming(binding, exporter, admissionHash, 1);
+    }
+
+    public StreamingProof signStreaming(
+            HostSecurityBinding binding,
+            byte[] exporter,
+            byte[] admissionHash,
+            int minor) throws java.security.GeneralSecurityException {
         if (binding == null) {
             throw new IllegalArgumentException("binding is required");
         }
         ClientCredential credential = credentialManager.load(binding);
         byte[] transcript = ProtocolV1Bridge.buildStreamingProofTranscript(
-                exporter,
+                minor, exporter,
                 binding.getHostId(),
                 binding.getHostIdentity(),
                 binding.getPrincipalId(),

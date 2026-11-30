@@ -721,4 +721,6 @@
     <string name="summary_checkbox_full_screen">使用沉浸模式隐藏系统状态栏</string>
     <string name="title_direct_display_immediate_video">解码后立即显示</string>
     <string name="summary_direct_display_immediate_video">降低显示延迟。帧到达时间接近时，画面的流畅度可能下降。</string>
+    <string name="title_legacy_streaming_minor">兼容旧版串流主机</string>
+    <string name="summary_legacy_streaming_minor">下次连接使用串流协议 minor 1，适用于只支持旧协议的主机。</string>
 </resources>

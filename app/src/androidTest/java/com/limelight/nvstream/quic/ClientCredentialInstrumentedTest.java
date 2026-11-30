@@ -281,7 +281,7 @@ public class ClientCredentialInstrumentedTest {
                             encodedStreamingResponse);
             assertArrayEquals(hostId, streamingResponse.getHostId());
             assertEquals(
-                    StreamingAdmissionResponse.CAPABILITY_MASK,
+                    StreamingAdmissionResponse.CAPABILITY_MASK_V1,
                     streamingResponse.getCapabilityBits());
             assertEquals(65536, streamingResponse.getMaximumControlPayload());
             assertEquals(16777216, streamingResponse.getMaximumBulkPayload());
@@ -385,7 +385,7 @@ public class ClientCredentialInstrumentedTest {
                 payload,
                 2,
                 ByteBuffer.allocate(8)
-                        .putLong(StreamingAdmissionResponse.CAPABILITY_MASK)
+                        .putLong(StreamingAdmissionResponse.CAPABILITY_MASK_V1)
                         .array());
         putTlv(payload, 3, hostId);
         putTlv(payload, 4, ByteBuffer.allocate(4).putInt(65536).array());

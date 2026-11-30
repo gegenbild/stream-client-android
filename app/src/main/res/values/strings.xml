@@ -947,4 +947,6 @@
     <string name="paired_quic_hosts_pc_view_button">Open Paired Hosts and choose a screen</string>
     <string name="title_direct_display_immediate_video">Present decoded frames immediately</string>
     <string name="summary_direct_display_immediate_video">Reduce display latency. Frames that arrive close together may appear unevenly.</string>
+    <string name="title_legacy_streaming_minor">Legacy streaming host</string>
+    <string name="summary_legacy_streaming_minor">Use protocol minor 1 on the next connection to a host that requires it.</string>
 </resources>
