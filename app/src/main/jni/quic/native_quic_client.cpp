@@ -2,6 +2,7 @@
 // QUIC packet processing and TLS. This bridge owns the JNI callback and
 // active media/input generations for a single application connection.
 #include "artemis_quiche_transport.h"
+#include <stream_wire.h>
 #include <jni.h>
 
 #include <algorithm>
@@ -469,114 +470,6 @@ bool valid_host_text(std::string_view host) noexcept {
 }
 
 /**
- * @brief Validate one complete preface-free Reliable Input notification.
- *
- * @param frame Candidate canonical envelope and payload.
- * @return Whether the frame is exactly one bounded INPUT_RELIABLE notification.
- */
-bool valid_reliable_input_frame(std::span<const std::uint8_t> frame) noexcept {
-  if (frame.size() < MIN_RELIABLE_INPUT_FRAME_BYTES ||
-      frame.size() > MAX_RELIABLE_INPUT_FRAME_BYTES) {
-    return false;
-  }
-  MoonlightProtocolV1MessageEnvelope envelope{};
-  if (MoonlightProtocolV1DecodeMessageEnvelope(
-          frame.data(), frame.size(),
-          MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_PAYLOAD_MAX,
-          &envelope) != MOONLIGHT_PROTOCOL_RESULT_OK ||
-      envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_INPUT_RELIABLE ||
-      envelope.flags != MOONLIGHT_PROTOCOL_V1_ENVELOPE_FLAG_NOTIFICATION ||
-      envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
-      envelope.correlation_id != 0) {
-    return false;
-  }
-  if (
-      frame.size() !=
-      MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE + envelope.payload_length
-  ) {
-    return false;
-  }
-  const auto *payload =
-      frame.data() + MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE;
-  MoonlightProtocolV1ReliableInputSubtype subtype{};
-  if (MoonlightProtocolV1DecodeReliableInputSubtype(
-          payload, envelope.payload_length,
-          &subtype) != MOONLIGHT_PROTOCOL_RESULT_OK) {
-    return false;
-  }
-  switch (subtype) {
-  case MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_KEY_EDGE: {
-    MoonlightProtocolV1KeyEdge edge{};
-    return MoonlightProtocolV1DecodeKeyEdgePayload(
-               payload, envelope.payload_length, &edge) ==
-           MOONLIGHT_PROTOCOL_RESULT_OK;
-  }
-  case MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_POINTER_SCROLL: {
-    MoonlightProtocolV1PointerScroll scroll{};
-    return MoonlightProtocolV1DecodePointerScrollPayload(
-               payload, envelope.payload_length, &scroll) ==
-           MOONLIGHT_PROTOCOL_RESULT_OK;
-  }
-  case MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_TOUCH_EDGE: {
-    MoonlightProtocolV1TouchEdge edge{};
-    return MoonlightProtocolV1DecodeTouchEdgePayload(
-               payload, envelope.payload_length, &edge) ==
-           MOONLIGHT_PROTOCOL_RESULT_OK;
-  }
-  case MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_POINTER_BUTTON: {
-    MoonlightProtocolV1PointerButtonEdge edge{};
-    return MoonlightProtocolV1DecodePointerButtonPayload(
-               payload, envelope.payload_length, &edge) ==
-           MOONLIGHT_PROTOCOL_RESULT_OK;
-  }
-  case MOONLIGHT_PROTOCOL_V1_RELIABLE_INPUT_POINTER_SCROLL_AT: {
-    MoonlightProtocolV1PointerScrollAt scroll{};
-    return MoonlightProtocolV1DecodePointerScrollAtPayload(
-               payload, envelope.payload_length, &scroll) ==
-           MOONLIGHT_PROTOCOL_RESULT_OK;
-  }
-  }
-  return false;
-}
-
-/**
- * @brief Validate one complete canonical real-time input DATAGRAM.
- *
- * @param session_wire_id Exact configured active Stream Session.
- * @param datagram Candidate complete real-time input DATAGRAM.
- * @return Whether the common codec accepts one exact session-bound subtype.
- */
-bool valid_realtime_input_datagram(
-    std::uint32_t session_wire_id,
-    std::span<const std::uint8_t> datagram) noexcept {
-  if (datagram.size() < MIN_INPUT_DATAGRAM_BYTES ||
-      datagram.size() > MAX_INPUT_DATAGRAM_BYTES) {
-    return false;
-  }
-  MoonlightProtocolV1RealtimeInputSubtype subtype{};
-  if (MoonlightProtocolV1DecodeRealtimeInputSubtype(
-          session_wire_id, datagram.data(), datagram.size(),
-          &subtype) != MOONLIGHT_PROTOCOL_RESULT_OK) {
-    return false;
-  }
-  switch (subtype) {
-  case MOONLIGHT_PROTOCOL_V1_REALTIME_INPUT_POINTER_ABSOLUTE: {
-    MoonlightProtocolV1PointerAbsolute position{};
-    return MoonlightProtocolV1DecodePointerAbsoluteDatagram(
-               session_wire_id, datagram.data(), datagram.size(),
-               &position) == MOONLIGHT_PROTOCOL_RESULT_OK;
-  }
-  case MOONLIGHT_PROTOCOL_V1_REALTIME_INPUT_TOUCH_MOVE: {
-    MoonlightProtocolV1TouchMove move{};
-    return MoonlightProtocolV1DecodeTouchMoveDatagram(
-               session_wire_id, datagram.data(), datagram.size(),
-               &move) == MOONLIGHT_PROTOCOL_RESULT_OK;
-  }
-  }
-  return false;
-}
-
-/**
  * @brief Validate the sole exact pre-start Streaming Early Hello shape.
  *
  * @param bytes Candidate Control preface plus one complete CLIENT_HELLO.
@@ -983,7 +876,7 @@ public:
    */
   bool send_direct_input_reliable(std::vector<std::uint8_t> frame) noexcept {
     cleanse_guard_t frame_guard{frame};
-    if (!valid_reliable_input_frame(frame)) {
+    if (!stream_wire_validate_reliable_input(frame.data(), frame.size())) {
       return false;
     }
 
@@ -1028,7 +921,8 @@ public:
   bool send_direct_input_datagram(std::vector<std::uint8_t> bytes) noexcept {
     cleanse_guard_t guard{bytes};
     std::lock_guard lock{state_lock_};
-    if (!valid_realtime_input_datagram(input_session_wire_id_, bytes) ||
+    if (!stream_wire_validate_realtime_input(input_session_wire_id_,
+                                             bytes.data(), bytes.size()) ||
         !datagram_allowed_locked(bytes.size()))
       return false;
     return send_locked(UINT64_MAX, bytes, false, send_kind_e::input_datagram,
