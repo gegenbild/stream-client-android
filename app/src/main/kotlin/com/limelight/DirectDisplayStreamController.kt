@@ -303,8 +303,7 @@ internal data class DirectDisplayStreamModel(
 /**
  * User Video preferences for the direct-session media profile.
  *
- * <p>The current Sunshine profile intentionally offers only H.264, SDR, and 4:2:0. Codec
- * expansion belongs in this policy object rather than in screen identity or Intent extras.
+ * HEVC-capable clients can request Main before H.264. Both use SDR 4:2:0.
  *
  * @property width Requested encoded width.
  * @property height Requested encoded height.
@@ -318,6 +317,7 @@ internal data class DirectDisplayVideoPreferences(
     val frameRateNumerator: Long,
     val frameRateDenominator: Long,
     val bitrateKbps: Long,
+    val preferHevc: Boolean = false,
 ) {
     init {
         require(width in StartSessionRequest.VIDEO_WIDTH_MIN..StartSessionRequest.VIDEO_WIDTH_MAX) {
@@ -358,7 +358,7 @@ internal data class DirectDisplayVideoPreferences(
                 frameRateNumerator,
                 frameRateDenominator,
                 bitrateKbps,
-                listOf(QuicVideoCodec.H264),
+                if (preferHevc) listOf(QuicVideoCodec.HEVC, QuicVideoCodec.H264) else listOf(QuicVideoCodec.H264),
                 QuicVideoDynamicRange.SDR,
                 QuicVideoChroma.YUV420,
             )

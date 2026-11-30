@@ -379,16 +379,18 @@ class DirectDisplayVideoPipelineTest {
     }
 
     @Test
-    fun everySupportedH264EightBitProfileCreatesExpectedBackendFormat() {
-        for (profile in listOf(66, 77, 88, 100)) {
+    fun everySupportedCodecAndEightBitProfileCreatesItsOwnBackendFormat() {
+        val formats = listOf(66, 77, 88, 100).map { QuicVideoCodec.H264 to it } + (QuicVideoCodec.HEVC to 1)
+        for ((codec, profile) in formats) {
             val factory = FakeBackendFactory()
             val pipeline = pipeline(factory)
             try {
                 assertEquals(
                     DirectDisplayVideoConfigureResult.ACCEPTED,
-                    pipeline.configure(acceptedVideo(profile = profile)),
+                    pipeline.configure(acceptedVideo(codec = codec, profile = profile)),
                 )
                 assertTrue(factory.created.await(2, TimeUnit.SECONDS))
+                assertEquals(codec, factory.formats.single().codec)
                 assertEquals(profile, factory.formats.single().profile)
                 assertEquals(1920, factory.formats.single().width)
                 assertEquals(1080, factory.formats.single().height)

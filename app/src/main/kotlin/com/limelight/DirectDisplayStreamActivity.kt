@@ -45,6 +45,7 @@ import com.limelight.nvstream.quic.video.DirectDisplayVideoDecoderListener
 import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementCommitResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoReplacementPrepareResult
 import com.limelight.nvstream.quic.video.DirectDisplayVideoSubmitResult
+import com.limelight.nvstream.quic.video.supportsDirectDisplayHevc
 import com.limelight.preferences.DirectDisplayPreferenceStore
 import com.limelight.preferences.DirectDisplaySettings
 import com.limelight.ui.StreamView
@@ -68,7 +69,7 @@ internal data class DirectDisplayMediaPreferences(
  *
  * @return Video and Audio preferences with bitrate retained in kilobits per second.
  */
-internal fun DirectDisplaySettings.toDirectDisplayMediaPreferences(): DirectDisplayMediaPreferences =
+internal fun DirectDisplaySettings.toDirectDisplayMediaPreferences(hevcSupported: Boolean = false): DirectDisplayMediaPreferences =
     DirectDisplayMediaPreferences(
         DirectDisplayVideoPreferences(
             width,
@@ -76,6 +77,7 @@ internal fun DirectDisplaySettings.toDirectDisplayMediaPreferences(): DirectDisp
             frameRateNumerator,
             frameRateDenominator,
             bitrateKbps.toLong(),
+            preferHevc = preferHevc && hevcSupported,
         ),
         enableAudioFx,
     )
@@ -240,7 +242,12 @@ class DirectDisplayStreamActivity :
                 return
             }
         val selectedMediaPreferences =
-            selectedSettings.toDirectDisplayMediaPreferences()
+            selectedSettings.toDirectDisplayMediaPreferences(
+                hevcSupported = selectedSettings.preferHevc && supportsDirectDisplayHevc(
+                    selectedSettings.width, selectedSettings.height,
+                    selectedSettings.frameRateNumerator, selectedSettings.frameRateDenominator,
+                ),
+            )
         // Snapshot the microphone settings for the QUIC streaming actor.
         com.limelight.binding.audio.MicrophoneConfig.enabled =
             selectedSettings.enableMicrophone

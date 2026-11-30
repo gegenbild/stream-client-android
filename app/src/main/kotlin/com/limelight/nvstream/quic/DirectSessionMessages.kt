@@ -38,6 +38,14 @@ enum class QuicVideoCodec(
     AV1(3),
     ;
 
+    /** Codec/profile pairs the Direct Display decoder can consume. */
+    internal fun supportsDirectDisplayProfile(profile: Int): Boolean =
+        when (this) {
+            H264 -> profile == 66 || profile == 77 || profile == 88 || profile == 100
+            HEVC -> profile == 1 // Main, 8-bit
+            AV1 -> false
+        }
+
     internal companion object {
         /**
          * Resolve one decoded protocol registry value.

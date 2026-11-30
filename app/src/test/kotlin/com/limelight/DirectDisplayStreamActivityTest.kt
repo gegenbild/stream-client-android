@@ -58,6 +58,19 @@ class DirectDisplayStreamActivityTest {
         assertTrue(selected.enableAudioFx)
     }
 
+    @Test
+    fun hevcPreferenceRequiresAMatchingDeviceAndRetainsTheH264Fallback() {
+        val target = DirectDisplayLaunchTarget(HOST_ID_TEXT, DISPLAY_ID, CATALOG_REVISION)
+        val settings = DirectDisplaySettings(1280, 720, 60, 1, 10_000, false, false, 64, preferHevc = true)
+        fun codecs(prefer: Boolean, supported: Boolean) = settings.copy(preferHevc = prefer)
+            .toDirectDisplayMediaPreferences(supported).video.createStartRequest(target).codecPreferences
+        val h264 = com.limelight.nvstream.quic.QuicVideoCodec.H264
+        val hevc = com.limelight.nvstream.quic.QuicVideoCodec.HEVC
+        assertEquals(listOf(hevc, h264), codecs(true, true))
+        assertEquals(listOf(h264), codecs(true, false))
+        assertEquals(listOf(h264), codecs(false, true))
+    }
+
     /**
      * Verifies the explicit Intent carries exactly Host ID, Display ID, and catalog revision.
      */

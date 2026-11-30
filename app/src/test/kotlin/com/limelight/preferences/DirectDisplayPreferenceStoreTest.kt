@@ -47,6 +47,15 @@ class DirectDisplayPreferenceStoreTest {
         preferences.edit().clear().commit()
     }
 
+    @Test
+    fun onlyTheHevcSelectionEnablesTheAdditionalCodecOffer() {
+        assertFalse(store.read().preferHevc)
+        for (mode in listOf("auto", "neverh265", "forceav1", "forceh265")) {
+            preferences.edit().putString(DirectDisplayPreferenceStore.VIDEO_FORMAT_KEY, mode).commit()
+            assertEquals(mode == "forceh265", store.read().preferHevc)
+        }
+    }
+
     /** Missing values produce one complete safe product snapshot. */
     @Test
     fun missingValuesUseDirectDisplayDefaults() {

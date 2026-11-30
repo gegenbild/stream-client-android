@@ -313,6 +313,7 @@ internal data class DirectDisplayVideoFormat(
     val frameRateDenominator: Long,
     val codecConfigurationGeneration: Long,
     val maximumAccessUnitBytes: Int,
+    val codec: QuicVideoCodec = QuicVideoCodec.H264,
 )
 
 /**
@@ -1328,15 +1329,14 @@ internal class DirectDisplayVideoPipeline(
     ) {
         companion object {
             /**
-             * Validate the initial H.264 SDR 8-bit 4:2:0 profile.
+             * Validate the negotiated AVC or HEVC SDR 8-bit 4:2:0 profile.
              */
             fun from(
                 candidate: AcceptedVideoConfiguration,
                 limits: DirectDisplayVideoDecoderLimits,
             ): SupportedConfiguration? {
                 if (
-                    candidate.codec != QuicVideoCodec.H264 ||
-                    candidate.profile !in SUPPORTED_H264_PROFILES ||
+                    !candidate.codec.supportsDirectDisplayProfile(candidate.profile) ||
                     candidate.bitDepth != SUPPORTED_BIT_DEPTH ||
                     candidate.chroma != QuicVideoChroma.YUV420 ||
                     candidate.dynamicRange != QuicVideoDynamicRange.SDR
@@ -1352,6 +1352,7 @@ internal class DirectDisplayVideoPipeline(
                         candidate.frameRateDenominator,
                         candidate.codecConfigurationGeneration,
                         limits.maximumAccessUnitBytes,
+                        candidate.codec,
                     )
                 return SupportedConfiguration(
                     candidate.codec,
@@ -1395,7 +1396,6 @@ internal class DirectDisplayVideoPipeline(
         const val OUTPUT_POLL_INTERVAL_MILLIS = 4L
         const val DEFAULT_CLOSE_WAIT_MILLIS = 2_000L
         const val SUPPORTED_BIT_DEPTH = 8
-        val SUPPORTED_H264_PROFILES = setOf(66, 77, 88, 100)
 
         /**
          * Check the canonical three- or four-byte Annex-B prefix.

@@ -1,11 +1,12 @@
 package com.limelight.nvstream.quic.video
 
+import com.limelight.nvstream.quic.QuicVideoCodec
 import java.nio.ByteBuffer
 
 /**
- * Stable MediaCodec input categories derived from one complete H.264 access unit.
+ * Stable MediaCodec input categories derived from one complete Annex-B access unit.
  */
-internal enum class DirectDisplayH264InputKind {
+internal enum class DirectDisplayAnnexBInputKind {
     /**
      * Sequence and picture parameter sets submitted independently with the codec-config flag.
      */
@@ -27,9 +28,9 @@ internal enum class DirectDisplayH264InputKind {
  * @property byteCount Exact number of bytes copied by [copyTo].
  * @param ranges Ordered nonempty source ranges.
  */
-internal class DirectDisplayH264InputPlan private constructor(
-    val kind: DirectDisplayH264InputKind,
-    private val ranges: List<DirectDisplayH264ByteRange>,
+internal class DirectDisplayAnnexBInputPlan private constructor(
+    val kind: DirectDisplayAnnexBInputKind,
+    private val ranges: List<DirectDisplayAnnexBByteRange>,
     val byteCount: Int,
 ) {
     /**
@@ -67,54 +68,54 @@ internal class DirectDisplayH264InputPlan private constructor(
          * @return Immutable zero-copy input plan.
          */
         internal fun create(
-            kind: DirectDisplayH264InputKind,
-            ranges: List<DirectDisplayH264ByteRange>,
+            kind: DirectDisplayAnnexBInputKind,
+            ranges: List<DirectDisplayAnnexBByteRange>,
             byteCount: Int,
-        ): DirectDisplayH264InputPlan {
+        ): DirectDisplayAnnexBInputPlan {
             require(ranges.isNotEmpty()) {
                 "an H.264 input plan requires at least one range"
             }
             require(byteCount > 0) {
                 "an H.264 input plan requires bytes"
             }
-            return DirectDisplayH264InputPlan(kind, ranges.toList(), byteCount)
+            return DirectDisplayAnnexBInputPlan(kind, ranges.toList(), byteCount)
         }
     }
 }
 
 /**
- * One byte range inside a pipeline-owned H.264 access unit.
+ * One byte range inside a pipeline-owned Annex-B access unit.
  *
  * @property offset Zero-based inclusive source offset.
  * @property length Positive range length.
  */
-internal data class DirectDisplayH264ByteRange(
+internal data class DirectDisplayAnnexBByteRange(
     val offset: Int,
     val length: Int,
 )
 
 /**
- * Strict parsed submission plan for one complete H.264 access unit.
+ * Strict parsed submission plan for one complete Annex-B access unit.
  *
  * @property codecConfiguration Parameter-set input required before a key picture, when present.
  * @property picture Complete non-configuration picture input.
  */
-internal data class DirectDisplayH264AccessUnitPlan(
-    val codecConfiguration: DirectDisplayH264InputPlan?,
-    val picture: DirectDisplayH264InputPlan,
+internal data class DirectDisplayAnnexBAccessUnitPlan(
+    val codecConfiguration: DirectDisplayAnnexBInputPlan?,
+    val picture: DirectDisplayAnnexBInputPlan,
 )
 
 /**
- * Signals a malformed or self-contradictory direct-display H.264 access unit.
+ * Signals a malformed or self-contradictory direct-display AVC/HEVC access unit.
  *
  * @param message Non-sensitive structural failure detail.
  */
-internal class DirectDisplayH264AccessUnitException(
+internal class DirectDisplayAnnexBAccessUnitException(
     message: String,
 ) : IllegalArgumentException(message)
 
 /**
- * Bounded Android-free parser for complete H.264 Annex-B access units.
+ * Bounded Android-free parser for complete AVC or HEVC Annex-B access units.
  *
  * <p>Parsing is linear in the already bounded access-unit size and retains at most
  * [maximumNalUnits] small range descriptors. Key frames must contain SPS, PPS, and at least one
@@ -123,8 +124,9 @@ internal class DirectDisplayH264AccessUnitException(
  *
  * @param maximumNalUnits Maximum NAL units retained in one parse.
  */
-internal class DirectDisplayH264AccessUnitParser(
+internal class DirectDisplayAnnexBAccessUnitParser(
     private val maximumNalUnits: Int = DEFAULT_MAXIMUM_NAL_UNITS,
+    private val codec: QuicVideoCodec = QuicVideoCodec.H264,
 ) {
     init {
         require(maximumNalUnits in 1..HARD_MAXIMUM_NAL_UNITS) {
@@ -137,18 +139,19 @@ internal class DirectDisplayH264AccessUnitParser(
      *
      * @param frame Pipeline-owned complete access unit and trusted transport metadata.
      * @return Strict bounded submission plan referring to [DirectDisplayVideoFrame.bytes].
-     * @throws DirectDisplayH264AccessUnitException When framing or key metadata is malformed.
+     * @throws DirectDisplayAnnexBAccessUnitException When framing or key metadata is malformed.
      */
-    fun parse(frame: DirectDisplayVideoFrame): DirectDisplayH264AccessUnitPlan {
+    fun parse(frame: DirectDisplayVideoFrame): DirectDisplayAnnexBAccessUnitPlan {
         val bytes = frame.bytes
         val firstStartCode =
             startCodeAt(bytes, 0)
                 ?: malformed("access unit does not begin with an Annex-B start code")
-        val configurationRanges = ArrayList<DirectDisplayH264ByteRange>()
-        val pictureRanges = ArrayList<DirectDisplayH264ByteRange>()
+        val configurationRanges = ArrayList<DirectDisplayAnnexBByteRange>()
+        val pictureRanges = ArrayList<DirectDisplayAnnexBByteRange>()
         var configurationBytes = 0
         var pictureBytes = 0
         var nalUnitCount = 0
+        var sawVideoParameterSet = false
         var sawSequenceParameterSet = false
         var sawPictureParameterSet = false
         var sawIdrSlice = false
@@ -163,38 +166,23 @@ internal class DirectDisplayH264AccessUnitParser(
             if (headerOffset >= bytes.size) {
                 malformed("Annex-B start code is not followed by a NAL-unit header")
             }
-            val header = bytes[headerOffset].toInt() and 0xff
-            if (header and FORBIDDEN_ZERO_BIT != 0) {
-                malformed("NAL-unit forbidden_zero_bit is set")
-            }
-            val nalUnitType = header and NAL_UNIT_TYPE_MASK
-            if (nalUnitType !in MINIMUM_SUPPORTED_NAL_UNIT_TYPE..MAXIMUM_SUPPORTED_NAL_UNIT_TYPE) {
-                malformed("NAL-unit type is reserved or unsupported")
-            }
-
             val next = findStartCode(bytes, headerOffset + 1)
             val end = next?.offset ?: bytes.size
-            val range = DirectDisplayH264ByteRange(current.offset, end - current.offset)
-            if (range.length <= current.length) {
-                malformed("NAL unit does not contain a header")
-            }
+            val kind = classifyNal(bytes, headerOffset, end)
+            val range = DirectDisplayAnnexBByteRange(current.offset, end - current.offset)
             nalUnitCount++
 
-            if (isCodecConfiguration(nalUnitType)) {
+            if (kind.isConfiguration) {
                 configurationRanges.add(range)
                 configurationBytes = checkedAdd(configurationBytes, range.length)
-                sawSequenceParameterSet =
-                    sawSequenceParameterSet || nalUnitType == NAL_UNIT_TYPE_SPS
-                sawPictureParameterSet =
-                    sawPictureParameterSet || nalUnitType == NAL_UNIT_TYPE_PPS
+                sawVideoParameterSet = sawVideoParameterSet || kind == NalKind.VPS
+                sawSequenceParameterSet = sawSequenceParameterSet || kind == NalKind.SPS
+                sawPictureParameterSet = sawPictureParameterSet || kind == NalKind.PPS
             } else {
                 pictureRanges.add(range)
                 pictureBytes = checkedAdd(pictureBytes, range.length)
-                sawIdrSlice = sawIdrSlice || nalUnitType == NAL_UNIT_TYPE_IDR_SLICE
-                sawNonIdrSlice =
-                    sawNonIdrSlice ||
-                    nalUnitType in
-                    NAL_UNIT_TYPE_NON_IDR_SLICE..NAL_UNIT_TYPE_DATA_PARTITION_C
+                sawIdrSlice = sawIdrSlice || kind == NalKind.IDR
+                sawNonIdrSlice = sawNonIdrSlice || kind == NalKind.PREDICTION
             }
 
             if (next == null) {
@@ -210,6 +198,9 @@ internal class DirectDisplayH264AccessUnitParser(
             if (!sawIdrSlice || sawNonIdrSlice) {
                 malformed("key-frame flag does not describe an independent IDR picture")
             }
+            if (codec == QuicVideoCodec.HEVC && !sawVideoParameterSet) {
+                malformed("HEVC IDR access unit does not contain VPS")
+            }
             if (!sawSequenceParameterSet || !sawPictureParameterSet) {
                 malformed("IDR access unit does not contain SPS and PPS")
             }
@@ -223,16 +214,16 @@ internal class DirectDisplayH264AccessUnitParser(
             if (configurationRanges.isEmpty()) {
                 null
             } else {
-                DirectDisplayH264InputPlan.create(
-                    DirectDisplayH264InputKind.CODEC_CONFIGURATION,
+                DirectDisplayAnnexBInputPlan.create(
+                    DirectDisplayAnnexBInputKind.CODEC_CONFIGURATION,
                     configurationRanges,
                     configurationBytes,
                 )
             }
-        return DirectDisplayH264AccessUnitPlan(
+        return DirectDisplayAnnexBAccessUnitPlan(
             codecConfiguration,
-            DirectDisplayH264InputPlan.create(
-                DirectDisplayH264InputKind.PICTURE,
+            DirectDisplayAnnexBInputPlan.create(
+                DirectDisplayAnnexBInputKind.PICTURE,
                 pictureRanges,
                 pictureBytes,
             ),
@@ -249,7 +240,7 @@ internal class DirectDisplayH264AccessUnitParser(
     private fun findStartCode(
         bytes: ByteArray,
         from: Int,
-    ): DirectDisplayH264StartCode? {
+    ): DirectDisplayAnnexBStartCode? {
         var offset = from
         while (offset <= bytes.size - THREE_BYTE_START_CODE_BYTES) {
             val found = startCodeAt(bytes, offset)
@@ -271,7 +262,7 @@ internal class DirectDisplayH264AccessUnitParser(
     private fun startCodeAt(
         bytes: ByteArray,
         offset: Int,
-    ): DirectDisplayH264StartCode? {
+    ): DirectDisplayAnnexBStartCode? {
         if (
             offset < 0 ||
             offset > bytes.size - THREE_BYTE_START_CODE_BYTES ||
@@ -285,10 +276,10 @@ internal class DirectDisplayH264AccessUnitParser(
             bytes[offset + 2] == 0.toByte() &&
             bytes[offset + 3] == 1.toByte()
         ) {
-            return DirectDisplayH264StartCode(offset, FOUR_BYTE_START_CODE_BYTES)
+            return DirectDisplayAnnexBStartCode(offset, FOUR_BYTE_START_CODE_BYTES)
         }
         return if (bytes[offset + 2] == 1.toByte()) {
-            DirectDisplayH264StartCode(offset, THREE_BYTE_START_CODE_BYTES)
+            DirectDisplayAnnexBStartCode(offset, THREE_BYTE_START_CODE_BYTES)
         } else {
             null
         }
@@ -318,41 +309,51 @@ internal class DirectDisplayH264AccessUnitParser(
      * @return Nothing.
      */
     private fun malformed(detail: String): Nothing {
-        throw DirectDisplayH264AccessUnitException(detail)
+        throw DirectDisplayAnnexBAccessUnitException(detail)
+    }
+
+    private enum class NalKind(val isConfiguration: Boolean = false) {
+        VPS(true), SPS(true), PPS(true), CONFIG_EXTENSION(true), IDR, PREDICTION, AUXILIARY,
+    }
+
+    private fun classifyNal(bytes: ByteArray, header: Int, end: Int): NalKind {
+        val first = bytes[header].toInt() and 0xff
+        if (first and 0x80 != 0) malformed("NAL-unit forbidden_zero_bit is set")
+        return when (codec) {
+            QuicVideoCodec.H264 -> when (first and 0x1f) {
+                in 1..4 -> NalKind.PREDICTION
+                5 -> NalKind.IDR
+                7 -> NalKind.SPS
+                8 -> NalKind.PPS
+                13, 15 -> NalKind.CONFIG_EXTENSION
+                in 6..23 -> NalKind.AUXILIARY
+                else -> malformed("reserved or unsupported AVC NAL-unit type")
+            }
+            QuicVideoCodec.HEVC -> {
+                if (end - header <= 2) malformed("truncated HEVC NAL unit")
+                val second = bytes[header + 1].toInt() and 0xff
+                if (first and 1 != 0 || second and 0xf8 != 0 || second and 7 == 0) {
+                    malformed("invalid HEVC layer or temporal ID")
+                }
+                when (first shr 1) {
+                    in 0..9 -> NalKind.PREDICTION
+                    19, 20 -> NalKind.IDR // IDR_W_RADL and IDR_N_LP
+                    32 -> NalKind.VPS
+                    33 -> NalKind.SPS
+                    34 -> NalKind.PPS
+                    in 35..40 -> NalKind.AUXILIARY // AUD, EOS, EOB, filler and SEI
+                    else -> malformed("unsupported HEVC NAL-unit type")
+                }
+            }
+            else -> malformed("unsupported Annex-B codec")
+        }
     }
 
     companion object {
-        /** Default retained NAL-unit descriptor limit for one bounded access unit. */
         const val DEFAULT_MAXIMUM_NAL_UNITS = 256
-
-        /** Hard constructor limit preventing a caller from weakening bounded-memory policy. */
         const val HARD_MAXIMUM_NAL_UNITS = 256
-
         private const val THREE_BYTE_START_CODE_BYTES = 3
         private const val FOUR_BYTE_START_CODE_BYTES = 4
-        private const val FORBIDDEN_ZERO_BIT = 0x80
-        private const val NAL_UNIT_TYPE_MASK = 0x1f
-        private const val MINIMUM_SUPPORTED_NAL_UNIT_TYPE = 1
-        private const val MAXIMUM_SUPPORTED_NAL_UNIT_TYPE = 23
-        private const val NAL_UNIT_TYPE_NON_IDR_SLICE = 1
-        private const val NAL_UNIT_TYPE_DATA_PARTITION_C = 4
-        private const val NAL_UNIT_TYPE_IDR_SLICE = 5
-        private const val NAL_UNIT_TYPE_SPS = 7
-        private const val NAL_UNIT_TYPE_PPS = 8
-        private const val NAL_UNIT_TYPE_SPS_EXTENSION = 13
-        private const val NAL_UNIT_TYPE_SUBSET_SPS = 15
-
-        /**
-         * Return whether one supported NAL unit belongs in the independent codec-config input.
-         *
-         * @param nalUnitType Valid H.264 NAL-unit type.
-         * @return Whether the complete NAL unit is codec configuration.
-         */
-        private fun isCodecConfiguration(nalUnitType: Int): Boolean =
-            nalUnitType == NAL_UNIT_TYPE_SPS ||
-                nalUnitType == NAL_UNIT_TYPE_PPS ||
-                nalUnitType == NAL_UNIT_TYPE_SPS_EXTENSION ||
-                nalUnitType == NAL_UNIT_TYPE_SUBSET_SPS
     }
 }
 
@@ -362,7 +363,7 @@ internal class DirectDisplayH264AccessUnitParser(
  * @property offset Zero-based start offset.
  * @property length Three or four bytes.
  */
-private data class DirectDisplayH264StartCode(
+private data class DirectDisplayAnnexBStartCode(
     val offset: Int,
     val length: Int,
 )
@@ -376,12 +377,12 @@ private data class DirectDisplayH264StartCode(
  *
  * @param parser Strict bounded Annex-B parser.
  */
-internal class DirectDisplayH264SubmissionPlanner(
-    private val parser: DirectDisplayH264AccessUnitParser =
-        DirectDisplayH264AccessUnitParser(),
+internal class DirectDisplayAnnexBSubmissionPlanner(
+    private val parser: DirectDisplayAnnexBAccessUnitParser =
+        DirectDisplayAnnexBAccessUnitParser(),
 ) {
     private var frame: DirectDisplayVideoFrame? = null
-    private var plan: DirectDisplayH264AccessUnitPlan? = null
+    private var plan: DirectDisplayAnnexBAccessUnitPlan? = null
     private var awaitingPicture = false
 
     /**
@@ -389,9 +390,9 @@ internal class DirectDisplayH264SubmissionPlanner(
      *
      * @param candidate Sole pipeline-owned in-flight frame.
      * @return Codec configuration first when present, otherwise picture data.
-     * @throws DirectDisplayH264AccessUnitException On malformed bytes or ownership mismatch.
+     * @throws DirectDisplayAnnexBAccessUnitException On malformed bytes or ownership mismatch.
      */
-    fun nextInput(candidate: DirectDisplayVideoFrame): DirectDisplayH264InputPlan {
+    fun nextInput(candidate: DirectDisplayVideoFrame): DirectDisplayAnnexBInputPlan {
         val currentFrame = frame
         if (currentFrame == null) {
             val parsed = parser.parse(candidate)
@@ -399,20 +400,20 @@ internal class DirectDisplayH264SubmissionPlanner(
             plan = parsed
             awaitingPicture = parsed.codecConfiguration == null
         } else if (currentFrame !== candidate) {
-            throw DirectDisplayH264AccessUnitException(
+            throw DirectDisplayAnnexBAccessUnitException(
                 "a different frame replaced an incomplete MediaCodec submission",
             )
         }
         val currentPlan =
             plan
-                ?: throw DirectDisplayH264AccessUnitException(
+                ?: throw DirectDisplayAnnexBAccessUnitException(
                     "MediaCodec submission plan is unavailable",
                 )
         return if (awaitingPicture) {
             currentPlan.picture
         } else {
             currentPlan.codecConfiguration
-                ?: throw DirectDisplayH264AccessUnitException(
+                ?: throw DirectDisplayAnnexBAccessUnitException(
                     "MediaCodec codec-configuration plan is unavailable",
                 )
         }
@@ -427,11 +428,11 @@ internal class DirectDisplayH264SubmissionPlanner(
      */
     fun inputQueued(
         candidate: DirectDisplayVideoFrame,
-        input: DirectDisplayH264InputPlan,
+        input: DirectDisplayAnnexBInputPlan,
     ): Boolean {
         val currentPlan = plan
         if (frame !== candidate || currentPlan == null) {
-            throw DirectDisplayH264AccessUnitException(
+            throw DirectDisplayAnnexBAccessUnitException(
                 "MediaCodec accepted input without a matching frame plan",
             )
         }
@@ -442,11 +443,11 @@ internal class DirectDisplayH264SubmissionPlanner(
                 currentPlan.codecConfiguration
             }
         if (input !== expected) {
-            throw DirectDisplayH264AccessUnitException(
+            throw DirectDisplayAnnexBAccessUnitException(
                 "MediaCodec accepted input outside the active frame plan",
             )
         }
-        if (input.kind == DirectDisplayH264InputKind.CODEC_CONFIGURATION) {
+        if (input.kind == DirectDisplayAnnexBInputKind.CODEC_CONFIGURATION) {
             awaitingPicture = true
             return false
         }

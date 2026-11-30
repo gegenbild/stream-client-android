@@ -37,13 +37,13 @@ class DirectDisplayH264AccessUnitTest {
             )
 
         val plan =
-            DirectDisplayH264AccessUnitParser().parse(
+            DirectDisplayAnnexBAccessUnitParser().parse(
                 DirectDisplayVideoFrame(bytes, frameId = 41L, keyFrame = true),
             )
 
         val codecConfiguration = requireNotNull(plan.codecConfiguration)
         assertEquals(
-            DirectDisplayH264InputKind.CODEC_CONFIGURATION,
+            DirectDisplayAnnexBInputKind.CODEC_CONFIGURATION,
             codecConfiguration.kind,
         )
         assertArrayEquals(
@@ -55,7 +55,7 @@ class DirectDisplayH264AccessUnitTest {
             ),
             copy(codecConfiguration, bytes),
         )
-        assertEquals(DirectDisplayH264InputKind.PICTURE, plan.picture.kind)
+        assertEquals(DirectDisplayAnnexBInputKind.PICTURE, plan.picture.kind)
         assertArrayEquals(
             concatenate(
                 audienceDelimiter,
@@ -78,12 +78,12 @@ class DirectDisplayH264AccessUnitTest {
             )
 
         val plan =
-            DirectDisplayH264AccessUnitParser().parse(
+            DirectDisplayAnnexBAccessUnitParser().parse(
                 DirectDisplayVideoFrame(bytes, frameId = 42L, keyFrame = false),
             )
 
         assertNull(plan.codecConfiguration)
-        assertEquals(DirectDisplayH264InputKind.PICTURE, plan.picture.kind)
+        assertEquals(DirectDisplayAnnexBInputKind.PICTURE, plan.picture.kind)
         assertEquals(bytes.size, plan.picture.byteCount)
         assertArrayEquals(bytes, copy(plan.picture, bytes))
     }
@@ -91,7 +91,7 @@ class DirectDisplayH264AccessUnitTest {
     @Test
     fun plannerRetriesEachExactInputAndCompletesOnlyAfterPicture() {
         val firstFrame = keyFrame(frameId = 51L)
-        val planner = DirectDisplayH264SubmissionPlanner()
+        val planner = DirectDisplayAnnexBSubmissionPlanner()
 
         val codecConfiguration = planner.nextInput(firstFrame)
         assertSame(codecConfiguration, planner.nextInput(firstFrame))
@@ -107,14 +107,14 @@ class DirectDisplayH264AccessUnitTest {
                 keyFrame = false,
             )
         val prediction = planner.nextInput(predictionFrame)
-        assertEquals(DirectDisplayH264InputKind.PICTURE, prediction.kind)
+        assertEquals(DirectDisplayAnnexBInputKind.PICTURE, prediction.kind)
         assertTrue(planner.inputQueued(predictionFrame, prediction))
     }
 
     @Test
     fun resetRequiresCodecConfigurationToBeResubmitted() {
         val frame = keyFrame(frameId = 61L)
-        val planner = DirectDisplayH264SubmissionPlanner()
+        val planner = DirectDisplayAnnexBSubmissionPlanner()
 
         val firstConfiguration = planner.nextInput(frame)
         assertFalse(planner.inputQueued(frame, firstConfiguration))
@@ -122,12 +122,12 @@ class DirectDisplayH264AccessUnitTest {
 
         val repeatedConfiguration = planner.nextInput(frame)
         assertEquals(
-            DirectDisplayH264InputKind.CODEC_CONFIGURATION,
+            DirectDisplayAnnexBInputKind.CODEC_CONFIGURATION,
             repeatedConfiguration.kind,
         )
         assertFalse(planner.inputQueued(frame, repeatedConfiguration))
         assertEquals(
-            DirectDisplayH264InputKind.PICTURE,
+            DirectDisplayAnnexBInputKind.PICTURE,
             planner.nextInput(frame).kind,
         )
     }
@@ -136,22 +136,22 @@ class DirectDisplayH264AccessUnitTest {
     fun plannerRejectsOwnershipAndAcknowledgementMismatches() {
         val frame = keyFrame(frameId = 71L)
         val replacement = keyFrame(frameId = 72L)
-        val planner = DirectDisplayH264SubmissionPlanner()
+        val planner = DirectDisplayAnnexBSubmissionPlanner()
         val expected = planner.nextInput(frame)
-        val unrelated = DirectDisplayH264AccessUnitParser().parse(replacement).picture
+        val unrelated = DirectDisplayAnnexBAccessUnitParser().parse(replacement).picture
 
-        assertThrows(DirectDisplayH264AccessUnitException::class.java) {
+        assertThrows(DirectDisplayAnnexBAccessUnitException::class.java) {
             planner.nextInput(replacement)
         }
-        assertThrows(DirectDisplayH264AccessUnitException::class.java) {
+        assertThrows(DirectDisplayAnnexBAccessUnitException::class.java) {
             planner.inputQueued(frame, unrelated)
         }
         assertFalse(planner.inputQueued(frame, expected))
-        assertThrows(DirectDisplayH264AccessUnitException::class.java) {
+        assertThrows(DirectDisplayAnnexBAccessUnitException::class.java) {
             planner.inputQueued(frame, expected)
         }
         planner.reset()
-        assertThrows(DirectDisplayH264AccessUnitException::class.java) {
+        assertThrows(DirectDisplayAnnexBAccessUnitException::class.java) {
             planner.inputQueued(frame, expected)
         }
     }
@@ -206,9 +206,9 @@ class DirectDisplayH264AccessUnitTest {
         malformedFrames.forEach { frame ->
             assertThrows(
                 "frame ${frame.frameId} should be rejected",
-                DirectDisplayH264AccessUnitException::class.java,
+                DirectDisplayAnnexBAccessUnitException::class.java,
             ) {
-                DirectDisplayH264AccessUnitParser().parse(frame)
+                DirectDisplayAnnexBAccessUnitParser().parse(frame)
             }
         }
     }
@@ -216,16 +216,16 @@ class DirectDisplayH264AccessUnitTest {
     @Test
     fun parserAndCopyBoundsRemainHard() {
         assertThrows(IllegalArgumentException::class.java) {
-            DirectDisplayH264AccessUnitParser(maximumNalUnits = 0)
+            DirectDisplayAnnexBAccessUnitParser(maximumNalUnits = 0)
         }
         assertThrows(IllegalArgumentException::class.java) {
-            DirectDisplayH264AccessUnitParser(
+            DirectDisplayAnnexBAccessUnitParser(
                 maximumNalUnits =
-                    DirectDisplayH264AccessUnitParser.HARD_MAXIMUM_NAL_UNITS + 1,
+                    DirectDisplayAnnexBAccessUnitParser.HARD_MAXIMUM_NAL_UNITS + 1,
             )
         }
-        assertThrows(DirectDisplayH264AccessUnitException::class.java) {
-            DirectDisplayH264AccessUnitParser(maximumNalUnits = 1).parse(
+        assertThrows(DirectDisplayAnnexBAccessUnitException::class.java) {
+            DirectDisplayAnnexBAccessUnitParser(maximumNalUnits = 1).parse(
                 DirectDisplayVideoFrame(
                     concatenate(nalUnit(9, 1), nalUnit(1, 2)),
                     frameId = 81L,
@@ -236,7 +236,7 @@ class DirectDisplayH264AccessUnitTest {
 
         val bytes = nalUnit(1, 3)
         val input =
-            DirectDisplayH264AccessUnitParser()
+            DirectDisplayAnnexBAccessUnitParser()
                 .parse(DirectDisplayVideoFrame(bytes, 82L, false))
                 .picture
         assertThrows(IllegalArgumentException::class.java) {
@@ -310,7 +310,7 @@ class DirectDisplayH264AccessUnitTest {
      * @return Exact planned bytes.
      */
     private fun copy(
-        input: DirectDisplayH264InputPlan,
+        input: DirectDisplayAnnexBInputPlan,
         source: ByteArray,
     ): ByteArray =
         ByteBuffer

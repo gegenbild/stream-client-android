@@ -12,6 +12,7 @@ import android.util.Log
 import android.view.Surface
 import androidx.annotation.RequiresApi
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
+import com.limelight.nvstream.quic.QuicVideoCodec
 import java.io.Closeable
 import java.io.File
 import java.nio.ByteBuffer
@@ -20,12 +21,24 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.ceil
 
+/** Opt in to Main only if Android lists a decoder for the requested picture and rate. */
+internal fun supportsDirectDisplayHevc(width: Int, height: Int, rateNumerator: Long, rateDenominator: Long): Boolean =
+    try {
+        val query = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
+            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+            setFloat(MediaFormat.KEY_FRAME_RATE, rateNumerator.toFloat() / rateDenominator)
+        }
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(query) != null
+    } catch (_: RuntimeException) {
+        false
+    }
+
 /** Diagnostic name of the owned MediaCodec frame-render callback thread. */
 internal const val DIRECT_DISPLAY_CALLBACK_THREAD_NAME =
     "Artemis-DirectDisplay-CodecCallback"
 
 /**
- * Instance-owned asynchronous H.264 decoder for one direct-display Surface.
+ * Instance-owned asynchronous AVC/HEVC decoder for one direct-display Surface.
  *
  * <p>This component consumes complete Annex-B access units directly; it does not start an
  * application, construct a legacy GameStream session, or depend on legacy launch state. Codec
@@ -89,8 +102,8 @@ class DirectDisplayVideoDecoder
         /**
          * Validate and asynchronously create the initial decoder configuration.
          *
-         * <p>The initial direct-display profile accepts only H.264 Baseline, Main, Extended, or High
-         * profile with SDR, 8-bit, 4:2:0 output. An exact duplicate is idempotent; passing a
+         * <p>The initial direct-display profile accepts H.264 Baseline, Main, Extended or High and HEVC Main
+         * with SDR, 8-bit, 4:2:0 output. An exact duplicate is idempotent; passing a
          * different configuration through this initial-only method is terminal. In-connection
          * changes must use [prepareReplacement] and [commitReplacement].
          * [DirectDisplayVideoConfigureResult.ACCEPTED] means validation and queueing only; wait for
@@ -139,7 +152,7 @@ class DirectDisplayVideoDecoder
          * [accessUnit] after this call. Rejected bytes are overwritten before return; accepted bytes
          * are overwritten after codec submission or later discard.
          *
-         * @param accessUnit Complete H.264 Annex-B access unit.
+         * @param accessUnit Complete Annex-B access unit.
          * @param frameId Nonzero protocol frame identifier in `[1, 2^31 - 1]`.
          * @param keyFrame Whether the Host marked this access unit independently decodable.
          * @param codecConfigurationGeneration Exact generation accepted by [configure].
@@ -273,7 +286,7 @@ private class AndroidMediaCodecVideoBackendFactory(
  * Android codec object paired with its platform-independent ranking facts and capabilities.
  *
  * @property codecInfo Platform codec descriptor.
- * @property capabilities H.264 capabilities, or `null` when a vendor query failed.
+ * @property capabilities Negotiated codec capabilities, or `null` when a vendor query failed.
  * @property policyCandidate Stable ranking facts.
  */
 private data class AndroidMediaCodecVideoCandidate(
@@ -286,7 +299,7 @@ private data class AndroidMediaCodecVideoCandidate(
  * Synchronous low-latency MediaCodec backend confined to the pipeline worker.
  *
  * @param surface Caller-owned render Surface.
- * @param format Strict supported H.264 format.
+ * @param format Negotiated video format.
  * @param onFrameReleasedToSurface Successful rendered output-buffer release callback.
  * @param onFrameRendered Actual frame-render callback.
  */
@@ -302,7 +315,16 @@ private class AndroidMediaCodecVideoBackend(
     private val firstSurfaceReleaseReported = AtomicBoolean(false)
     private val firstRenderReported = AtomicBoolean(false)
     private val bufferInfo = MediaCodec.BufferInfo()
-    private val submissionPlanner = DirectDisplayH264SubmissionPlanner()
+    private val mimeType =
+        if (format.codec == QuicVideoCodec.HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+    private val requiredProfile =
+        if (format.codec == QuicVideoCodec.HEVC) {
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+        } else {
+            androidProfile(format.profile)
+        }
+    private val submissionPlanner =
+        DirectDisplayAnnexBSubmissionPlanner(DirectDisplayAnnexBAccessUnitParser(codec = format.codec))
     private val surfacePacer = DirectDisplaySurfacePacer(
         format.frameRateNumerator, format.frameRateDenominator, immediatePresentation,
     )
@@ -332,7 +354,7 @@ private class AndroidMediaCodecVideoBackend(
                 val inputPlan =
                     try {
                         submissionPlanner.nextInput(frame)
-                    } catch (failure: DirectDisplayH264AccessUnitException) {
+                    } catch (failure: DirectDisplayAnnexBAccessUnitException) {
                         throw DirectDisplayVideoBackendException(
                             DirectDisplayVideoDecoderFailureReason.MALFORMED_ACCESS_UNIT,
                             failure,
@@ -358,7 +380,7 @@ private class AndroidMediaCodecVideoBackend(
                 inputPlan.copyTo(frame.bytes, inputBuffer)
                 val codecConfiguration =
                     inputPlan.kind ==
-                        DirectDisplayH264InputKind.CODEC_CONFIGURATION
+                        DirectDisplayAnnexBInputKind.CODEC_CONFIGURATION
                 val presentationTimeUs =
                     if (codecConfiguration) {
                         0L
@@ -381,7 +403,7 @@ private class AndroidMediaCodecVideoBackend(
                 val completed =
                     try {
                         submissionPlanner.inputQueued(frame, inputPlan)
-                    } catch (failure: DirectDisplayH264AccessUnitException) {
+                    } catch (failure: DirectDisplayAnnexBAccessUnitException) {
                         throw DirectDisplayVideoBackendException(
                             DirectDisplayVideoDecoderFailureReason.MALFORMED_ACCESS_UNIT,
                             failure,
@@ -471,7 +493,7 @@ private class AndroidMediaCodecVideoBackend(
     }
 
     /**
-     * Discover, configure, and start the best usable H.264 decoder.
+     * Discover, configure, and start the best usable decoder for the negotiated codec.
      *
      * <p>Android's first-match helper is intentionally not used. Several vendor builds place a
      * software decoder first or publish a generic block-rate limit that contradicts a more exact
@@ -515,7 +537,7 @@ private class AndroidMediaCodecVideoBackend(
             }
         if (eligible.isEmpty()) {
             throw IllegalStateException(
-                "no hardware H.264 decoder supports the negotiated real-time format",
+                "no hardware $mimeType decoder supports the negotiated real-time format",
             )
         }
 
@@ -534,7 +556,7 @@ private class AndroidMediaCodecVideoBackend(
             }
         }
         throw IllegalStateException(
-            "all eligible H.264 decoders rejected the negotiated real-time format",
+            "all eligible $mimeType decoders rejected the negotiated real-time format",
             firstFailure,
         )
     }
@@ -566,7 +588,7 @@ private class AndroidMediaCodecVideoBackend(
             started = true
             Log.i(
                 LOG_TAG,
-                "Selected H.264 decoder ${candidate.codecInfo.name}; " +
+                "Selected $mimeType decoder ${candidate.codecInfo.name}; " +
                     "hardware=${candidate.policyCandidate.hardwareAccelerated}, " +
                     "support=${candidate.policyCandidate.support}, " +
                     "format=${format.width}x${format.height}@${frameRate()}",
@@ -594,7 +616,7 @@ private class AndroidMediaCodecVideoBackend(
             cleanupFailure?.let { throw it }
             Log.w(
                 LOG_TAG,
-                "H.264 decoder ${candidate.codecInfo.name} rejected " +
+                "$mimeType decoder ${candidate.codecInfo.name} rejected " +
                     "${format.width}x${format.height}@${frameRate()}; trying fallback",
                 failure,
             )
@@ -641,7 +663,7 @@ private class AndroidMediaCodecVideoBackend(
     }
 
     /**
-     * Discover H.264 decoders and order them through the Android-independent policy.
+     * Discover decoders for the negotiated MIME type and order them through the Android-independent policy.
      *
      * @return Ranked candidate list, including a bounded software fallback when present.
      */
@@ -664,7 +686,7 @@ private class AndroidMediaCodecVideoBackend(
      *
      * @param codecInfo Platform codec descriptor.
      * @param discoveryOrder Stable MediaCodecList position.
-     * @param queryFormat Untuned negotiated H.264 format.
+     * @param queryFormat Untuned negotiated video format.
      * @return Candidate facts, or `null` for an encoder or unrelated codec.
      */
     private fun discoverDecoderCandidate(
@@ -672,7 +694,7 @@ private class AndroidMediaCodecVideoBackend(
         discoveryOrder: Int,
         queryFormat: MediaFormat,
     ): AndroidMediaCodecVideoCandidate? {
-        if (codecInfo.isEncoder || !supportsH264(codecInfo)) {
+        if (codecInfo.isEncoder || !supportsCodec(codecInfo)) {
             return null
         }
         val softwareOnly =
@@ -691,7 +713,7 @@ private class AndroidMediaCodecVideoBackend(
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && codecInfo.isAlias
         val capabilities =
             try {
-                codecInfo.getCapabilitiesForType(MIME_TYPE_H264)
+                codecInfo.getCapabilitiesForType(mimeType)
             } catch (_: RuntimeException) {
                 null
             }
@@ -735,7 +757,6 @@ private class AndroidMediaCodecVideoBackend(
         if (exact) {
             return DirectDisplayVideoCodecSupport.EXACT
         }
-        val requiredProfile = androidProfile(format.profile)
         val profileLevels = capabilities.profileLevels
         if (
             profileLevels.isNotEmpty() &&
@@ -802,11 +823,11 @@ private class AndroidMediaCodecVideoBackend(
     private fun createSelectionMediaFormat(): MediaFormat =
         MediaFormat
             .createVideoFormat(
-                MIME_TYPE_H264,
+                mimeType,
                 format.width,
                 format.height,
             ).apply {
-                setInteger(MediaFormat.KEY_PROFILE, androidProfile(format.profile))
+                setInteger(MediaFormat.KEY_PROFILE, requiredProfile)
                 setFloat(MediaFormat.KEY_FRAME_RATE, frameRate().toFloat())
             }
 
@@ -843,11 +864,11 @@ private class AndroidMediaCodecVideoBackend(
         }
 
     /**
-     * Return whether one decoder descriptor exposes the H.264 MIME type.
+     * Return whether one decoder descriptor exposes the negotiated MIME type.
      */
-    private fun supportsH264(codecInfo: MediaCodecInfo): Boolean =
+    private fun supportsCodec(codecInfo: MediaCodecInfo): Boolean =
         try {
-            codecInfo.supportedTypes.any { it.equals(MIME_TYPE_H264, ignoreCase = true) }
+            codecInfo.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
         } catch (_: RuntimeException) {
             false
         }
@@ -1037,11 +1058,12 @@ private class AndroidMediaCodecVideoBackend(
         }
         val exactVisibleSize =
             visibleWidth == format.width && visibleHeight == format.height
-        val uncroppedMacroblockSize =
+        val codingBlockSize = if (format.codec == QuicVideoCodec.HEVC) 64 else 16
+        val uncroppedBlockSize =
             !outputFormat.containsKey(CROP_LEFT_KEY) &&
-                visibleWidth in format.width..alignToH264Macroblock(format.width) &&
-                visibleHeight in format.height..alignToH264Macroblock(format.height)
-        if (!exactVisibleSize && !uncroppedMacroblockSize) {
+                visibleWidth in format.width..alignToBlock(format.width, codingBlockSize) &&
+                visibleHeight in format.height..alignToBlock(format.height, codingBlockSize)
+        if (!exactVisibleSize && !uncroppedBlockSize) {
             throw DirectDisplayVideoBackendException(
                 DirectDisplayVideoDecoderFailureReason.OUTPUT_FORMAT_MISMATCH,
                 IllegalStateException(
@@ -1087,10 +1109,8 @@ private class AndroidMediaCodecVideoBackend(
             )
 
     companion object {
-        private const val MIME_TYPE_H264 = "video/avc"
         private const val LOG_TAG = "Artemis-DirectVideo"
         private const val LEGACY_INFO_OUTPUT_BUFFERS_CHANGED = -3
-        private const val H264_MACROBLOCK_PIXELS = 16
         private const val CALLBACK_THREAD_CLOSE_WAIT_MILLIS = 100L
         private const val CROP_LEFT_KEY = "crop-left"
         private const val CROP_RIGHT_KEY = "crop-right"
@@ -1102,12 +1122,10 @@ private class AndroidMediaCodecVideoBackend(
             "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy"
 
         /**
-         * Return the smallest complete H.264 macroblock dimension containing [pixels].
+         * Align uncropped coded dimensions to an AVC macroblock or HEVC coding tree unit.
          */
-        private fun alignToH264Macroblock(pixels: Int): Int =
-            (pixels + H264_MACROBLOCK_PIXELS - 1) /
-                H264_MACROBLOCK_PIXELS *
-                H264_MACROBLOCK_PIXELS
+        private fun alignToBlock(pixels: Int, blockSize: Int): Int =
+            (pixels + blockSize - 1) / blockSize * blockSize
 
         /**
          * Map protocol `profile_idc` to Android's H.264 profile constants.

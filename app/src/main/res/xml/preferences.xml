@@ -26,6 +26,22 @@
             android:title="@string/title_fps_list"
             app:iconSpaceReserved="false" />
 
+        <ListPreference
+            android:defaultValue="auto"
+            android:entries="@array/direct_display_video_format_names"
+            android:entryValues="@array/direct_display_video_format_values"
+            android:key="video_format"
+            android:title="@string/title_video_format"
+            app:useSimpleSummaryProvider="true"
+            app:iconSpaceReserved="false" />
+
+        <CheckBoxPreference
+            android:defaultValue="false"
+            android:key="checkbox_legacy_streaming_minor"
+            android:title="@string/title_legacy_streaming_minor"
+            android:summary="@string/summary_legacy_streaming_minor"
+            app:iconSpaceReserved="false" />
+
         <CheckBoxPreference
             android:defaultValue="false"
             android:key="checkbox_direct_display_immediate_video"
