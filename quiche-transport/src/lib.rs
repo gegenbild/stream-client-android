@@ -1,5 +1,8 @@
 //! Single-owner quiche worker for the Artemis JNI bridge.
+mod budget;
 mod worker;
+
+use budget::{Budget, Reservation};
 
 use std::ffi::{CStr, c_char, c_void};
 use std::net::SocketAddr;
@@ -13,7 +16,9 @@ use zeroize::Zeroizing;
 const OPEN: u64 = u64::MAX;
 const MAX_CONTROL: usize = 128 * 1024;
 const MAX_SESSION: usize = 64 * 1024;
-const MAX_DATAGRAM: usize = 65535;
+const MAX_STREAM_CHUNK: usize = 64 * 1024 + stream_wire::reliable::Envelope::SIZE;
+const MAX_INPUT_DATAGRAM: usize = 40;
+const MAX_MIC_DATAGRAM: usize = stream_wire::HEADER_LEN + 1500;
 const DATAGRAM: u64 = u64::MAX;
 type Bytes = Zeroizing<Vec<u8>>;
 
@@ -63,7 +68,8 @@ struct Send {
     stream: u64,
     bytes: Bytes,
     fin: bool,
-    token: usize,
+    tag: Option<i64>,
+    reservation: Option<Reservation>,
     offset: usize,
     events: Events,
 }
@@ -76,12 +82,12 @@ impl Drop for Send {
 
 impl Send {
     fn complete(&mut self, canceled: bool) {
-        let token = std::mem::take(&mut self.token);
-        if token != 0 {
+        self.reservation.take();
+        if let Some(tag) = self.tag.take() {
             self.events.emit(
                 Event::SendComplete,
                 self.stream,
-                token as u64,
+                tag as u64,
                 if canceled { CANCELED } else { 0 },
                 &[],
             );
@@ -95,8 +101,7 @@ enum Command {
 }
 struct Shared {
     close_code: AtomicU64,
-    // The JNI producer and worker each check this gate before accepting/retiring
-    // queued C++ send ownership, including on a failed handshake.
+    // Closing ingress fences the final drain of queued sends and their callbacks.
     tx: Mutex<Option<mpsc::SyncSender<Command>>>,
     route: Mutex<Option<(SocketAddr, SocketAddr)>>,
 }
@@ -105,6 +110,9 @@ pub struct AqClient {
     events: Events,
     shared: Arc<Shared>,
     wake: UnixDatagram,
+    stream_budget: Arc<Budget>,
+    input_budget: Arc<Budget>,
+    mic_budget: Arc<Budget>,
     startup: Mutex<Option<(mpsc::Receiver<Command>, UnixDatagram)>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -168,6 +176,9 @@ pub extern "C" fn aq_new(context: *mut c_void, callback: Option<Callback>) -> *m
             route: Mutex::new(None),
         }),
         wake: producer,
+        stream_budget: Budget::new(64, 1024 * 1024),
+        input_budget: Budget::new(8, 8 * MAX_INPUT_DATAGRAM),
+        mic_budget: Budget::new(32, 32 * MAX_MIC_DATAGRAM),
         startup: Mutex::new(Some((rx, consumer))),
         worker: Mutex::new(None),
     }))
@@ -227,7 +238,7 @@ pub unsafe extern "C" fn aq_start(
         .name("Artemis-quiche".into())
         .spawn(move || {
             let result = worker::drive(start, &rx, wake, &shared, events);
-            // Stop ingress before draining its final tokens. The JNI owner keeps
+            // Stop ingress before canceling the final queued control sends. The JNI owner keeps
             // the callback context alive until this thread has returned.
             shared.tx.lock().unwrap().take();
             for cmd in rx.try_iter() {
@@ -244,17 +255,32 @@ pub unsafe extern "C" fn aq_start(
 }
 
 impl AqClient {
-    fn send(&self, stream: u64, data: Bytes, fin: bool, token: usize) -> bool {
+    fn send(
+        &self,
+        stream: u64,
+        data: Bytes,
+        fin: bool,
+        tag: Option<i64>,
+        budget: Option<&Arc<Budget>>,
+    ) -> bool {
         if self.shared.close_code.load(Ordering::Acquire) != OPEN {
             return false;
         }
         let tx = self.shared.tx.lock().unwrap();
         let Some(tx) = tx.as_ref() else { return false };
+        let reservation = match budget {
+            Some(budget) => match budget.reserve(data.len()) {
+                Some(slot) => Some(slot),
+                None => return false,
+            },
+            None => None,
+        };
         let send = Send {
             stream,
             bytes: data,
             fin,
-            token,
+            tag,
+            reservation,
             offset: 0,
             events: self.events,
         };
@@ -262,9 +288,9 @@ impl AqClient {
             let mut cmd = match e {
                 mpsc::TrySendError::Full(c) | mpsc::TrySendError::Disconnected(c) => c,
             };
-            // Rejection leaves the token with the caller.
+            // The caller receives a synchronous rejection and expects no callback.
             if let Command::Send(s) = &mut cmd {
-                s.token = 0;
+                s.tag = None;
             }
             return false;
         }
@@ -274,7 +300,7 @@ impl AqClient {
 }
 
 /// # Safety
-/// The client must remain live throughout the call. The byte span is readable. A nonzero accepted token remains owned by the worker until a completion callback.
+/// The client must remain live throughout the call. The byte span is readable. Stream 0 echoes the signed caller tag exactly once for each accepted send.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aq_send(
     p: *mut AqClient,
@@ -282,7 +308,7 @@ pub unsafe extern "C" fn aq_send(
     data: *const u8,
     n: usize,
     fin: bool,
-    token: usize,
+    tag: i64,
 ) -> bool {
     let Some(client) = (unsafe { p.as_ref() }) else {
         return false;
@@ -290,25 +316,28 @@ pub unsafe extern "C" fn aq_send(
     if (stream != 0 && stream % 4 != 2) || (n == 0 && !fin) {
         return false;
     }
-    unsafe { copied(data, n, MAX_CONTROL) }
-        .is_some_and(|bytes| client.send(stream, bytes, fin, token))
+    // The retiring input lane has one internal empty FIN independent of the data budget.
+    let budget = (stream == 0 || n != 0).then_some(&client.stream_budget);
+    unsafe { copied(data, n, MAX_STREAM_CHUNK) }
+        .is_some_and(|bytes| client.send(stream, bytes, fin, (stream == 0).then_some(tag), budget))
 }
 
 /// # Safety
-/// The client must remain live throughout the call. The byte span is readable. An accepted token has the same ownership as in aq_send.
+/// The client must remain live throughout the call. The byte span is readable. Input and microphone datagrams have independent capacity.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn aq_datagram(
-    p: *mut AqClient,
-    data: *const u8,
-    n: usize,
-    token: usize,
-) -> bool {
+pub unsafe extern "C" fn aq_datagram(p: *mut AqClient, data: *const u8, n: usize) -> bool {
     let Some(client) = (unsafe { p.as_ref() }) else {
         return false;
     };
-    n > 0
-        && unsafe { copied(data, n, MAX_DATAGRAM) }
-            .is_some_and(|bytes| client.send(DATAGRAM, bytes, false, token))
+    let Some(bytes) = (unsafe { copied(data, n, MAX_MIC_DATAGRAM) }) else {
+        return false;
+    };
+    let budget = match bytes.first() {
+        Some(5) if n <= MAX_INPUT_DATAGRAM => &client.input_budget,
+        Some(8) => &client.mic_budget,
+        _ => return false,
+    };
+    client.send(DATAGRAM, bytes, false, None, Some(budget))
 }
 
 /// # Safety
@@ -366,5 +395,48 @@ pub unsafe extern "C" fn aq_free(p: *mut AqClient) {
     let c = unsafe { Box::from_raw(p) };
     if let Some(h) = c.worker.lock().unwrap().take() {
         let _ = h.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn completion(
+        ctx: *mut c_void,
+        event: u32,
+        stream: u64,
+        tag: u64,
+        flags: u32,
+        _: *const u8,
+        _: usize,
+    ) -> bool {
+        assert_eq!(event, Event::SendComplete as u32);
+        assert_eq!(stream, 0);
+        unsafe { &*ctx.cast::<Mutex<Vec<(i64, u32)>>>() }
+            .lock()
+            .unwrap()
+            .push((tag as i64, flags));
+        true
+    }
+
+    #[test]
+    fn accepted_controls_complete_once_with_the_java_tag_even_on_cancel() {
+        let observed = Mutex::new(Vec::<(i64, u32)>::new());
+        let client = aq_new((&raw const observed).cast_mut().cast(), Some(completion));
+        let client_ref = unsafe { &*client };
+        let (rx, _) = client_ref.startup.lock().unwrap().take().unwrap();
+        for tag in [0, i64::MIN] {
+            assert!(unsafe { aq_send(client, 0, ptr::null(), 0, true, tag) });
+        }
+        let Command::Send(mut first) = rx.recv().unwrap() else {
+            unreachable!()
+        };
+        first.complete(false);
+        drop(first);
+        drop(rx);
+        assert!(!unsafe { aq_send(client, 0, ptr::null(), 0, true, 42) });
+        unsafe { aq_free(client) };
+        assert_eq!(*observed.lock().unwrap(), [(0, 0), (i64::MIN, CANCELED)]);
     }
 }

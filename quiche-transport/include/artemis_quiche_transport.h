@@ -20,7 +20,7 @@ enum AqEvent {
     AQ_CONTROL,           /* contiguous stream 0 bytes, arg=absolute offset */
     AQ_DATAGRAM,
     AQ_DATAGRAM_LIMIT,    /* arg=live maximum writable length */
-    AQ_SEND_COMPLETE,     /* arg=sender's token, stream=UINT64_MAX for DATAGRAM */
+    AQ_SEND_COMPLETE,     /* stream=0, arg=original signed control tag */
     AQ_STREAM_CLOSED,     /* acknowledged graceful FIN */
     AQ_CLOSED             /* arg=application error, flags=peer or local transport failure */
 };
@@ -35,8 +35,8 @@ bool aq_start(AqClient *, const char *host, uint16_t port, bool streaming,
               const uint8_t *session, size_t session_len,
               const uint8_t *early, size_t early_len);
 bool aq_send(AqClient *, uint64_t stream, const uint8_t *bytes, size_t len,
-             bool fin, uintptr_t token);
-bool aq_datagram(AqClient *, const uint8_t *bytes, size_t len, uintptr_t token);
+             bool fin, int64_t tag);
+bool aq_datagram(AqClient *, const uint8_t *bytes, size_t len);
 bool aq_follow_route(AqClient *);
 void aq_close(AqClient *, uint64_t code);
 void aq_free(AqClient *);

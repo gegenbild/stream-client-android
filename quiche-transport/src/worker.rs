@@ -263,7 +263,8 @@ pub(super) fn drive(
             stream: 0,
             bytes: start.early,
             fin: false,
-            token: 0,
+            tag: None,
+            reservation: None,
             offset: 0,
             events,
         });

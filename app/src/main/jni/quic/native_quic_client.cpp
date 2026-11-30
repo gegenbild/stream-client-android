@@ -30,7 +30,6 @@
 
 #include "native_quic_audio_receiver.h"
 #include "native_quic_security.h"
-#include "native_quic_send_budget.h"
 #include "native_quic_video_reassembler.h"
 
 namespace artemis::quic {
@@ -95,22 +94,12 @@ constexpr std::size_t MIN_INPUT_DATAGRAM_BYTES =
 constexpr std::size_t MAX_INPUT_DATAGRAM_BYTES =
     MOONLIGHT_PROTOCOL_V1_TOUCH_MOVE_DATAGRAM_SIZE; ///< Largest exact input
                                                     ///< DATAGRAM.
-constexpr std::size_t MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS =
-    8; ///< Maximum coalescible MOVE sends retained by quiche.
-constexpr std::size_t MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES =
-    MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS *
-    MAX_INPUT_DATAGRAM_BYTES; ///< Aggregate real-time input ownership ceiling.
 constexpr std::size_t MIC_DATAGRAM_MIN_BYTES =
     MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
     MOONLIGHT_PROTOCOL_V1_MIC_MIN_PAYLOAD_SIZE; ///< Smallest MIC DATAGRAM.
 constexpr std::size_t MIC_DATAGRAM_MAX_BYTES =
     MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
     MOONLIGHT_PROTOCOL_V1_MIC_MAX_PAYLOAD_SIZE; ///< Largest MIC DATAGRAM.
-constexpr std::size_t MAX_OUTSTANDING_MIC_DATAGRAM_SENDS =
-    32; ///< Maximum queued MIC sends retained by quiche.
-constexpr std::size_t MAX_OUTSTANDING_MIC_DATAGRAM_SEND_BYTES =
-    MAX_OUTSTANDING_MIC_DATAGRAM_SENDS * MIC_DATAGRAM_MAX_BYTES;
-///< Aggregate MIC ownership ceiling.
 static_assert(MIN_RELIABLE_INPUT_FRAME_BYTES == 58);
 static_assert(MAX_RELIABLE_INPUT_FRAME_BYTES == 72);
 static_assert(MIN_INPUT_DATAGRAM_BYTES == 28);
@@ -181,24 +170,6 @@ struct callback_methods_t {
   jmethodID input_sender_ready{}; ///< `onDirectInputSenderReady(long, long)`.
   jmethodID send_complete{};     ///< `onStream0SendComplete(long, int, long)`.
   jmethodID closed{};            ///< `onClosed(int, long, long)`.
-};
-
-/**
- * @brief Identifies the asynchronous operation owning one send context.
- */
-enum class send_kind_e {
-  control,        ///< Bidirectional Control Lane stream send.
-  reliable_input, ///< Unidirectional Reliable Input Lane stream send.
-  input_datagram, ///< Coalescible real-time input DATAGRAM send.
-  mic_datagram,   ///< Real-time client microphone DATAGRAM send.
-};
-
-/** One JNI send reservation retained until the Rust worker releases its copy.
- */
-struct send_context_t {
-  std::size_t reserved_bytes;
-  std::int64_t tag;
-  send_kind_e kind;
 };
 
 /**
@@ -576,9 +547,9 @@ public:
     cleanse_guard_t guard{payload};
     std::lock_guard lock{state_lock_};
     if (!transport_ || !handshake_delivered_ || close_requested_ ||
-        local_fin_submitted_ || !valid_stream_send_chunk_size(payload.size()))
+        local_fin_submitted_)
       return false;
-    if (!send_locked(0, payload, fin, send_kind_e::control, tag))
+    if (!aq_send(transport_, 0, payload.data(), payload.size(), fin, tag))
       return false;
     local_fin_submitted_ = fin;
     return true;
@@ -869,8 +840,8 @@ public:
     }
     std::copy(frame.begin(), frame.end(), storage.begin() + offset);
 
-    if (!send_locked(next_input_stream_id_, storage, false,
-                     send_kind_e::reliable_input, 0))
+    if (!aq_send(transport_, next_input_stream_id_, storage.data(),
+                 storage.size(), false, 0))
       return false;
     input_preface_submitted_ = true;
     return true;
@@ -883,8 +854,7 @@ public:
                                              bytes.data(), bytes.size()) ||
         !datagram_allowed_locked(bytes.size()))
       return false;
-    return send_locked(UINT64_MAX, bytes, false, send_kind_e::input_datagram,
-                       0);
+    return aq_datagram(transport_, bytes.data(), bytes.size());
   }
 
   bool send_direct_mic_datagram(std::vector<std::uint8_t> bytes) noexcept {
@@ -894,7 +864,7 @@ public:
         bytes.size() > MIC_DATAGRAM_MAX_BYTES ||
         !datagram_allowed_locked(bytes.size()))
       return false;
-    return send_locked(UINT64_MAX, bytes, false, send_kind_e::mic_datagram, 0);
+    return aq_datagram(transport_, bytes.data(), bytes.size());
   }
 
   bool follow_current_route() noexcept {
@@ -1069,38 +1039,6 @@ private:
     return phase_ == phase_e::promoted && !close_requested_ &&
            input_sender_configured_ && realtime_input_enabled_ &&
            datagram_send_enabled_ && len <= datagram_max_send_length_;
-  }
-
-  send_budget_t &budget(send_kind_e kind) noexcept {
-    switch (kind) {
-    case send_kind_e::mic_datagram:
-      return mic_datagram_send_budget_;
-    case send_kind_e::input_datagram:
-      return input_datagram_send_budget_;
-    default:
-      return outbound_send_budget_;
-    }
-  }
-
-  bool send_locked(std::uint64_t stream, std::span<const std::uint8_t> bytes,
-                   bool fin, send_kind_e kind, std::int64_t tag) noexcept {
-    auto context = std::unique_ptr<send_context_t>{
-        new (std::nothrow) send_context_t{bytes.size(), tag, kind}};
-    if (!context || !budget(kind).reserve(bytes.size()))
-      return false;
-    const auto token = reinterpret_cast<std::uintptr_t>(context.get());
-    const bool accepted =
-        stream == UINT64_MAX
-            ? aq_datagram(transport_, bytes.data(), bytes.size(), token)
-            : aq_send(transport_, stream, bytes.data(), bytes.size(), fin,
-                      token);
-    if (!accepted) {
-      if (!budget(kind).release(bytes.size()))
-        std::terminate();
-      return false;
-    }
-    context.release();
-    return true;
   }
 
   void begin_shutdown(std::int32_t status, std::uint64_t code) noexcept {
@@ -1789,7 +1727,7 @@ private:
       if (!handshake_delivered_ || stream != 0 ||
           arg != stream0_next_receive_offset_ ||
           stream0_receive_fin_delivered_ ||
-          bytes.size() > MAX_STREAM_RECEIVE_CALLBACK_BYTES)
+          bytes.size() > MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX)
         return false;
       stream0_next_receive_offset_ += bytes.size();
       stream0_receive_fin_delivered_ = fin;
@@ -1806,21 +1744,10 @@ private:
       datagram_send_enabled_ = arg != 0;
       return true;
     }
-    case AQ_SEND_COMPLETE: {
-      std::unique_ptr<send_context_t> context{
-          reinterpret_cast<send_context_t *>(arg)};
-      if (!context)
-        return false;
-      {
-        std::lock_guard lock{state_lock_};
-        if (!budget(context->kind).release(context->reserved_bytes))
-          std::terminate();
-      }
-      return context->kind != send_kind_e::control ||
-             dispatch_send_complete(context->tag, flags & AQ_CANCELED
-                                                      ? STATUS_CANCELLED
-                                                      : STATUS_SUCCESS);
-    }
+    case AQ_SEND_COMPLETE:
+      return dispatch_send_complete(static_cast<std::int64_t>(arg),
+                                    flags & AQ_CANCELED ? STATUS_CANCELLED
+                                                        : STATUS_SUCCESS);
     case AQ_STREAM_CLOSED: {
       if (stream == 0) {
         begin_shutdown(STATUS_SUCCESS, APP_CODE_NORMAL);
@@ -1899,18 +1826,6 @@ private:
       1}; ///< Shared strictly increasing Java event sequence.
   std::int64_t registry_handle_{}; ///< Opaque lease removed automatically at
                                    ///< terminal cleanup.
-  send_budget_t outbound_send_budget_{
-      MAX_OUTSTANDING_STREAM_SENDS,
-      MAX_OUTSTANDING_STREAM_SEND_BYTES,
-  }; ///< Outstanding quiche send ownership protected by `state_lock_`.
-  send_budget_t input_datagram_send_budget_{
-      MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS,
-      MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES,
-  }; ///< Independent coalescible MOVE ownership protected by `state_lock_`.
-  send_budget_t mic_datagram_send_budget_{
-      MAX_OUTSTANDING_MIC_DATAGRAM_SENDS,
-      MAX_OUTSTANDING_MIC_DATAGRAM_SEND_BYTES,
-  }; ///< Independent MIC DATAGRAM ownership protected by `state_lock_`.
   std::unique_ptr<media_receive_generation_t>
       active_media_generation_; ///< Sole currently active receive generation.
   std::unique_ptr<media_receive_generation_t>
@@ -2288,8 +2203,9 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendStream0
     return JNI_FALSE;
   }
   const jsize length = env->GetArrayLength(payload);
-  if (length < 0 ||
-      !valid_stream_send_chunk_size(static_cast<std::size_t>(length))) {
+  if (length < 0 || static_cast<std::size_t>(length) >
+                        MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX +
+                            MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
     return JNI_FALSE;
   }
 
