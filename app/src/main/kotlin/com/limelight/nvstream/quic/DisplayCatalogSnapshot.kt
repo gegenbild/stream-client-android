@@ -45,7 +45,7 @@ class QuicDisplayTarget(
     val metadataKnown: Boolean
         get() = flags and FLAG_METADATA_KNOWN != 0
 
-    /** An independent output created at the client window's geometry during START_SESSION. */
+    /** An independent output created at the client's requested display mode during START_SESSION. */
     val onDemand: Boolean
         get() = flags and FLAG_VIRTUAL != 0
 

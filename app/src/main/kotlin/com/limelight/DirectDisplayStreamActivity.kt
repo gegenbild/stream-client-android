@@ -14,6 +14,7 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowManager
@@ -23,6 +24,11 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.limelight.nvstream.quic.RemoteCursorUpdate
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
@@ -113,6 +119,7 @@ class DirectDisplayStreamActivity :
     private lateinit var cursorView: DirectDisplayCursorView
     private lateinit var videoSurface: StreamView
     private lateinit var overlayView: View
+    private var virtualFullscreen = false
     private lateinit var switchScreenButton: Button
     private val orientationPolicy = DirectDisplayStreamOrientationPolicy()
     private val touchMapper = DirectDisplayTouchMapper()
@@ -181,6 +188,21 @@ class DirectDisplayStreamActivity :
         cursorView = findViewById(R.id.direct_display_cursor)
         cursorView.bind(videoSurface)
         overlayView = findViewById(R.id.direct_display_stream_overlay)
+        val padding = Insets.of(
+            overlayView.paddingLeft, overlayView.paddingTop, overlayView.paddingRight, overlayView.paddingBottom,
+        )
+        ViewCompat.setOnApplyWindowInsetsListener(videoSurface.parent as View) { _, insets ->
+            val safe = if (virtualFullscreen) {
+                insets.getInsets(WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemBars())
+            } else {
+                Insets.NONE
+            }
+            overlayView.setPadding(
+                padding.left + safe.left, padding.top + safe.top,
+                padding.right + safe.right, padding.bottom + safe.bottom,
+            )
+            insets
+        }
         switchScreenButton = findViewById(R.id.direct_display_stream_switch_screen)
         videoSurface.holder.addCallback(surfaceCallback)
         inputManager = getSystemService(InputManager::class.java)
@@ -1106,6 +1128,7 @@ class DirectDisplayStreamActivity :
         if (isDestroyed) {
             return
         }
+        setVirtualFullscreen(model.onDemandDisplay)
         model.acceptedVideo?.let(::applyAcceptedVideoPresentation)
         cursorView.configure(model.sessionReady?.sessionWireId ?: 0L,
             model.acceptedVideo?.width ?: 0, model.acceptedVideo?.height ?: 0)
@@ -1265,7 +1288,7 @@ class DirectDisplayStreamActivity :
                 val displayId = selected.copyDisplayId()
                 val accepted =
                     try {
-                        activeController.replaceScreen(displayId)
+                        activeController.replaceScreen(displayId, clientDisplayMode())
                     } finally {
                         Arrays.fill(displayId, 0.toByte())
                     }
@@ -1380,31 +1403,36 @@ class DirectDisplayStreamActivity :
         )
     }
 
-    @Suppress("DEPRECATION")
-    private fun clientDisplayMode(): ClientDisplayMode? {
-        val display = videoSurface.display ?: return null
-        val bounds = android.graphics.Rect()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val metrics = windowManager.currentWindowMetrics
-            bounds.set(metrics.bounds)
-            val safe = metrics.windowInsets.getInsets(
-                android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout(),
-            )
-            bounds.set(bounds.left + safe.left, bounds.top + safe.top, bounds.right - safe.right, bounds.bottom - safe.bottom)
-        } else {
-            window.decorView.getWindowVisibleDisplayFrame(bounds)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                window.decorView.rootWindowInsets?.displayCutout?.let { cutout ->
-                    val size = android.graphics.Point()
-                    display.getRealSize(size)
-                    bounds.intersect(cutout.safeInsetLeft, cutout.safeInsetTop,
-                        size.x - cutout.safeInsetRight, size.y - cutout.safeInsetBottom)
+    private fun setVirtualFullscreen(enabled: Boolean) {
+        if (virtualFullscreen == enabled) return
+        virtualFullscreen = enabled
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = when {
+                    !enabled -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    else -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
             }
         }
-        val width = bounds.width().coerceAtMost(8192) and -2
-        val height = bounds.height().coerceAtMost(8192) and -2
-        val refresh = display.refreshRate
+        WindowCompat.setDecorFitsSystemWindows(window, !enabled)
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        if (enabled) {
+            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            bars.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            bars.show(WindowInsetsCompat.Type.systemBars())
+        }
+        ViewCompat.requestApplyInsets(videoSurface.parent as View)
+    }
+
+    private fun clientDisplayMode(): ClientDisplayMode? {
+        val display = videoSurface.display ?: return null
+        val mode = display.mode
+        val quarterTurn = display.rotation == Surface.ROTATION_90 || display.rotation == Surface.ROTATION_270
+        val width = (if (quarterTurn) mode.physicalHeight else mode.physicalWidth).coerceAtMost(8192) and -2
+        val height = (if (quarterTurn) mode.physicalWidth else mode.physicalHeight).coerceAtMost(8192) and -2
+        val refresh = mode.refreshRate
         if (width < 320 || height < 240 || !refresh.isFinite() || refresh !in 10f..240f) return null
         return ClientDisplayMode(width, height, refresh)
     }

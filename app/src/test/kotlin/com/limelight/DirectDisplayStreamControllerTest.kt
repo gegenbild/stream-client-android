@@ -228,6 +228,33 @@ class DirectDisplayStreamControllerTest {
     }
 
     @Test
+    fun switchingToVirtualDisplayUsesTheCurrentPanelMode() {
+        val handle = FakeHandle()
+        val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+        val initialMode = ClientDisplayMode(1080, 2340, 60f)
+        val controller = controller(gateway, videoPreferences = VIDEO_PREFERENCES.copy(clientMode = initialMode))
+        val id = displayId(2)
+        val offer = QuicDisplayTarget(id, "Virtual".toByteArray(), 0, 0, 0, 0, 0, 0, QuicDisplayTarget.FLAG_VIRTUAL)
+        try {
+            negotiateThroughStartResponse(gateway, handle, controller)
+            gateway.emitReadySucceeded(handle.readyCorrelation)
+            controller.onFirstFrameReleasedToSurface(1)
+            assertTrue(controller.loadReplacementScreens())
+            gateway.emitCatalog(DisplayCatalogSnapshot(handle.displayCorrelation, CATALOG_REVISION + 1,
+                listOf(offer), DisplayCatalogSnapshot.EXT_VIRTUAL_DISPLAY))
+            assertFalse(controller.replaceScreen(id))
+            assertTrue(controller.replaceScreen(id, ClientDisplayMode(2340, 1080, 120f)))
+            val request = requireNotNull(handle.replacementStartRequest)
+            assertEquals(2340, request.width)
+            assertEquals(1080, request.height)
+            assertEquals(120L, request.frameRateNumerator)
+            assertEquals(1L, request.frameRateDenominator)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
     fun unsupportedPreparedScreenIsCancelledWhilePredecessorKeepsStreaming() {
         val handle = FakeHandle()
         val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
@@ -1995,6 +2022,7 @@ class DirectDisplayStreamControllerTest {
         videoConsumer: DirectDisplayVideoConsumer = FakeVideoConsumer(),
         audioConsumer: DirectDisplayAudioSink = FakeAudioConsumer(),
         timeoutScheduler: DirectDisplayStreamTimeoutScheduler = FakeTimeoutScheduler(),
+        videoPreferences: DirectDisplayVideoPreferences = VIDEO_PREFERENCES,
     ): DirectDisplayStreamController =
         DirectDisplayStreamController(
             gateway,
@@ -2003,7 +2031,7 @@ class DirectDisplayStreamControllerTest {
                 DISPLAY_ID,
                 CATALOG_REVISION,
             ),
-            VIDEO_PREFERENCES,
+            videoPreferences,
             videoConsumer,
             audioConsumer,
             timeoutScheduler,

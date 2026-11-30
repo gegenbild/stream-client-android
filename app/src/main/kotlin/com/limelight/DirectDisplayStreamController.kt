@@ -276,6 +276,7 @@ internal interface DirectDisplayVideoConsumer {
  *
  * @property state Current lifecycle state.
  * @property screenLabel Presentation-only label from the newly verified catalog.
+ * @property onDemandDisplay Whether the active screen uses the client's native display mode.
  * @property failure Stable failure when [state] is [DirectDisplayStreamState.FAILED].
  * @property protocolStatus Defined Host status for a rejected request.
  * @property transportFailure Sanitized runtime failure for a failed connection.
@@ -290,6 +291,7 @@ internal interface DirectDisplayVideoConsumer {
 internal data class DirectDisplayStreamModel(
     val state: DirectDisplayStreamState,
     val screenLabel: String? = null,
+    val onDemandDisplay: Boolean = false,
     val failure: DirectDisplayStreamFailure? = null,
     val protocolStatus: ProtocolV1FailureStatus? = null,
     val transportFailure: StreamingConnectionFailure? = null,
@@ -356,7 +358,7 @@ internal data class DirectDisplayVideoPreferences(
      */
     fun createStartRequest(target: DirectDisplayLaunchTarget, onDemand: Boolean = false, hdrEnabled: Boolean = false): StartSessionRequest {
         val useHdr = hdr10Supported && hdrEnabled
-        val mode = clientMode.takeIf { onDemand }
+        val mode = if (onDemand) requireNotNull(clientMode) { "Virtual display needs the client display mode" } else null
         val rate = mode?.let { frameRateRational(it.refreshHz) }
         val displayId = target.copyDisplayId()
         return try {
@@ -475,7 +477,7 @@ internal class DirectDisplayStreamController(
     private var replacementVideoPrepared = false
     private var replacementMediaCommitPending = false
     private var deferredReplacementDecoderConfiguration: AcceptedVideoConfiguration? = null
-    private var replacementScreenLabel: String? = null
+    private var replacementDisplay: QuicDisplayTarget? = null
     private var replacementTarget: DirectDisplayLaunchTarget? = null
     private var replacementRollbackFailure: DirectDisplayReplacementFailure? = null
     private var replacementRollbackStatus: ProtocolV1FailureStatus? = null
@@ -609,9 +611,10 @@ internal class DirectDisplayStreamController(
      *
      * @param displayId Exact opaque ID copied from one [DirectDisplayStreamModel.replacementScreens]
      * choice.
+     * @param clientMode Oriented physical display mode at the time of selection.
      * @return Whether dormant successor preparation was reserved.
      */
-    fun replaceScreen(displayId: ByteArray): Boolean {
+    fun replaceScreen(displayId: ByteArray, clientMode: ClientDisplayMode? = null): Boolean {
         val send: ReplacementPrepareSend
         val published: DirectDisplayStreamModel
         synchronized(lock) {
@@ -632,7 +635,7 @@ internal class DirectDisplayStreamController(
                 currentModel.replacementScreens.firstOrNull { screen ->
                     exactDisplayIdMatches(screen, displayId)
                 } ?: return false
-            if (exactDisplayMatches(activeTarget, selected)) {
+            if (exactDisplayMatches(activeTarget, selected) || (selected.onDemand && clientMode == null)) {
                 return false
             }
             val selectedId = selected.copyDisplayId()
@@ -642,10 +645,11 @@ internal class DirectDisplayStreamController(
                 } finally {
                     Arrays.fill(selectedId, 0.toByte())
                 }
-            val request = videoPreferences.createStartRequest(successorTarget, selected.onDemand, selected.hdrEnabled)
+            val request = videoPreferences.copy(clientMode = clientMode)
+                .createStartRequest(successorTarget, selected.onDemand, selected.hdrEnabled)
             replacementStartRequest = request
             replacementTarget = successorTarget
-            replacementScreenLabel = selected.label
+            replacementDisplay = selected
             replacementPrepareRequestPending = true
             currentModel =
                 currentModel.copy(
@@ -1573,7 +1577,7 @@ internal class DirectDisplayStreamController(
                 published = currentModel
             } else {
                 val nextTarget = checkNotNull(replacementTarget)
-                val nextLabel = checkNotNull(replacementScreenLabel)
+                val nextDisplay = checkNotNull(replacementDisplay)
                 val deferredConfiguration = deferredReplacementDecoderConfiguration
                 if (
                     deferredConfiguration != null &&
@@ -1587,7 +1591,8 @@ internal class DirectDisplayStreamController(
                     currentModel =
                         currentModel.copy(
                             state = DirectDisplayStreamState.WAITING_FOR_VIDEO,
-                            screenLabel = nextLabel,
+                            screenLabel = nextDisplay.label,
+                            onDemandDisplay = nextDisplay.onDemand,
                             acceptedVideo = reservation.preparation.successor.video,
                             sessionReady = reservation.ready,
                             replacementState = DirectDisplayReplacementState.IDLE,
@@ -2197,6 +2202,7 @@ internal class DirectDisplayStreamController(
                     DirectDisplayStreamModel(
                         state = DirectDisplayStreamState.NEGOTIATING_SESSION,
                         screenLabel = exactDisplay.label,
+                        onDemandDisplay = exactDisplay.onDemand,
                     )
                 startRequestPending = true
                 activeStartRequest = request
@@ -3723,7 +3729,7 @@ internal class DirectDisplayStreamController(
         replacementVideoPrepared = false
         replacementMediaCommitPending = false
         deferredReplacementDecoderConfiguration = null
-        replacementScreenLabel = null
+        replacementDisplay = null
         replacementTarget = null
         replacementRollbackFailure = null
         replacementRollbackStatus = null
