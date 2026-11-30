@@ -6,7 +6,7 @@
 #include <moonlight/protocol/pairing.h>
 #include <moonlight/protocol/session.h>
 #include <moonlight/protocol/wire.h>
-#include <openssl/sha.h>
+#include "artemis_gamestream_sha.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -2223,7 +2223,7 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeAssembleProofFirstAdmissi
   uint8_t proof_payload
       [MOONLIGHT_PROTOCOL_V1_PAIRING_CLIENT_PROOF_REQUEST_PAYLOAD_MAX];
   uint8_t admission_request[ADMISSION_REQUEST_MAX];
-  uint8_t admission_hash[SHA256_DIGEST_LENGTH];
+  uint8_t admission_hash[MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_SHA256_SIZE];
   uint8_t proof_admission_hash[MOONLIGHT_PROTOCOL_V1_CLIENT_PROOF_SHA256_SIZE];
   uint8_t encoded[PROOF_FIRST_ADMISSION_MAX];
   size_t proof_payload_size = 0;
@@ -2332,8 +2332,7 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeAssembleProofFirstAdmissi
     goto cleanup;
   }
 
-  if (SHA256(admission_request, admission_request_size, admission_hash) ==
-          NULL ||
+  if (!artemis_gamestream_sha256(admission_request, admission_request_size, admission_hash) ||
       !constant_time_equal(admission_hash, proof_admission_hash,
                            sizeof(admission_hash))) {
     throw_illegal_argument(

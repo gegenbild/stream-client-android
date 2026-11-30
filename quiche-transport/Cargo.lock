@@ -16,6 +16,8 @@ name = "artemis-quiche-transport"
 version = "0.1.0"
 dependencies = [
  "boring",
+ "boring-sys",
+ "cc",
  "quiche",
  "rustix",
  "zeroize",

@@ -22,7 +22,6 @@ LOCAL_SRC_FILES := $(MOONLIGHT_COMMON_C)/src/AudioStream.c \
                    $(MOONLIGHT_COMMON_C)/src/LinkedBlockingQueue.c \
                    $(MOONLIGHT_COMMON_C)/src/Misc.c \
                    $(MOONLIGHT_COMMON_C)/src/Platform.c \
-                   $(MOONLIGHT_COMMON_C)/src/PlatformCrypto.c \
                    $(MOONLIGHT_COMMON_C)/src/PlatformSockets.c \
                    $(MOONLIGHT_COMMON_C)/src/RtpAudioQueue.c \
                    $(MOONLIGHT_COMMON_C)/src/RtpVideoQueue.c \
@@ -69,9 +68,7 @@ LOCAL_C_INCLUDES := $(LOCAL_PATH)/$(ENET)/include \
 
 LOCAL_CFLAGS := -DHAS_SOCKLEN_T=1 \
                 -DLC_ANDROID \
-                -DHAVE_CLOCK_GETTIME=1 \
-                -DOPENSSL_API_COMPAT=30500 \
-                -DOPENSSL_NO_DEPRECATED
+                -DHAVE_CLOCK_GETTIME=1
 
 ifeq ($(NDK_DEBUG),1)
 LOCAL_CFLAGS += -DLC_DEBUG
@@ -79,7 +76,9 @@ endif
 
 LOCAL_LDLIBS := -llog
 
-LOCAL_STATIC_LIBRARIES := libopus libcrypto cpufeatures
+LOCAL_STATIC_LIBRARIES := libopus cpufeatures
+LOCAL_SHARED_LIBRARIES := artemis-quic
+LOCAL_C_INCLUDES += $(LOCAL_PATH)/../../../../../quiche-transport/include
 ifeq ($(ARTEMIS_QUIC):$(TARGET_ARCH_ABI),1:arm64-v8a)
 LOCAL_STATIC_LIBRARIES += stream-wire
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../../../../../../../network/stream-wire/include

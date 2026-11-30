@@ -1,0 +1,11 @@
+{
+    global:
+        Java_*;
+        PltCreateCryptoContext;
+        PltDestroyCryptoContext;
+        PltEncryptMessage;
+        PltDecryptMessage;
+        PltGenerateRandomData;
+        artemis_gamestream_sha256;
+    local: *;
+};
