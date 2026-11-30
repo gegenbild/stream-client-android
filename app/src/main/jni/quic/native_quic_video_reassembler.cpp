@@ -25,7 +25,13 @@ namespace {
  */
 bool config_is_valid(const video_reassembler_config_t &config) noexcept {
   const auto &context = config.context;
-  return context.session_wire_id != 0 && context.media_epoch != 0 &&
+  const unsigned channels =
+      MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_DATA |
+      (config.maximum_fec_percentage != 0
+           ? MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_PARITY
+           : 0);
+  return config.maximum_fec_percentage <= MOONLIGHT_PROTOCOL_V1_VIDEO_FEC_MAX &&
+         context.session_wire_id != 0 && context.media_epoch != 0 &&
          context.complete_datagram_limit >=
              MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
                  MOONLIGHT_PROTOCOL_V1_VIDEO_SHARD_HEADER_SIZE +
@@ -39,8 +45,7 @@ bool config_is_valid(const video_reassembler_config_t &config) noexcept {
                  MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
                  MOONLIGHT_PROTOCOL_V1_VIDEO_SHARD_HEADER_SIZE <=
              context.complete_datagram_limit &&
-         context.enabled_channels ==
-             MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_DATA &&
+         context.enabled_channels == channels &&
          !context.reference_recovery_enabled &&
          config.codec_configuration_generation != 0 &&
          config.maximum_access_unit_bytes >= MIN_VIDEO_ACCESS_UNIT_BYTES &&
@@ -66,6 +71,14 @@ bool has_annex_b_prefix(std::span<const std::uint8_t> bytes) noexcept {
 void clear_bytes(std::vector<std::uint8_t> &bytes) noexcept {
   secure_erase(std::span<std::uint8_t>{bytes});
   bytes.clear();
+}
+
+std::span<const std::uint8_t>
+payload_bytes(const MoonlightProtocolV1VideoDatagramView &view) {
+  if (view.is_parity) {
+    return {view.coding_shard, view.shard.coding_shard_bytes};
+  }
+  return {view.data.bytes, view.data.meaningful_bytes};
 }
 
 } // namespace
@@ -99,23 +112,24 @@ void video_reassembler_t::reset() noexcept {
 video_reassembler_t::sequence_admission_e video_reassembler_t::admit_sequence(
     const MoonlightProtocolV1VideoDatagramView &view) noexcept {
   const std::uint32_t sequence = view.datagram.sequence;
-  if (!sequence_initialized_) {
-    sequence_initialized_ = true;
-    highest_sequence_ = sequence;
+  auto &channel = sequences_[view.is_parity ? 1 : 0];
+  if (!channel.initialized) {
+    channel.initialized = true;
+    channel.highest = sequence;
   } else {
-    const std::uint32_t forward = sequence - highest_sequence_;
+    const std::uint32_t forward = sequence - channel.highest;
     if (forward != 0 && forward < (std::uint32_t{1} << 31U)) {
-      highest_sequence_ = sequence;
+      channel.highest = sequence;
     } else {
-      const std::uint32_t age = highest_sequence_ - sequence;
-      if (age >= sequence_records_.size()) {
+      const std::uint32_t age = channel.highest - sequence;
+      if (age >= channel.records.size()) {
         return sequence_admission_e::expired;
       }
     }
   }
 
   sequence_record_t &record =
-      sequence_records_[sequence % sequence_records_.size()];
+      channel.records[sequence % channel.records.size()];
   if (record.present && record.sequence == sequence) {
     return sequence_admission_e::duplicate;
   }
@@ -123,6 +137,8 @@ video_reassembler_t::sequence_admission_e video_reassembler_t::admit_sequence(
       .sequence = sequence,
       .frame_id = view.shard.frame_id,
       .codec_generation = view.shard.codec_configuration_generation,
+      .parity_shard_count = view.shard.parity_shard_count,
+      .coding_shard_bytes = view.shard.coding_shard_bytes,
       .block_index = view.shard.fec_block_index,
       .block_count = view.shard.fec_block_count,
       .shard_index = view.shard.shard_index,
@@ -136,11 +152,14 @@ video_reassembler_t::sequence_admission_e video_reassembler_t::admit_sequence(
 
 bool video_reassembler_t::duplicate_metadata_matches(
     const MoonlightProtocolV1VideoDatagramView &view) const noexcept {
+  const auto &channel = sequences_[view.is_parity ? 1 : 0];
   const sequence_record_t &record =
-      sequence_records_[view.datagram.sequence % sequence_records_.size()];
+      channel.records[view.datagram.sequence % channel.records.size()];
   return record.present && record.sequence == view.datagram.sequence &&
          record.frame_id == view.shard.frame_id &&
          record.codec_generation == view.shard.codec_configuration_generation &&
+         record.parity_shard_count == view.shard.parity_shard_count &&
+         record.coding_shard_bytes == view.shard.coding_shard_bytes &&
          record.block_index == view.shard.fec_block_index &&
          record.block_count == view.shard.fec_block_count &&
          record.shard_index == view.shard.shard_index &&
@@ -172,8 +191,8 @@ bool video_reassembler_t::duplicate_payload_matches(
     return false;
   }
   const stored_shard_t &stored = block.shards[view.shard.shard_index];
-  return stored.present && stored.bytes.size() == view.data.meaningful_bytes &&
-         std::equal(stored.bytes.begin(), stored.bytes.end(), view.data.bytes);
+  const auto bytes = payload_bytes(view);
+  return stored.present && std::ranges::equal(stored.bytes, bytes);
 }
 
 void video_reassembler_t::remove_frame(std::size_t index,
@@ -253,6 +272,7 @@ bool video_reassembler_t::begin_frame(
     return false;
   }
   frame.frame_id = view.shard.frame_id;
+  frame.coding_shard_bytes = view.shard.coding_shard_bytes;
   frame.key_frame =
       (view.datagram.flags & MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_KEY_FRAME) != 0;
 
@@ -274,21 +294,98 @@ bool video_reassembler_t::matches_frame(
          view.shard.fec_block_count == frame.blocks.size() &&
          view.shard.codec_configuration_generation ==
              config_.codec_configuration_generation &&
-         view.shard.parity_shard_count == 0 && !view.is_parity &&
+         view.shard.coding_shard_bytes == frame.coding_shard_bytes &&
          key_frame == frame.key_frame;
 }
 
 bool video_reassembler_t::frame_is_complete(
     const frame_t &frame) const noexcept {
-  if (frame.frame_id == 0 || !frame.saw_start || !frame.saw_end ||
-      frame.initialized_blocks != frame.blocks.size()) {
+  if (frame.frame_id == 0 || frame.initialized_blocks != frame.blocks.size()) {
     return false;
   }
   return std::all_of(frame.blocks.begin(), frame.blocks.end(),
                      [](const block_t &block) {
                        return block.initialized &&
-                              block.received_shards == block.data_shard_count;
+                              block.received_data == block.data_shard_count;
                      });
+}
+
+video_reassembly_status_e
+video_reassembler_t::recover_block(frame_t &frame, block_t &block) noexcept {
+  const std::size_t data_count = block.data_shard_count;
+  const std::size_t coding_size = frame.coding_shard_bytes;
+  const auto parity_count =
+      static_cast<std::uint16_t>(block.shards.size() - data_count);
+  if ((data_count - 1) * (coding_size - 2) + 1 >
+      config_.maximum_access_unit_bytes) {
+    return video_reassembly_status_e::protocol_failure;
+  }
+  try {
+    // Rebuild canonical rows only on loss. In the no-loss path data shards
+    // retain only their meaningful bytes, including the short final shard.
+    std::vector<std::uint8_t> systematic(data_count * coding_size);
+    std::array<std::uint8_t *, MOONLIGHT_PROTOCOL_V1_FEC_SHARD_MAX> rows{};
+    std::array<std::uint8_t, MOONLIGHT_PROTOCOL_V1_FEC_SHARD_MAX> missing{};
+    for (std::size_t i = 0; i < block.shards.size(); ++i) {
+      auto &shard = block.shards[i];
+      missing[i] = shard.present ? 0 : 1;
+      if (i >= data_count) {
+        rows[i] = shard.bytes.data();
+        continue;
+      }
+      rows[i] = systematic.data() + i * coding_size;
+      if (shard.present) {
+        rows[i][0] = static_cast<std::uint8_t>(shard.bytes.size() >> 8);
+        rows[i][1] = static_cast<std::uint8_t>(shard.bytes.size());
+        std::copy(shard.bytes.begin(), shard.bytes.end(), rows[i] + 2);
+      }
+    }
+    std::vector<std::uint8_t> coefficients(data_count * parity_count);
+    MoonlightProtocolV1RsContext rs{};
+    if (MoonlightProtocolV1RsInitialize(
+            &rs, block.data_shard_count, parity_count, coefficients.data(),
+            coefficients.size()) != MOONLIGHT_PROTOCOL_RESULT_OK) {
+      return video_reassembly_status_e::resource_failure;
+    }
+    std::size_t scratch_bytes = 0;
+    if (MoonlightProtocolV1RsReconstructWorkspaceSize(
+            &rs, missing.data(), block.shards.size(), &scratch_bytes) !=
+        MOONLIGHT_PROTOCOL_RESULT_OK) {
+      return video_reassembly_status_e::resource_failure;
+    }
+    std::vector<std::uint8_t> scratch(scratch_bytes);
+    if (MoonlightProtocolV1RsReconstructData(
+            &rs, coding_size, rows.data(), block.shards.size(), missing.data(),
+            block.shards.size(), scratch.data(),
+            scratch.size()) != MOONLIGHT_PROTOCOL_RESULT_OK) {
+      return video_reassembly_status_e::resource_failure;
+    }
+    for (std::size_t i = 0; i < data_count; ++i) {
+      if (!missing[i]) {
+        continue;
+      }
+      const bool final_row =
+          &block == &frame.blocks.back() && i + 1 == data_count;
+      MoonlightProtocolV1DataShardView decoded{};
+      if (MoonlightProtocolV1ParseDataCodingShard(rows[i], coding_size,
+                                                  coding_size - 2, &decoded) !=
+              MOONLIGHT_PROTOCOL_RESULT_OK ||
+          (!final_row && decoded.meaningful_bytes != coding_size - 2) ||
+          decoded.meaningful_bytes >
+              config_.maximum_access_unit_bytes - frame.retained_bytes) {
+        return video_reassembly_status_e::protocol_failure;
+      }
+      block.shards[i].bytes.assign(decoded.bytes,
+                                   decoded.bytes + decoded.meaningful_bytes);
+      block.shards[i].present = true;
+      ++block.received_data;
+      frame.retained_bytes += decoded.meaningful_bytes;
+      total_retained_bytes_ += decoded.meaningful_bytes;
+    }
+    return video_reassembly_status_e::accepted;
+  } catch (...) {
+    return video_reassembly_status_e::resource_failure;
+  }
 }
 
 video_reassembly_status_e video_reassembler_t::finish_frame(
@@ -302,7 +399,8 @@ video_reassembly_status_e video_reassembler_t::finish_frame(
 
   std::size_t output_offset = 0;
   for (const auto &block : frame.blocks) {
-    for (const auto &shard : block.shards) {
+    for (std::size_t i = 0; i < block.data_shard_count; ++i) {
+      const auto &shard = block.shards[i];
       if (!shard.present || output_offset > access_unit.bytes.size() ||
           shard.bytes.size() > access_unit.bytes.size() - output_offset) {
         clear_bytes(access_unit.bytes);
@@ -379,8 +477,19 @@ video_reassembler_t::consume(std::span<const std::uint8_t> payload) noexcept {
     };
   }
   MoonlightProtocolV1VideoDatagramView view{};
+  auto context = config_.context;
+  constexpr auto headers = MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
+                           MOONLIGHT_PROTOCOL_V1_VIDEO_SHARD_HEADER_SIZE;
+  if (config_.frame_scoped_shards &&
+      payload.size() >=
+          headers + MOONLIGHT_PROTOCOL_V1_VIDEO_CODING_SHARD_MIN &&
+      payload.size() <= headers + context.coding_shard_bytes &&
+      (payload.size() - headers) % 16 == 0) {
+    context.coding_shard_bytes =
+        static_cast<std::uint16_t>(payload.size() - headers);
+  }
   const MoonlightProtocolResult parse_result =
-      MoonlightProtocolV1ParseVideoDatagram(&config_.context, payload.data(),
+      MoonlightProtocolV1ParseVideoDatagram(&context, payload.data(),
                                             payload.size(), &view);
   switch (MoonlightProtocolV1ClassifyReceivedDatagramResult(parse_result)) {
   case MOONLIGHT_PROTOCOL_V1_DATAGRAM_DISPOSITION_ACCEPT:
@@ -400,7 +509,10 @@ video_reassembler_t::consume(std::span<const std::uint8_t> payload) noexcept {
     };
   }
 
-  if (view.is_parity || view.shard.parity_shard_count != 0 ||
+  const unsigned max_parity =
+      (view.shard.data_shard_count * config_.maximum_fec_percentage + 99U) /
+      100U;
+  if (view.shard.parity_shard_count > max_parity ||
       view.shard.codec_configuration_generation !=
           config_.codec_configuration_generation) {
     return {
@@ -490,7 +602,8 @@ video_reassembler_t::consume(std::span<const std::uint8_t> payload) noexcept {
   block_t &block = frame.blocks[view.shard.fec_block_index];
   if (!block.initialized) {
     try {
-      block.shards.resize(view.shard.data_shard_count);
+      block.shards.resize(view.shard.data_shard_count +
+                          view.shard.parity_shard_count);
     } catch (...) {
       abandon_window(false);
       return {
@@ -500,16 +613,15 @@ video_reassembler_t::consume(std::span<const std::uint8_t> payload) noexcept {
     block.data_shard_count = view.shard.data_shard_count;
     block.initialized = true;
     ++frame.initialized_blocks;
-  } else if (block.data_shard_count != view.shard.data_shard_count) {
+  } else if (block.data_shard_count != view.shard.data_shard_count ||
+             block.shards.size() !=
+                 block.data_shard_count + view.shard.parity_shard_count) {
     return abandon_for_recovery(video_recovery_reason_e::conflicting_shard,
                                 true);
   }
 
   stored_shard_t &stored = block.shards[view.shard.shard_index];
-  const std::span<const std::uint8_t> meaningful{
-      view.data.bytes,
-      view.data.meaningful_bytes,
-  };
+  const auto meaningful = payload_bytes(view);
   if (stored.present) {
     if (stored.bytes.size() != meaningful.size() ||
         !std::equal(stored.bytes.begin(), stored.bytes.end(),
@@ -524,8 +636,14 @@ video_reassembler_t::consume(std::span<const std::uint8_t> payload) noexcept {
 
   const std::size_t frame_limit = config_.maximum_access_unit_bytes;
   const std::size_t total_limit = frame_limit * MAX_IN_FLIGHT_VIDEO_FRAMES;
-  if (meaningful.size() > frame_limit - frame.retained_bytes ||
-      meaningful.size() > total_limit - total_retained_bytes_) {
+  // Keep parity separately bounded even for out-of-order, heavily padded
+  // blocks.
+  const auto parity_limit =
+      frame_limit + frame.blocks.size() * frame.coding_shard_bytes;
+  if (view.is_parity
+          ? meaningful.size() > parity_limit - frame.parity_bytes
+          : (meaningful.size() > frame_limit - frame.retained_bytes ||
+             meaningful.size() > total_limit - total_retained_bytes_)) {
     abandon_window(true);
     return {
         .status = video_reassembly_status_e::protocol_failure,
@@ -540,16 +658,22 @@ video_reassembler_t::consume(std::span<const std::uint8_t> payload) noexcept {
     };
   }
   stored.present = true;
-  ++block.received_shards;
-  frame.retained_bytes += stored.bytes.size();
-  total_retained_bytes_ += stored.bytes.size();
-  frame.saw_start =
-      frame.saw_start || (view.datagram.flags &
-                          MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_START_OF_FRAME) != 0;
-  frame.saw_end =
-      frame.saw_end || (view.datagram.flags &
-                        MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_END_OF_FRAME) != 0;
-
+  if (view.is_parity) {
+    ++block.received_parity;
+    frame.parity_bytes += meaningful.size();
+  } else {
+    ++block.received_data;
+    frame.retained_bytes += meaningful.size();
+    total_retained_bytes_ += meaningful.size();
+  }
+  if (block.received_data < block.data_shard_count &&
+      block.received_data + block.received_parity >= block.data_shard_count) {
+    const auto status = recover_block(frame, block);
+    if (status != video_reassembly_status_e::accepted) {
+      abandon_window(true);
+      return {.status = status};
+    }
+  }
   return drain_completed_frames();
 }
 

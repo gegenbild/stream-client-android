@@ -47,6 +47,8 @@ struct video_reassembler_config_t {
   std::size_t maximum_access_unit_bytes{
       DEFAULT_VIDEO_ACCESS_UNIT_BYTES}; ///< Exact Client-selected complete
                                         ///< access-unit ceiling.
+  std::uint8_t maximum_fec_percentage{};
+  bool frame_scoped_shards{};
 };
 
 /**
@@ -162,14 +164,15 @@ private:
   };
 
   /**
-   * @brief Lazily initialized storage for one FEC-zero block.
+   * @brief Lazily initialized storage for one systematic Reed-Solomon block.
    */
   struct block_t {
     std::vector<stored_shard_t>
-        shards; ///< Exact declared systematic row count.
+        shards; ///< Systematic rows followed by parity rows.
     std::uint16_t
         data_shard_count{}; ///< Stable count copied from the first block shard.
-    std::uint16_t received_shards{}; ///< Number of present systematic rows.
+    std::uint16_t received_data{};
+    std::uint16_t received_parity{};
     bool initialized{}; ///< Whether this block's shape has been observed.
   };
 
@@ -178,13 +181,13 @@ private:
    */
   struct frame_t {
     std::vector<block_t>
-        blocks; ///< At most 64 lazily initialized FEC-zero blocks.
+        blocks;               ///< At most 64 independently shaped FEC blocks.
     std::uint32_t frame_id{}; ///< Nonzero monotonic Stream-Session frame ID.
+    std::uint16_t coding_shard_bytes{};
+    std::size_t parity_bytes{};
     std::uint16_t initialized_blocks{}; ///< Number of observed block shapes.
     std::size_t retained_bytes{};       ///< Aggregate meaningful codec bytes.
     bool key_frame{}; ///< Stable key-frame flag for every shard.
-    bool saw_start{}; ///< Whether block zero row zero arrived.
-    bool saw_end{};   ///< Whether the final block's final data row arrived.
   };
 
   /**
@@ -221,6 +224,8 @@ private:
     std::uint32_t sequence{};         ///< Exact outer sequence serial.
     std::uint32_t frame_id{};         ///< Inner frame identifier.
     std::uint32_t codec_generation{}; ///< Inner codec configuration generation.
+    std::uint16_t parity_shard_count{};
+    std::uint16_t coding_shard_bytes{};
     std::uint16_t block_index{};      ///< Inner FEC block index.
     std::uint16_t block_count{};      ///< Inner FEC block count.
     std::uint16_t shard_index{};      ///< Inner systematic row index.
@@ -346,6 +351,9 @@ private:
   video_reassembly_result_t
   enter_recovery(video_recovery_reason_e reason) noexcept;
 
+  video_reassembly_status_e recover_block(frame_t &frame,
+                                          block_t &block) noexcept;
+
   video_reassembler_config_t config_; ///< Immutable active protocol context.
   std::array<frame_t, MAX_IN_FLIGHT_VIDEO_FRAMES>
       frames_{};              ///< Increasing frame-ID reassembly window.
@@ -355,15 +363,16 @@ private:
       highest_retired_frame_id_{}; ///< Highest completed or abandoned ID.
   std::uint32_t
       highest_observed_frame_id_{}; ///< Highest valid frame ID ever observed.
-  std::array<sequence_record_t, 256>
-      sequence_records_{}; ///< Sequence-indexed duplicate consistency ring.
-  std::uint32_t
-      highest_sequence_{}; ///< Newest sequence represented by window bit zero.
+  struct channel_sequences_t {
+    std::array<sequence_record_t, 256> records{};
+    std::uint32_t highest{};
+    bool initialized{};
+  };
+  std::array<channel_sequences_t, 2> sequences_{};
   bool awaiting_key_frame_{
       true}; ///< Whether ordinary predicted frames must be dropped.
-  bool recovery_notified_{};    ///< Whether the current recovery interval was
-                                ///< reported.
-  bool sequence_initialized_{}; ///< Whether [highest_sequence_] is meaningful.
+  bool recovery_notified_{}; ///< Whether the current recovery interval was
+                             ///< reported.
 };
 
 } // namespace artemis::quic

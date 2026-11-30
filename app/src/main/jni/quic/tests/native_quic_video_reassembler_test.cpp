@@ -1058,6 +1058,119 @@ int test_access_unit_larger_than_four_mib() {
       __LINE__);
 }
 
+// Five data rows and two parity rows. Drop both ends of the IDR and deliver
+// parity first, including a duplicate. Data and parity sequences intentionally
+// overlap.
+int test_recover_short_final_and_missing_first_row() {
+  using artemis::quic::video_reassembly_status_e;
+  auto context = TEST_CONTEXT;
+  context.enabled_channels |= MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_VIDEO_PARITY;
+  auto receiver = artemis::quic::video_reassembler_t::create({
+      .context = context,
+      .codec_configuration_generation = 7,
+      .maximum_fec_percentage = 25,
+  });
+  if (!receiver)
+    return __LINE__;
+  constexpr std::size_t k = 5, m = 2;
+  std::array<std::vector<std::uint8_t>, k + m> packets;
+  std::array<const std::uint8_t *, k> data{};
+  std::array<std::uint8_t *, m> parity{};
+  std::vector<std::uint8_t> expected;
+  for (std::size_t i = 0; i < k; ++i) {
+    const auto bytes =
+        codec_bytes(i + 1 == k ? 17 : TEST_MEANINGFUL_BYTES, i, i == 0);
+    expected.insert(expected.end(), bytes.begin(), bytes.end());
+    packets[i] = encode_datagram(
+        1, 0, 1, i, k, bytes,
+        MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_KEY_FRAME |
+            (i == 0 ? MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_START_OF_FRAME : 0) |
+            (i + 1 == k ? MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_END_OF_FRAME : 0),
+        i, 7, m, context);
+    if (packets[i].size() != 40 + TEST_SHARD_BYTES)
+      return __LINE__;
+    data[i] = packets[i].data() + 40;
+  }
+  for (std::size_t i = 0; i < m; ++i) {
+    auto &packet = packets[k + i];
+    packet = packets[i];
+    packet[0] = MOONLIGHT_PROTOCOL_V1_CHANNEL_VIDEO_PARITY;
+    packet[1] = MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_KEY_FRAME;
+    packet[25] = static_cast<std::uint8_t>(k + i);
+    parity[i] = packet.data() + 40;
+  }
+  MoonlightProtocolV1RsContext rs{};
+  std::array<std::uint8_t, k * m> coefficients{};
+  if (MoonlightProtocolV1RsInitialize(&rs, k, m, coefficients.data(),
+                                      coefficients.size()) !=
+          MOONLIGHT_PROTOCOL_RESULT_OK ||
+      MoonlightProtocolV1RsEncode(&rs, TEST_SHARD_BYTES, data.data(), k,
+                                  parity.data(),
+                                  m) != MOONLIGHT_PROTOCOL_RESULT_OK)
+    return __LINE__;
+  for (auto i : {6, 5, 2, 3}) {
+    if (receiver->consume(packets[i]).status !=
+        video_reassembly_status_e::accepted)
+      return __LINE__;
+  }
+  if (receiver->consume(packets[5]).status !=
+      video_reassembly_status_e::dropped)
+    return __LINE__;
+  auto result = receiver->consume(packets[1]);
+  if (result.status != video_reassembly_status_e::access_unit_ready ||
+      result.access_unit_count != 1 || !result.access_units[0].key_frame ||
+      result.access_units[0].bytes != expected)
+    return __LINE__;
+  // A reordered late original is harmless after recovery.
+  return require(receiver->consume(packets[0]).status ==
+                     video_reassembly_status_e::dropped,
+                 __LINE__);
+}
+
+int test_frame_scoped_shard_size() {
+  using artemis::quic::video_reassembly_status_e;
+  auto wide = TEST_CONTEXT;
+  wide.coding_shard_bytes = 640;
+  wide.complete_datagram_limit = 680;
+  auto dynamic = artemis::quic::video_reassembler_t::create({
+      .context = wide,
+      .codec_configuration_generation = 7,
+      .frame_scoped_shards = true,
+  });
+  auto exact = make_receiver(wide);
+  if (!dynamic || !exact)
+    return __LINE__;
+  const auto bytes = codec_bytes(12, 1, true);
+  const auto both = MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_KEY_FRAME |
+                    MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_START_OF_FRAME |
+                    MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_END_OF_FRAME;
+  const auto first = encode_datagram(1, 0, 1, 0, 1, bytes, both, 1, 7, 0, wide);
+  const auto small = encode_datagram(2, 0, 1, 0, 1, bytes, both, 2);
+  if (dynamic->consume(first).status !=
+          video_reassembly_status_e::access_unit_ready ||
+      dynamic->consume(small).status !=
+          video_reassembly_status_e::access_unit_ready ||
+      exact->consume(small).status !=
+          video_reassembly_status_e::protocol_failure)
+    return __LINE__;
+  // A second size inside a frame cannot splice bytes into the AU.
+  const auto wide_head =
+      encode_datagram(3, 0, 1, 0, 2, codec_bytes(638, 1, true),
+                      MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_KEY_FRAME |
+                          MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_START_OF_FRAME,
+                      3, 7, 0, wide);
+  const auto small_tail =
+      encode_datagram(3, 0, 1, 1, 2, bytes,
+                      MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_KEY_FRAME |
+                          MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_END_OF_FRAME,
+                      4);
+  if (dynamic->consume(wide_head).status != video_reassembly_status_e::accepted)
+    return __LINE__;
+  return require(dynamic->consume(small_tail).status ==
+                     video_reassembly_status_e::recovery_required,
+                 __LINE__);
+}
+
 } // namespace
 
 /**
@@ -1066,6 +1179,10 @@ int test_access_unit_larger_than_four_mib() {
  * @return Zero when every test passes or the first failing source line.
  */
 int main() {
+  if (int n = test_recover_short_final_and_missing_first_row())
+    return n;
+  if (int n = test_frame_scoped_shard_size())
+    return n;
   if (const int failure = test_configuration()) {
     return failure;
   }
