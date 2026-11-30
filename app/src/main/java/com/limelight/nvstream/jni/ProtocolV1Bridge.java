@@ -88,7 +88,7 @@ public final class ProtocolV1Bridge {
     public static final int MESSAGE_REQUEST_IDR = 0x0332;
 
     static {
-        System.loadLibrary("moonlight-core");
+        System.loadLibrary("artemis-quic");
     }
 
     private ProtocolV1Bridge() {

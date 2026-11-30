@@ -31,15 +31,6 @@ LOCAL_SRC_FILES := $(MOONLIGHT_COMMON_C)/src/AudioStream.c \
                    $(MOONLIGHT_COMMON_C)/src/SimpleStun.c \
                    $(MOONLIGHT_COMMON_C)/src/VideoDepacketizer.c \
                    $(MOONLIGHT_COMMON_C)/src/VideoStream.c \
-                   $(MOONLIGHT_COMMON_C)/src/protocol/catalog.c \
-                   $(MOONLIGHT_COMMON_C)/src/protocol/client_proof.c \
-                   $(MOONLIGHT_COMMON_C)/src/protocol/control.c \
-                   $(MOONLIGHT_COMMON_C)/src/protocol/input.c \
-                   $(MOONLIGHT_COMMON_C)/src/protocol/media.c \
-                   $(MOONLIGHT_COMMON_C)/src/protocol/mic.c \
-                   $(MOONLIGHT_COMMON_C)/src/protocol/pairing.c \
-                   $(MOONLIGHT_COMMON_C)/src/protocol/session.c \
-                   $(MOONLIGHT_COMMON_C)/src/protocol/wire.c \
                    $(NANORS)/rs.c \
                    $(NANORS)/deps/obl/oblas_common.c \
                    $(NANORS)/deps/obl/oblas_lite.c \
@@ -53,8 +44,6 @@ LOCAL_SRC_FILES := $(MOONLIGHT_COMMON_C)/src/AudioStream.c \
                    $(ENET)/unix.c \
                    $(ENET)/win32.c \
                    simplejni.c \
-                   protocol_v1_jni.c \
-                   OpusEncoder.c \
                    callbacks.c \
                    minisdl.c \
 
@@ -78,12 +67,6 @@ LOCAL_LDLIBS := -llog
 
 LOCAL_STATIC_LIBRARIES := libopus cpufeatures
 LOCAL_SHARED_LIBRARIES := artemis-quic
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/../../../../../quiche-transport/include
-ifeq ($(ARTEMIS_QUIC):$(TARGET_ARCH_ABI),1:arm64-v8a)
-LOCAL_STATIC_LIBRARIES += stream-wire
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/../../../../../../../network/stream-wire/include
-LOCAL_CFLAGS += -DMOONLIGHT_STREAM_WIRE
-endif
 LOCAL_LDFLAGS += -Wl,--exclude-libs,ALL
 
 LOCAL_BRANCH_PROTECTION := standard

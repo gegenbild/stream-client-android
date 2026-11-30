@@ -44,28 +44,33 @@ include $(PREBUILT_STATIC_LIBRARY)
 
 include $(CLEAR_VARS)
 LOCAL_MODULE := artemis-quic
-LOCAL_STATIC_LIBRARIES := artemis-quiche-transport
-LOCAL_LDLIBS := -ldl -llog -lm
-
-ifeq ($(ARTEMIS_QUIC):$(TARGET_ARCH_ABI),1:arm64-v8a)
-LOCAL_SRC_FILES := native_quic_client.cpp \
-                   native_quic_audio_receiver.cpp \
-                   native_quic_security.cpp \
-                   native_quic_video_reassembler.cpp \
+LOCAL_SRC_FILES := protocol_v1_jni.c OpusEncoder.c \
+                   $(MOONLIGHT_COMMON_C)/src/protocol/catalog.c \
+                   $(MOONLIGHT_COMMON_C)/src/protocol/client_proof.c \
                    $(MOONLIGHT_COMMON_C)/src/protocol/control.c \
                    $(MOONLIGHT_COMMON_C)/src/protocol/input.c \
                    $(MOONLIGHT_COMMON_C)/src/protocol/media.c \
                    $(MOONLIGHT_COMMON_C)/src/protocol/mic.c \
+                   $(MOONLIGHT_COMMON_C)/src/protocol/pairing.c \
+                   $(MOONLIGHT_COMMON_C)/src/protocol/session.c \
                    $(MOONLIGHT_COMMON_C)/src/protocol/wire.c
+LOCAL_STATIC_LIBRARIES := artemis-quiche-transport libopus
+LOCAL_C_INCLUDES := $(LOCAL_PATH)/$(MOONLIGHT_COMMON_C)/include
+LOCAL_LDLIBS := -ldl -llog -lm
+
+ifeq ($(ARTEMIS_QUIC):$(TARGET_ARCH_ABI),1:arm64-v8a)
+LOCAL_SRC_FILES += native_quic_client.cpp \
+                   native_quic_audio_receiver.cpp \
+                   native_quic_security.cpp \
+                   native_quic_video_reassembler.cpp
 LOCAL_CPP_FEATURES := exceptions
 LOCAL_CPPFLAGS := -std=c++20 -Wall -Wextra -Werror -Wno-missing-braces \
                   -fvisibility=hidden -fvisibility-inlines-hidden
 LOCAL_CFLAGS := -DMOONLIGHT_STREAM_WIRE -std=c11 -Wall -Wextra -Werror -fvisibility=hidden
-LOCAL_C_INCLUDES := $(STREAM_WIRE_DIR)/include $(LOCAL_PATH) \
-                    $(LOCAL_PATH)/$(MOONLIGHT_COMMON_C)/include
-LOCAL_STATIC_LIBRARIES += stream-wire libopus
+LOCAL_C_INCLUDES += $(STREAM_WIRE_DIR)/include
+LOCAL_STATIC_LIBRARIES += stream-wire
 else
-LOCAL_SRC_FILES := native_quic_unsupported.cpp
+LOCAL_SRC_FILES += native_quic_unsupported.cpp
 LOCAL_CPPFLAGS := -Wall -Wextra -Werror
 endif
 

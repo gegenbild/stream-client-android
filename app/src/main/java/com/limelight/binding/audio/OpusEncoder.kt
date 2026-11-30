@@ -14,7 +14,7 @@ class OpusEncoder(
 
     companion object {
         init {
-            System.loadLibrary("moonlight-core")
+            System.loadLibrary("artemis-quic")
         }
 
         @JvmStatic
