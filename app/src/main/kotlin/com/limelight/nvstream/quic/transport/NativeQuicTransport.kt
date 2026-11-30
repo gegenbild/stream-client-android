@@ -1,5 +1,7 @@
 package com.limelight.nvstream.quic.transport
 
+import com.limelight.nvstream.quic.video.DirectDisplayFrameTrace
+
 import java.util.ArrayList
 import java.util.Arrays
 import java.util.concurrent.ArrayBlockingQueue
@@ -1138,6 +1140,7 @@ class NativeQuicTransport internal constructor(
                 if (isOwnerCloseStarted()) {
                     return true
                 }
+                DirectDisplayFrameTrace.forSession(generation, sessionWireId)?.record("receive", frameId, accessUnit.size.toLong())
                 val accepted =
                     submit(
                         QuicTransportEvent.VideoAccessUnit(
@@ -1188,6 +1191,7 @@ class NativeQuicTransport internal constructor(
             if (isOwnerCloseStarted()) {
                 return true
             }
+            DirectDisplayFrameTrace.forSession(generation, sessionWireId)?.record("recovery", 0, reason.toLong())
             return submit(
                 QuicTransportEvent.VideoRecoveryRequired(
                     generation,
@@ -1235,6 +1239,10 @@ class NativeQuicTransport internal constructor(
                 }
                 if (isOwnerCloseStarted()) {
                     return true
+                }
+                DirectDisplayFrameTrace.forSession(generation, sessionWireId)?.let { trace ->
+                    trace.record("pcm", firstPcmSampleIndex, concealedPacketCount.toLong())
+                    if (recoveredPacketCount != 0) trace.record("audio_fec", firstPcmSampleIndex, recoveredPacketCount.toLong())
                 }
                 val accepted =
                     submit(

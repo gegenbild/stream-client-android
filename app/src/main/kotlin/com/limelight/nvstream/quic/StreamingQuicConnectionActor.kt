@@ -1,6 +1,7 @@
 package com.limelight.nvstream.quic
 
 import com.limelight.LimeLog
+import com.limelight.nvstream.quic.video.DirectDisplayFrameTrace
 import com.limelight.nvstream.jni.ProtocolV1Bridge
 import com.limelight.nvstream.quic.input.DirectDisplayInputCodec
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
@@ -2605,6 +2606,8 @@ internal class StreamingQuicConnectionActor
                             videoRecoveryReissueRequested = false
                             correlationId = null
                         } else {
+                            DirectDisplayFrameTrace.forSession(transport.generation, proposal.sessionWireId)
+                                ?.record("idr", request.highestCompleteVideoFrame)
                             encoded = null
                         }
                     } finally {

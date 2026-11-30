@@ -392,6 +392,10 @@ class DirectDisplayStreamActivity :
                 override val maximumAccessUnitBytes: Int =
                     decoderLimits.maximumAccessUnitBytes
 
+                override fun bindFrameTrace(generation: Long, wireId: Long) {
+                    createdDecoder.bindFrameTrace(filesDir, generation, wireId)
+                }
+
                 override fun configure(configuration: AcceptedVideoConfiguration): DirectDisplayVideoConfigureResult =
                     createdDecoder.configure(configuration)
 

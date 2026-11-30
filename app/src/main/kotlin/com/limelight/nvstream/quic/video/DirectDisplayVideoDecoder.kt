@@ -13,6 +13,7 @@ import android.view.Surface
 import androidx.annotation.RequiresApi
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
 import java.io.Closeable
+import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
@@ -51,6 +52,16 @@ class DirectDisplayVideoDecoder
         limits: DirectDisplayVideoDecoderLimits = DirectDisplayVideoDecoderLimits(),
     ) : Closeable {
         private val pipeline: DirectDisplayVideoPipeline
+        @Volatile private var frameTrace: DirectDisplayFrameTrace? = null
+        private var traceRetired = false
+
+        @Synchronized
+        internal fun bindFrameTrace(directory: File, generation: Long, wireId: Long) {
+            if (traceRetired) return
+            frameTrace?.close()
+            frameTrace = DirectDisplayFrameTrace.open(directory, generation, wireId)
+        }
+
 
         init {
             if (!DirectDisplayVideoPlatform.isSupported(Build.VERSION.SDK_INT)) {
@@ -68,7 +79,7 @@ class DirectDisplayVideoDecoder
                     limits,
                     callbackExecutor,
                     listener,
-                    AndroidMediaCodecVideoBackendFactory(surface),
+                    AndroidMediaCodecVideoBackendFactory(surface) { frameTrace },
                 )
         }
 
@@ -136,13 +147,15 @@ class DirectDisplayVideoDecoder
             frameId: Long,
             keyFrame: Boolean,
             codecConfigurationGeneration: Long,
-        ): DirectDisplayVideoSubmitResult =
-            pipeline.submitAccessUnit(
-                accessUnit,
-                frameId,
-                keyFrame,
-                codecConfigurationGeneration,
-            )
+        ): DirectDisplayVideoSubmitResult {
+            val result = pipeline.submitAccessUnit(accessUnit, frameId, keyFrame, codecConfigurationGeneration)
+            if (result == DirectDisplayVideoSubmitResult.ACCEPTED) {
+                frameTrace?.record("admit", frameId, if (keyFrame) 1 else 0)
+            } else {
+                frameTrace?.record("reject", frameId, result.ordinal.toLong())
+            }
+            return result
+        }
 
         /**
          * Request shutdown and wait up to the pipeline's bounded cleanup interval.
@@ -153,6 +166,11 @@ class DirectDisplayVideoDecoder
          * starting new codec work.
          */
         override fun close() {
+            synchronized(this) {
+                traceRetired = true
+                frameTrace?.close()
+                frameTrace = null
+            }
             pipeline.close()
         }
 
@@ -218,6 +236,7 @@ internal object DirectDisplayBoundedThreadShutdown {
  */
 private class AndroidMediaCodecVideoBackendFactory(
     private val surface: Surface,
+    private val frameTrace: () -> DirectDisplayFrameTrace?,
 ) : DirectDisplayVideoBackendFactory {
     override fun create(
         format: DirectDisplayVideoFormat,
@@ -238,6 +257,7 @@ private class AndroidMediaCodecVideoBackendFactory(
         return AndroidMediaCodecVideoBackend(
             surface,
             format,
+            frameTrace(),
             onFrameReleasedToSurface,
             onFrameRendered,
         )
@@ -268,6 +288,7 @@ private data class AndroidMediaCodecVideoCandidate(
 private class AndroidMediaCodecVideoBackend(
     private val surface: Surface,
     private val format: DirectDisplayVideoFormat,
+    private val frameTrace: DirectDisplayFrameTrace?,
     private val onFrameReleasedToSurface: (Long) -> Unit,
     private val onFrameRendered: (Long) -> Unit,
 ) : DirectDisplayVideoBackend {
@@ -357,6 +378,7 @@ private class AndroidMediaCodecVideoBackend(
                         )
                     }
                 if (completed) {
+                    frameTrace?.record("submit", frame.frameId)
                     break
                 }
             }
@@ -890,8 +912,8 @@ private class AndroidMediaCodecVideoBackend(
         callbackThread: HandlerThread,
     ) {
         activeCodec.setOnFrameRenderedListener(
-            { _, presentationTimeUs, _ ->
-                handleFrameRendered(presentationTimeUs)
+            { _, presentationTimeUs, nanoTime ->
+                handleFrameRendered(presentationTimeUs, nanoTime)
             },
             Handler(callbackThread.looper),
         )
@@ -944,7 +966,9 @@ private class AndroidMediaCodecVideoBackend(
         val frameId =
             DirectDisplayPresentationTime.frameIdFrom(presentationTimeUs)
                 ?: return
-        if (closed.get() || !firstSurfaceReleaseReported.compareAndSet(false, true)) {
+        if (closed.get()) return
+        frameTrace?.record("release", frameId)
+        if (!firstSurfaceReleaseReported.compareAndSet(false, true)) {
             return
         }
         try {
@@ -959,11 +983,13 @@ private class AndroidMediaCodecVideoBackend(
     /**
      * Decode one presentation timestamp and report actual rendering at most once upstream.
      */
-    private fun handleFrameRendered(presentationTimeUs: Long) {
+    private fun handleFrameRendered(presentationTimeUs: Long, nanoTime: Long) {
         val frameId =
             DirectDisplayPresentationTime.frameIdFrom(presentationTimeUs)
                 ?: return
-        if (closed.get() || !firstRenderReported.compareAndSet(false, true)) {
+        if (closed.get()) return
+        frameTrace?.record("render", frameId, time = nanoTime)
+        if (!firstRenderReported.compareAndSet(false, true)) {
             return
         }
         try {

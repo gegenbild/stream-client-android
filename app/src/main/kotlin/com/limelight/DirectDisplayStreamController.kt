@@ -218,6 +218,9 @@ internal interface DirectDisplayVideoConsumer {
      */
     val maximumAccessUnitBytes: Int
 
+    /** Identify the receive epoch for optional frame diagnostics before the codec starts. */
+    fun bindFrameTrace(generation: Long, wireId: Long) {}
+
     /**
      * Freeze the exact accepted Host Video configuration before SESSION_READY is sent.
      *
@@ -1492,6 +1495,7 @@ internal class DirectDisplayStreamController(
             }
         val videoResult =
             try {
+                videoConsumer.bindFrameTrace(reservation.generation, reservation.preparation.successor.sessionWireId)
                 videoConsumer.commitReplacement()
             } catch (failure: Throwable) {
                 if (failure is VirtualMachineError || failure is ThreadDeath) {
@@ -2411,6 +2415,7 @@ internal class DirectDisplayStreamController(
         val videoResult =
             if (audioStartSucceeded) {
                 try {
+                    videoConsumer.bindFrameTrace(configure.generation, configure.request.sessionWireId)
                     videoConsumer.configure(configure.video)
                 } catch (failure: Throwable) {
                     if (failure is VirtualMachineError || failure is ThreadDeath) {
