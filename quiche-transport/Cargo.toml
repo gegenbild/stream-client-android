@@ -1,0 +1,16 @@
+[package]
+name = "artemis-quiche-transport"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+boring = "5.2"
+quiche = { path = "../../../third_party/quiche/quiche", features = ["boringssl-boring-crate"] }
+rustix = { version = "1", features = ["event", "time"] }
+zeroize = "1"
+
+[workspace]

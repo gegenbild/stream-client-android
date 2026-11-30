@@ -1,0 +1,392 @@
+use super::{Bytes, Command, DATAGRAM, Events, OPEN, Send, Shared, Start};
+use boring::rand::rand_bytes;
+use boring::ssl::{SslAlert, SslContextBuilder, SslMethod, SslVerifyError, SslVerifyMode};
+use quiche::{Connection, ConnectionId};
+use rustix::event::{PollFd, PollFlags, poll};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::error::Error;
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::os::unix::net::UnixDatagram;
+use std::sync::{atomic::Ordering, mpsc::Receiver};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+const UDP_SIZE: usize = 1350;
+
+pub(super) fn routed_socket(peer: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(if peer.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })?;
+    socket.connect(peer)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+fn config(streaming: bool, alpn: &[u8], events: Events) -> Result<quiche::Config> {
+    let mut tls = SslContextBuilder::new(SslMethod::tls())?;
+    tls.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
+        let accepted = ssl
+            .peer_cert_chain()
+            .and_then(|chain| chain.get(0))
+            .and_then(|cert| cert.to_der().ok())
+            .is_some_and(|der| events.emit(1, 0, 0, 0, &der));
+        if accepted {
+            Ok(())
+        } else {
+            Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))
+        }
+    });
+    let mut c = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls)?;
+    c.set_application_protos(&[alpn])?;
+    c.set_max_idle_timeout(30_000);
+    c.set_max_send_udp_payload_size(UDP_SIZE);
+    c.set_max_recv_udp_payload_size(UDP_SIZE);
+    c.set_initial_max_data(1024 * 1024);
+    c.set_initial_max_stream_data_bidi_local(256 * 1024);
+    // Both protocols permit only client-initiated streams.
+    c.set_initial_max_streams_uni(0);
+    c.set_initial_max_streams_bidi(0);
+    c.set_active_connection_id_limit(4);
+    if streaming {
+        c.enable_dgram(true, 256, 64);
+        c.enable_early_data();
+    }
+    Ok(c)
+}
+
+struct App {
+    events: Events,
+    connected: bool,
+    limit: usize,
+    offset: u64,
+    ticket: Bytes,
+    writes: VecDeque<Send>,
+    closing_streams: BTreeSet<u64>,
+}
+
+impl App {
+    fn receive(&mut self, c: &mut Connection, alpn: &[u8], streaming: bool) -> Result<()> {
+        if !self.connected {
+            if !c.is_established() {
+                return Ok(());
+            }
+            if c.application_proto() != alpn {
+                return Err("unexpected ALPN".into());
+            }
+            let mut key = Zeroizing::new([0; 32]);
+            c.as_mut().export_keying_material(
+                &mut key[..],
+                "EXPORTER-Sunshine-Client-Auth-v1",
+                None,
+            )?;
+            if !self.events.emit(2, 0, c.is_resumed() as u64, 0, &key[..]) {
+                return Err("handshake callback failed".into());
+            }
+            self.connected = true;
+        }
+        if streaming {
+            if let Some(ticket) = c.session()
+                && ticket != &self.ticket[..]
+            {
+                if !self.events.emit(3, 0, 0, 0, ticket) {
+                    return Err("ticket callback failed".into());
+                }
+                self.ticket = Zeroizing::new(ticket.to_vec());
+            }
+            let limit = c.dgram_max_writable_len().unwrap_or(0);
+            if limit != self.limit {
+                self.limit = limit;
+                self.events.emit(6, 0, limit as u64, 0, &[]);
+            }
+        }
+        let mut buf = [0; 16384];
+        for stream in c.readable().collect::<Vec<_>>() {
+            if stream != 0 {
+                return Err("unrequested peer stream".into());
+            }
+            loop {
+                let r = match c.stream_recv_with_info(0, &mut buf) {
+                    Ok(v) => v,
+                    Err(quiche::Error::Done) => break,
+                    Err(e) => return Err(e.into()),
+                };
+                // TLS servers cannot send early application data.
+                if r.data == Some(quiche::StreamProtection::ZeroRtt)
+                    || r.fin == Some(quiche::StreamProtection::ZeroRtt)
+                {
+                    return Err("unexpected early stream response".into());
+                }
+                if !self
+                    .events
+                    .emit(4, 0, self.offset, u32::from(r.fin.is_some()), &buf[..r.len])
+                {
+                    return Err("stream callback failed".into());
+                }
+                self.offset += r.len as u64;
+                if r.fin.is_some() {
+                    break;
+                }
+            }
+        }
+        while let Ok(data) = c.dgram_recv_buf() {
+            if !self.events.emit(5, 0, 0, 0, &data) {
+                return Err("DATAGRAM callback failed".into());
+            }
+        }
+        self.closing_streams.retain(|&stream| {
+            if c.stream_closed(stream) {
+                self.events.emit(8, stream, 0, 0, &[]);
+                false
+            } else {
+                true
+            }
+        });
+        Ok(())
+    }
+
+    fn send(&mut self, c: &mut Connection) -> Result<()> {
+        // Preserve ordering per reliable lane. A flow-controlled lane must not
+        // prevent FIN/control or real-time input from another lane.
+        let mut blocked = BTreeSet::new();
+        for _ in 0..self.writes.len() {
+            let mut w = self.writes.pop_front().unwrap();
+            if w.stream == DATAGRAM {
+                match c.dgram_send(&w.bytes) {
+                    Ok(()) => w.complete(false),
+                    Err(quiche::Error::Done | quiche::Error::BufferTooShort) => w.complete(true),
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                if !blocked.contains(&w.stream) {
+                    match c.stream_send(w.stream, &w.bytes[w.offset..], w.fin) {
+                        Ok(n) => {
+                            w.offset += n;
+                            if w.stream != 0 {
+                                c.stream_priority(w.stream, 0, false)?;
+                            }
+                            if w.offset == w.bytes.len() {
+                                if w.fin {
+                                    self.closing_streams.insert(w.stream);
+                                }
+                                w.complete(false);
+                                continue;
+                            }
+                        }
+                        Err(quiche::Error::Done) => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                    blocked.insert(w.stream);
+                }
+                self.writes.push_back(w);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn drive(
+    start: Start,
+    rx: &Receiver<Command>,
+    wake: UnixDatagram,
+    shared: &Shared,
+    events: Events,
+) -> Result<(u64, u32)> {
+    let alpn: &[u8] = if start.streaming {
+        b"sunshine-stream/1"
+    } else {
+        b"sunshine-pair/1"
+    };
+    let mut cfg = config(start.streaming, alpn, events)?;
+    let (remote, udp) = (start.host.as_str(), start.port)
+        .to_socket_addrs()?
+        .find_map(|peer| routed_socket(peer).ok().map(|s| (peer, s)))
+        .ok_or("no UDP route")?;
+    let mut local = udp.local_addr()?;
+    let mut sockets = BTreeMap::from([(local, udp)]);
+    *shared.route.lock().unwrap() = Some((local, remote));
+    let mut cid = [0u8; 16];
+    rand_bytes(&mut cid)?;
+    let server_name = start
+        .host
+        .parse::<IpAddr>()
+        .is_err()
+        .then_some(start.host.as_str());
+    let mut c = quiche::connect(
+        server_name,
+        &ConnectionId::from_ref(&cid),
+        local,
+        remote,
+        &mut cfg,
+    )?;
+    if !start.session.is_empty() {
+        c.set_session(&start.session)?;
+    }
+    let mut app = App {
+        events,
+        connected: false,
+        limit: 0,
+        offset: 0,
+        ticket: Zeroizing::new(Vec::new()),
+        writes: VecDeque::new(),
+        closing_streams: BTreeSet::new(),
+    };
+    if !start.early.is_empty() {
+        app.writes.push_back(Send {
+            stream: 0,
+            bytes: start.early,
+            fin: false,
+            token: 0,
+            offset: 0,
+            events,
+        });
+    }
+    let started = Instant::now();
+    let mut last_send = started;
+    let mut buf = [0u8; 65535];
+    let mut outgoing: Option<(usize, quiche::SendInfo)> = None;
+    let mut wire = [0u8; UDP_SIZE];
+    loop {
+        if !app.connected && started.elapsed() > Duration::from_secs(10) {
+            return Err("handshake timed out".into());
+        }
+        let close = shared.close_code.load(Ordering::Acquire);
+        if close != OPEN && c.local_error().is_none() {
+            let _ = c.close(true, close, b"");
+        }
+        let mut ping = [0; 128];
+        while wake.recv(&mut ping).is_ok() {}
+        for cmd in rx.try_iter() {
+            match cmd {
+                Command::Send(send) => app.writes.push_back(send),
+                Command::FollowRoute if c.is_established() => {
+                    if let Ok(sock) = routed_socket(remote) {
+                        let next = sock.local_addr()?;
+                        if next.ip() != local.ip() && c.migrate_source(next).is_ok() {
+                            // Retain both source sockets during validation.
+                            sockets.retain(|addr, _| *addr == local);
+                            sockets.insert(next, sock);
+                            local = next;
+                            *shared.route.lock().unwrap() = Some((local, remote));
+                        }
+                    }
+                }
+                Command::FollowRoute => (),
+            }
+        }
+        for (&addr, sock) in &sockets {
+            for _ in 0..128 {
+                match sock.recv(&mut buf) {
+                    Ok(n) => {
+                        let _ = c.recv(
+                            &mut buf[..n],
+                            quiche::RecvInfo {
+                                from: remote,
+                                to: addr,
+                            },
+                        );
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        if !c.is_closed() && !c.is_draining() && close == OPEN {
+            app.receive(&mut c, alpn, start.streaming)?;
+            if app.connected || c.is_in_early_data() {
+                app.send(&mut c)?;
+            }
+            while c.scids_left() > 0 && app.connected {
+                let mut id = [0; 16];
+                let mut token = [0; 16];
+                rand_bytes(&mut id)?;
+                rand_bytes(&mut token)?;
+                c.new_scid(
+                    &ConnectionId::from_ref(&id),
+                    u128::from_be_bytes(token),
+                    false,
+                )?;
+            }
+            if last_send.elapsed() >= KEEP_ALIVE {
+                let _ = c.send_ack_eliciting();
+                last_send = Instant::now();
+            }
+        }
+        let mut blocked_write = None;
+        for _ in 0..128 {
+            if outgoing.is_none() {
+                match c.send(&mut wire) {
+                    Ok(sent) => outgoing = Some(sent),
+                    Err(quiche::Error::Done) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let (len, info) = outgoing.as_ref().unwrap();
+            if info.at > Instant::now() {
+                break;
+            }
+            let sock = sockets
+                .get(&info.from)
+                .ok_or("unknown QUIC source address")?;
+            match sock.send(&wire[..*len]) {
+                Ok(n) if n == *len => {
+                    outgoing = None;
+                    last_send = Instant::now();
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    blocked_write = Some(info.from);
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                _ => return Err("UDP send failed".into()),
+            }
+        }
+        if let Some(e) = c.peer_error() {
+            return Ok((e.error_code, 8));
+        }
+        if c.is_closed() || c.is_draining() {
+            return Ok(if close != OPEN { (close, 0) } else { (0, 16) });
+        }
+        if close != OPEN && outgoing.is_none() {
+            return Ok((close, 0));
+        }
+        let now = Instant::now();
+        let mut wait = c
+            .timeout()
+            .unwrap_or(KEEP_ALIVE)
+            .min(KEEP_ALIVE.saturating_sub(last_send.elapsed()));
+        if let Some((_, info)) = &outgoing
+            && blocked_write.is_none()
+        {
+            wait = wait.min(info.at.saturating_duration_since(now));
+        }
+        if !app.connected {
+            wait = wait.min(Duration::from_secs(10).saturating_sub(started.elapsed()));
+        }
+        let mut fds = Vec::with_capacity(sockets.len() + 1);
+        for (addr, sock) in &sockets {
+            fds.push(PollFd::new(
+                sock,
+                if Some(*addr) == blocked_write {
+                    PollFlags::IN | PollFlags::OUT
+                } else {
+                    PollFlags::IN
+                },
+            ));
+        }
+        fds.push(PollFd::new(&wake, PollFlags::IN));
+        match poll(&mut fds, Some(&wait.try_into()?)) {
+            Ok(_) => (),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+        if c.timeout().is_some_and(|t| t.is_zero()) {
+            c.on_timeout();
+        }
+    }
+}
