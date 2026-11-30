@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -40,6 +41,14 @@ class ProductManifestBoundaryTest {
 
         assertEquals(emptySet<String>(), declaredComponents.intersect(LEGACY_COMPONENTS))
         assertTrue(declaredComponents.containsAll(REQUIRED_PRODUCT_COMPONENTS))
+    }
+
+    @Test
+    fun classicStreamImplementationsAreAbsentFromTheApp() {
+        val loader = requireNotNull(javaClass.classLoader)
+        for (name in listOf("com.limelight.Game", "com.limelight.nvstream.http.NvHTTP", "com.limelight.nvstream.jni.MoonBridge")) {
+            assertThrows(ClassNotFoundException::class.java) { Class.forName(name, false, loader) }
+        }
     }
 
     /** The optional key filter is discoverable only through Android's signature bind permission. */
@@ -102,8 +111,8 @@ class ProductManifestBoundaryTest {
                 "com.limelight.discovery.DiscoveryService",
                 "com.limelight.computers.ComputerManagerService",
                 "com.limelight.binding.input.driver.UsbDriverService",
-                HelpActivity::class.java.name,
-                DebugInfoActivity::class.java.name,
+                "com.limelight.HelpActivity",
+                "com.limelight.DebugInfoActivity",
                 "androidx.core.content.FileProvider",
             )
 

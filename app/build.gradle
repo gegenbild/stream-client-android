@@ -15,8 +15,6 @@ android {
         versionName "20.2.8"
         versionCode = 59
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField "boolean", "ROOT_BUILD", "false"
-        buildConfigField "boolean", "QUIC_TRANSPORT", "true"
 
         ndk {
             abiFilters "arm64-v8a"
@@ -24,14 +22,9 @@ android {
 
         externalNativeBuild {
             ndkBuild {
-                arguments "PRODUCT_FLAVOR=nonRoot", "ARTEMIS_QUIC=1"
-                targets "moonlight-core", "artemis-quic"
+                targets "artemis-quic"
             }
         }
-
-        resValue "string",
-                "obtainium_app_url",
-                "https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22com.limelight.noir%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2FClassicOldSong%2Fmoonlight-android%22%2C%22author%22%3A%22ClassicOldSong%22%2C%22name%22%3A%22Artemis%22%2C%22additionalSettings%22%3A%22%7B%5C%22apkFilterRegEx%5C%22%3A%5C%22arm64-v8a%5C%22%2C%5C%22matchGroutToUse%5C%22%3A%5C%22%241%5C%22%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v(.%2B)%5C%22%7D%22%7D"
 
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
         ndk.debugSymbolLevel = 'FULL'
@@ -40,8 +33,7 @@ android {
     buildFeatures {
         buildConfig = true
         viewBinding = true
-        // AGP 9 disables custom resource values by default. Re-enable them for
-        // the build-type app label and the single-product Obtainium URL.
+        // Generate the application label for both build types.
         resValues = true
     }
 
@@ -68,14 +60,6 @@ android {
             // weird crashes due to missing drawable resources
             // when this split is enabled.
             enableSplit = false
-        }
-    }
-
-    packaging {
-        // Older incremental ndk-build outputs can still contain the retired shared library.
-        jniLibs.excludes.add("**/libmsquic.so")
-        resources {
-            pickFirsts.add('META-INF/versions/9/OSGI-INF/MANIFEST.MF')
         }
     }
 
@@ -143,15 +127,7 @@ android {
 dependencies {
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
 
-    implementation 'org.bouncycastle:bcprov-jdk18on:1.81'
-    implementation 'org.bouncycastle:bcpkix-jdk18on:1.81'
-    implementation 'org.jcodec:jcodec:0.2.5'
-    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
-    implementation 'org.jmdns:jmdns:3.6.2'
-    implementation 'com.github.cgutman:ShieldControllerExtensions:1.0.1'
-    implementation 'com.google.code.gson:gson:2.13.1'
     implementation 'androidx.annotation:annotation:1.9.1'
-    implementation 'androidx.cardview:cardview:1.0.0'
     implementation 'androidx.appcompat:appcompat:1.7.1'
     implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.11.0'
     implementation 'androidx.lifecycle:lifecycle-viewmodel:2.11.0'
@@ -160,17 +136,11 @@ dependencies {
     implementation 'com.google.android.material:material:1.13.0'
     implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
     implementation 'com.google.zxing:core:3.5.4'
-    implementation 'com.github.ByteHamster:SearchPreference:v2.5.1'
-    implementation 'com.github.PhilJay:MPAndroidChart:v3.1.0'
-    implementation 'com.google.ai.edge.litert:litert:1.4.0'
-    implementation 'com.google.ai.edge.litert:litert-gpu:1.4.0'
-    implementation 'org.opencv:opencv:4.12.0'
 
     // Unit test dependencies
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'androidx.test:core:1.7.0'
     testImplementation 'org.robolectric:robolectric:4.16'
-    testImplementation 'org.mockito:mockito-core:5.19.0'
 
     // Physical-device tests for Android Keystore-backed client credentials
     androidTestImplementation 'androidx.test:runner:1.7.0'

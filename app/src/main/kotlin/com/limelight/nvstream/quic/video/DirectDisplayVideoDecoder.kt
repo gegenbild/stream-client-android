@@ -55,9 +55,7 @@ internal const val DIRECT_DISPLAY_CALLBACK_THREAD_NAME =
 /**
  * Instance-owned asynchronous AVC/HEVC decoder for one direct-display Surface.
  *
- * <p>This component consumes complete Annex-B access units directly; it does not start an
- * application, construct a legacy GameStream session, or depend on legacy launch state. Codec
- * work is confined to a dedicated worker, while submission performs only bounded queue work.
+ * <p>Submission queues complete Annex-B access units. A dedicated worker owns the codec.
  *
  * <p>Android 6.0 (API 23) or newer is required because older MediaCodec releases cannot
  * distinguish an output buffer queued to a Surface from a frame actually rendered by it.

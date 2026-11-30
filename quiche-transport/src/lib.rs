@@ -117,6 +117,22 @@ struct Start {
     early: Bytes,
 }
 
+/// The caller provides a readable input slice and 32 writable output bytes.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn aq_sha256(input: *const u8, len: usize, output: *mut u8) -> bool {
+    if output.is_null() || (input.is_null() && len != 0) || len > isize::MAX as usize {
+        return false;
+    }
+    let bytes = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(input, len) }
+    };
+    let digest = boring::sha::sha256(bytes);
+    unsafe { ptr::copy_nonoverlapping(digest.as_ptr(), output, digest.len()) };
+    true
+}
+
 unsafe fn copied(p: *const u8, n: usize, limit: usize) -> Option<Bytes> {
     if n > limit || (n != 0 && p.is_null()) {
         return None;
@@ -192,6 +208,9 @@ pub unsafe extern "C" fn aq_start(
     let Some(early) = (unsafe { copied(early, early_len, MAX_CONTROL) }) else {
         return false;
     };
+    if !early.is_empty() && stream_wire::hello::decode_early_hello(&early).is_err() {
+        return false;
+    }
     let start = Start {
         host: host.to_owned(),
         port,

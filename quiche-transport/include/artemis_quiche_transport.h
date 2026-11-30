@@ -9,6 +9,9 @@
 extern "C" {
 #endif
 
+/* Hash the exact admission bytes signed by the client proof. */
+bool aq_sha256(const uint8_t *input, size_t len, uint8_t output[32]);
+
 typedef struct AqClient AqClient;
 enum AqEvent {
     AQ_CERTIFICATE = 1,    /* leaf DER, return true only for the accepted SPKI */

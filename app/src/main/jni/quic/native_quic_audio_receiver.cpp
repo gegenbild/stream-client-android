@@ -12,50 +12,13 @@
 
 namespace artemis::quic {
 
-namespace {
-
-/** @brief Complete header bytes preceding an Audio coding shard. */
-constexpr std::size_t AUDIO_HEADER_BYTES =
-    MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
-    MOONLIGHT_PROTOCOL_V1_AUDIO_SHARD_HEADER_SIZE;
-
-/** @brief Every channel bit required by the fixed full Audio profile. */
-constexpr std::uint8_t AUDIO_CHANNELS =
-    MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_DATA |
-    MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_PARITY;
-
-/**
- * @brief Test every invariant needed by the fixed Audio receiver.
- *
- * @param config Candidate immutable receiver configuration.
- * @return Whether common parsing and bounded allocation are safe.
- */
-bool config_is_valid(const audio_receiver_config_t &config) noexcept {
-  const auto &context = config.context;
-  if (context.session_wire_id == 0 ||
-      context.complete_datagram_limit <
-          AUDIO_HEADER_BYTES + MOONLIGHT_PROTOCOL_V1_CODING_SHARD_MIN ||
-      context.maximum_packet_bytes == 0 ||
-      context.maximum_packet_bytes > MOONLIGHT_PROTOCOL_V1_AUDIO_PACKET_MAX ||
-      context.enabled_channels != AUDIO_CHANNELS) {
-    return false;
-  }
-
-  const std::size_t coding_capacity =
-      (static_cast<std::size_t>(context.complete_datagram_limit) -
-       AUDIO_HEADER_BYTES) /
-      16U * 16U;
-  return coding_capacity >= MOONLIGHT_PROTOCOL_V1_CODING_SHARD_MIN &&
-         context.maximum_packet_bytes <= coding_capacity - 2U;
-}
-
-} // namespace
-
 audio_receiver_t::audio_receiver_t(audio_receiver_config_t config,
                                    pcm_callback_t callback,
                                    OpusMSDecoder *decoder) noexcept
-    : config_{config}, callback_{std::move(callback)}, decoder_{decoder},
-      receiver_{stream_wire_audio_new(config.context.maximum_packet_bytes)} {}
+    : callback_{std::move(callback)}, decoder_{decoder},
+      receiver_{stream_wire_audio_new(config.context.session_wire_id,
+                                      config.context.complete_datagram_limit,
+                                      config.context.maximum_packet_bytes)} {}
 
 audio_receiver_t::~audio_receiver_t() noexcept {
   stream_wire_audio_free(receiver_);
@@ -69,7 +32,9 @@ audio_receiver_t::~audio_receiver_t() noexcept {
 std::unique_ptr<audio_receiver_t>
 audio_receiver_t::create(audio_receiver_config_t config,
                          pcm_callback_t callback) noexcept {
-  if (!config_is_valid(config) || !callback) {
+  if (!callback || config.context.enabled_channels !=
+                       (MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_DATA |
+                        MOONLIGHT_PROTOCOL_V1_MEDIA_CHANNEL_AUDIO_PARITY)) {
     return nullptr;
   }
 
@@ -150,47 +115,10 @@ audio_receiver_t::finish(StreamWireAudioOutcome out) noexcept {
 }
 audio_receive_result_t
 audio_receiver_t::consume(std::span<const std::uint8_t> payload) noexcept {
-  if (payload.empty()) {
-    return {
-        .status = audio_receive_status_e::protocol_failure,
-    };
-  }
-
-  MoonlightProtocolV1AudioDatagramView view{};
-  const MoonlightProtocolResult parse_result =
-      MoonlightProtocolV1ParseAudioDatagram(&config_.context, payload.data(),
-                                            payload.size(), &view);
-  switch (MoonlightProtocolV1ClassifyReceivedDatagramResult(parse_result)) {
-  case MOONLIGHT_PROTOCOL_V1_DATAGRAM_DISPOSITION_ACCEPT:
-    break;
-  case MOONLIGHT_PROTOCOL_V1_DATAGRAM_DISPOSITION_DROP_STALE:
-    return {
-        .status = audio_receive_status_e::dropped,
-    };
-  case MOONLIGHT_PROTOCOL_V1_DATAGRAM_DISPOSITION_PROTOCOL_VIOLATION:
-    return {
-        .status = audio_receive_status_e::protocol_failure,
-    };
-  // Correct local pointers and the validated immutable context cannot produce
-  // a local parser API error.
-  // GCOVR_EXCL_START
-  case MOONLIGHT_PROTOCOL_V1_DATAGRAM_DISPOSITION_LOCAL_ERROR:
-  default:
-    return {
-        .status = audio_receive_status_e::resource_failure,
-    };
-    // GCOVR_EXCL_STOP
-  }
   if (in_playout_)
     return {.status = audio_receive_status_e::resource_failure};
-  const StreamWireAudioShard shard{.sample = view.shard.first_pcm_sample_index,
-                                   .sequence = view.datagram.sequence,
-                                   .block = view.shard.fec_block_id,
-                                   .row = view.shard.shard_index,
-                                   .size = view.shard.coding_shard_bytes};
   in_playout_ = true;
-  return finish(stream_wire_audio_push(receiver_, &shard, view.coding_shard,
-                                       view.coding_shard_size, playout, this));
+  return finish(stream_wire_audio_push(receiver_, payload.data(), payload.size(), playout, this));
 }
 
 audio_receive_result_t audio_receiver_t::expire_through(

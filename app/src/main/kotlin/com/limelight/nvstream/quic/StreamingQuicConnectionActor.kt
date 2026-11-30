@@ -4019,7 +4019,7 @@ internal class StreamingQuicConnectionActor
          * Classify the first complete response envelope for one Early Hello attempt.
          *
          * <p>TLS resumption does not prove that the server accepted Early Data. A proof-first prefix
-         * means MsQuic retransmitted the Early Hello under 1-RTT protection; a Hello-first prefix is
+         * means quiche delivered the Early Hello under 1-RTT protection. A Hello-first prefix is
          * accepted only for a resumed transport and represents actual server consumption of the
          * Early Hello. The actor never retransmits CLIENT_HELLO itself.
          *

@@ -1,2 +1,3 @@
-# Discover the instance-owned QUIC module as well as the legacy native modules.
-include $(call all-subdir-makefiles)
+ARTEMIS_JNI := $(call my-dir)
+include $(ARTEMIS_JNI)/opus/Android.mk
+include $(ARTEMIS_JNI)/quic/Android.mk

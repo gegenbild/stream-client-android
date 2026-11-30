@@ -5,9 +5,6 @@ import android.content.SharedPreferences
 import androidx.preference.PreferenceManager
 import androidx.test.core.app.ApplicationProvider
 import com.limelight.R
-import com.limelight.profiles.ProfilesManager
-import com.limelight.profiles.SettingsProfile
-import java.util.UUID
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -36,14 +33,11 @@ class DirectDisplayPreferenceStoreTest {
         application = ApplicationProvider.getApplicationContext()
         preferences = PreferenceManager.getDefaultSharedPreferences(application)
         assertTrue(preferences.edit().clear().commit())
-        ProfilesManager.getInstance().setActive(null)
         store = DirectDisplayPreferenceStore.from(application)
     }
 
-    /** Leave no active legacy profile for tests outside this class. */
     @After
     fun tearDown() {
-        ProfilesManager.getInstance().setActive(null)
         preferences.edit().clear().commit()
     }
 
@@ -369,46 +363,6 @@ class DirectDisplayPreferenceStoreTest {
             20_000,
             store.updateRecommendedBitrate(fps = "invalid"),
         )
-    }
-
-    /** An active legacy profile cannot shadow the base settings used by Direct Display. */
-    @Test
-    fun activeLegacyProfileCannotOverrideDirectDisplaySettings() {
-        preferences
-            .edit()
-            .putString(DirectDisplayPreferenceStore.RESOLUTION_KEY, "1280x720")
-            .putString(DirectDisplayPreferenceStore.FPS_KEY, "60")
-            .putInt(DirectDisplayPreferenceStore.BITRATE_KBPS_KEY, 10_500)
-            .putBoolean(DirectDisplayPreferenceStore.AUDIO_FX_KEY, false)
-            .commit()
-        val profile =
-            SettingsProfile(
-                UUID.randomUUID(),
-                "Legacy overlay",
-                1L,
-                1L,
-                mapOf(
-                    DirectDisplayPreferenceStore.RESOLUTION_KEY to "1920x1080",
-                    DirectDisplayPreferenceStore.FPS_KEY to "120",
-                    DirectDisplayPreferenceStore.BITRATE_KBPS_KEY to 30_000,
-                    DirectDisplayPreferenceStore.AUDIO_FX_KEY to true,
-                ),
-            )
-        val profiles = ProfilesManager.getInstance()
-        profiles.add(profile)
-        profiles.setActive(profile.uuid)
-        try {
-            val settings = store.read()
-
-            assertEquals(1280, settings.width)
-            assertEquals(720, settings.height)
-            assertEquals(60L, settings.frameRateNumerator)
-            assertEquals(10_500, settings.bitrateKbps)
-            assertFalse(settings.enableAudioFx)
-        } finally {
-            profiles.setActive(null)
-            profiles.delete(profile.uuid)
-        }
     }
 
     /** The typed store owns the exact keys declared by the minimal settings UI. */

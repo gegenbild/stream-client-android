@@ -155,7 +155,7 @@ public:
 
 private:
   explicit video_reassembler_t(video_reassembler_config_t config) noexcept;
-  video_reassembler_config_t config_;
+  std::uint32_t generation_;
   StreamWireVideoReceiver *receiver_{};
 };
 } // namespace artemis::quic

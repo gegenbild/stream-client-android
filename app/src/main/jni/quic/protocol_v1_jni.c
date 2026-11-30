@@ -6,7 +6,7 @@
 #include <moonlight/protocol/pairing.h>
 #include <moonlight/protocol/session.h>
 #include <moonlight/protocol/wire.h>
-#include "artemis_gamestream_sha.h"
+#include "artemis_quiche_transport.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -2332,7 +2332,7 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeAssembleProofFirstAdmissi
     goto cleanup;
   }
 
-  if (!artemis_gamestream_sha256(admission_request, admission_request_size, admission_hash) ||
+  if (!aq_sha256(admission_request, admission_request_size, admission_hash) ||
       !constant_time_equal(admission_hash, proof_admission_hash,
                            sizeof(admission_hash))) {
     throw_illegal_argument(

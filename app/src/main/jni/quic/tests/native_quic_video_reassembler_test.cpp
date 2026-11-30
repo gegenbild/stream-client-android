@@ -1136,8 +1136,8 @@ int test_frame_scoped_shard_size() {
       .context = wide,
       .codec_configuration_generation = 7,
   });
-  auto exact = make_receiver(wide);
-  if (!dynamic || !exact)
+  auto narrow = make_receiver();
+  if (!dynamic || !narrow)
     return __LINE__;
   const auto bytes = codec_bytes(12, 1, true);
   const auto both = MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_KEY_FRAME |
@@ -1149,7 +1149,7 @@ int test_frame_scoped_shard_size() {
           video_reassembly_status_e::access_unit_ready ||
       dynamic->consume(small).status !=
           video_reassembly_status_e::access_unit_ready ||
-      exact->consume(small).status !=
+      narrow->consume(first).status !=
           video_reassembly_status_e::protocol_failure)
     return __LINE__;
   // A second size inside a frame cannot splice bytes into the AU.

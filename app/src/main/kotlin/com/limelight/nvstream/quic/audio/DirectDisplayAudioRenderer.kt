@@ -19,8 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Instance-owned low-latency AudioTrack sink for one direct-display session.
  *
  * <p>The renderer accepts only 48 kHz stereo PCM16 blocks described by
- * [DirectDisplayAudioProfile]. It does not query MoonBridge or any process-global pending-audio
- * duration. One worker owns AudioTrack creation, blocking writes, discontinuity recovery, and
+ * [DirectDisplayAudioProfile]. One worker owns AudioTrack creation, blocking writes, discontinuity recovery, and
  * release, so an Activity or controller can inject this object as a session-scoped
  * [DirectDisplayAudioSink].
  *

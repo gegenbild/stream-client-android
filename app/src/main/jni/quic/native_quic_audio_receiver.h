@@ -165,7 +165,6 @@ private:
                               const StreamWireAudioPacket *packets,
                               std::uint8_t recovered) noexcept;
   audio_receive_result_t finish(StreamWireAudioOutcome outcome) noexcept;
-  audio_receiver_config_t config_;
   pcm_callback_t callback_;
   OpusMSDecoder *decoder_;
   StreamWireAudioReceiver *receiver_;

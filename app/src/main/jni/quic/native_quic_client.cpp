@@ -470,47 +470,6 @@ bool valid_host_text(std::string_view host) noexcept {
 }
 
 /**
- * @brief Validate the sole exact pre-start Streaming Early Hello shape.
- *
- * @param bytes Candidate Control preface plus one complete CLIENT_HELLO.
- * @return Whether shared codecs accept the exact bounded canonical sequence.
- */
-bool valid_early_hello(std::span<const std::uint8_t> bytes) noexcept {
-  if (bytes.size() < MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE +
-                         MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE ||
-      bytes.size() > MOONLIGHT_PROTOCOL_V1_EARLY_HELLO_SIZE_MAX) {
-    return false;
-  }
-  MoonlightProtocolV1LanePreface preface{};
-  if (MoonlightProtocolV1DecodeLanePreface(
-          bytes.data(), MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE,
-          &preface) != MOONLIGHT_PROTOCOL_RESULT_OK ||
-      preface.kind != MOONLIGHT_PROTOCOL_V1_LANE_CONTROL ||
-      preface.session_wire_id != 0) {
-    return false;
-  }
-  const std::size_t envelope_offset = MOONLIGHT_PROTOCOL_V1_LANE_PREFACE_SIZE;
-  MoonlightProtocolV1MessageEnvelope envelope{};
-  if (MoonlightProtocolV1DecodeMessageEnvelope(
-          bytes.data() + envelope_offset,
-          MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-          MOONLIGHT_PROTOCOL_V1_CONTROL_PAYLOAD_MAX,
-          &envelope) != MOONLIGHT_PROTOCOL_RESULT_OK ||
-      envelope.message_type != MOONLIGHT_PROTOCOL_V1_MESSAGE_CLIENT_HELLO ||
-      envelope.flags != 0 || envelope.status != MOONLIGHT_PROTOCOL_V1_STATUS_OK ||
-      envelope.correlation_id != 2 ||
-      envelope.payload_length != bytes.size() - envelope_offset -
-                                     MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE) {
-    return false;
-  }
-  MoonlightProtocolV1ClientHelloRequest hello{};
-  return MoonlightProtocolV1DecodeClientHelloRequest(
-             bytes.data() + envelope_offset +
-                 MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE,
-             envelope.payload_length, &hello) == MOONLIGHT_PROTOCOL_RESULT_OK;
-}
-
-/**
  * @brief One instance-owned native quiche client.
  */
 class native_connection_t
@@ -580,8 +539,7 @@ public:
         port == 0 ||
         (profile != PROFILE_STREAMING && profile != PROFILE_PAIRING) ||
         (early && (profile != PROFILE_STREAMING || early->ticket.empty() ||
-                   early->ticket.size() > MAX_RESUMPTION_TICKET_BYTES ||
-                   !valid_early_hello(early->hello))))
+                   early->ticket.size() > MAX_RESUMPTION_TICKET_BYTES)))
       return false;
     transport_ = aq_new(this, worker_event);
     if (!transport_)
@@ -1668,11 +1626,8 @@ private:
 
   void
   handle_datagram_received(std::span<const std::uint8_t> payload) noexcept {
-    MoonlightProtocolV1DatagramHeader header{};
-    if (MoonlightProtocolV1DecodeDatagramHeader(
-            payload.data(), payload.size(),
-            MOONLIGHT_PROTOCOL_DIRECTION_HOST_TO_CLIENT,
-            &header) != MOONLIGHT_PROTOCOL_RESULT_OK) {
+    StreamWireDatagramHeader header{};
+    if (!stream_wire_media_header(payload.data(), payload.size(), &header)) {
       begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
       return;
     }
@@ -2273,7 +2228,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeStart(
     env->GetByteArrayRegion(
         early_hello, 0, hello_size,
         reinterpret_cast<jbyte *>(early_admission->hello.data()));
-    if (env->ExceptionCheck() || !valid_early_hello(early_admission->hello)) {
+    if (env->ExceptionCheck()) {
       return JNI_FALSE;
     }
   }

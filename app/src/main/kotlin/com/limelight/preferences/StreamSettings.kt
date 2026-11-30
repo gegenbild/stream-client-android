@@ -1,5 +1,6 @@
 package com.limelight.preferences
 
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import androidx.appcompat.app.AppCompatActivity
@@ -9,7 +10,6 @@ import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.SeekBarPreference as AndroidXSeekBarPreference
 import com.limelight.R
 import com.limelight.databinding.ActivityStreamSettingsBinding
-import com.limelight.utils.UiHelper
 
 /**
  * Hosts the four settings consumed by a Direct Display stream.
@@ -101,7 +101,13 @@ class StreamSettings : AppCompatActivity() {
             savedInstanceState: Bundle?,
         ) {
             super.onViewCreated(view, savedInstanceState)
-            UiHelper.applyStatusBarPadding(view)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                view.setOnApplyWindowInsetsListener { v, insets ->
+                    v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, insets.tappableElementInsets.bottom)
+                    insets
+                }
+                view.requestApplyInsets()
+            }
         }
 
         /**
