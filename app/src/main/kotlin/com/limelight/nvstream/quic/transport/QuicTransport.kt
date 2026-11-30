@@ -263,29 +263,34 @@ class QuicEarlyAdmissionAttempt internal constructor(
     }
 }
 
+/** The native reassembler consumes opaque access units for either negotiated codec. */
+typealias VideoReceiveConfig = H264VideoReceiveConfig
+
 /**
  * Immutable initial-profile H.264 DATAGRAM receive configuration.
  *
  * <p>The values are the exact Client-selected SESSION_READY limits and the exact identifiers from
- * its successful START_SESSION proposal. The initial profile accepts Video data shards only:
- * parity and reference-recovery channels are intentionally unavailable.
+ * its successful START_SESSION proposal. Frame-scoped sizes and parity require negotiated capabilities.
  *
  * @property sessionWireId Exact nonzero unsigned Stream Session wire identifier.
  * @property mediaEpoch Exact nonzero unsigned active Media Epoch.
  * @property completeDatagram Exact maximum complete QUIC DATAGRAM payload.
  * @property videoShard Exact aligned Video coding-shard size.
- * @property codecConfigurationGeneration Exact nonzero unsigned H.264 configuration generation.
+ * @property codecConfigurationGeneration Exact nonzero unsigned video configuration generation.
  * @property maximumVideoAccessUnitBytes Exact Client-selected complete access-unit ceiling.
  */
-class H264VideoReceiveConfig(
+class H264VideoReceiveConfig @JvmOverloads constructor(
     val sessionWireId: Long,
     val mediaEpoch: Long,
     val completeDatagram: Int,
     val videoShard: Int,
     val codecConfigurationGeneration: Long,
     val maximumVideoAccessUnitBytes: Int,
+    val maximumFecPercentage: Int = 0,
+    val frameScopedShards: Boolean = false,
 ) {
     init {
+        require(maximumFecPercentage in 0..40) { "invalid video FEC percentage" }
         require(sessionWireId in 1..UNSIGNED_INT_MAX) {
             "sessionWireId must be a nonzero unsigned 32-bit value"
         }
@@ -392,7 +397,7 @@ class OpusAudioReceiveConfig(
  * negotiated.
  */
 class MediaReceiveGenerationConfig(
-    val video: H264VideoReceiveConfig,
+    val video: VideoReceiveConfig,
     val audio: OpusAudioReceiveConfig?,
 ) {
     /** Exact nonzero Stream Session wire identifier owned by this generation. */

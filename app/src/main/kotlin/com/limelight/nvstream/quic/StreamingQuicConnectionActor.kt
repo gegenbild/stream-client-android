@@ -12,7 +12,7 @@ import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import com.limelight.nvstream.quic.input.NativeDirectDisplayInputCodec
 import com.limelight.nvstream.quic.transport.DirectInputSendConfig
 import com.limelight.nvstream.quic.transport.DirectInputSenderTransition
-import com.limelight.nvstream.quic.transport.H264VideoReceiveConfig
+import com.limelight.nvstream.quic.transport.VideoReceiveConfig
 import com.limelight.nvstream.quic.transport.MediaReceiveGenerationConfig
 import com.limelight.nvstream.quic.transport.NativeQuicTransport
 import com.limelight.nvstream.quic.transport.OpusAudioReceiveConfig
@@ -107,6 +107,7 @@ interface StreamingProofScheduler {
  */
 class ClientProofQueueScheduler(
     private val queue: ClientProofWorkQueue,
+    private val minor: Int = 1,
 ) : StreamingProofScheduler {
     override fun submit(
         generation: Long,
@@ -124,6 +125,7 @@ class ClientProofQueueScheduler(
                 admissionHash,
                 callbackExecutor,
                 callback,
+                minor,
             )
         return StreamingProofCancellation { submission.cancel() }
     }
@@ -289,13 +291,14 @@ interface StreamingAdmissionCodec {
 /**
  * Production Streaming admission codec backed by moonlight-common-c.
  */
-class NativeStreamingAdmissionCodec : StreamingAdmissionCodec {
+class NativeStreamingAdmissionCodec(private val minor: Int = 1) : StreamingAdmissionCodec {
     override fun prepare(
         capabilityBits: Long,
         softwareVersionUtf8: ByteArray,
     ): StreamingAdmissionRequest {
         val admission =
             ProtocolV1Bridge.encodeStreamingAdmission(
+                minor,
                 capabilityBits,
                 softwareVersionUtf8,
             )
@@ -338,7 +341,7 @@ class NativeStreamingAdmissionCodec : StreamingAdmissionCodec {
         }
 
     override fun decodeResponse(responseBytes: ByteArray): StreamingAdmissionResponse =
-        ProtocolV1Bridge.decodeStreamingAdmissionResponse(responseBytes)
+        ProtocolV1Bridge.decodeStreamingAdmissionResponse(minor, responseBytes)
 }
 
 /**
@@ -2549,7 +2552,7 @@ internal class StreamingQuicConnectionActor
                                 directSessionState != DirectSessionState.STREAMING
                         ) ||
                         proposal == null ||
-                        proposal.video.codec != QuicVideoCodec.H264 ||
+                        !proposal.video.codec.supportsDirectDisplayProfile(proposal.video.profile) ||
                         (
                             videoRecoveryState != VideoRecoveryState.IDLE &&
                                 videoRecoveryState != VideoRecoveryState.AWAITING_IDR
@@ -5599,7 +5602,7 @@ internal class StreamingQuicConnectionActor
             if (
                 directSessionState != DirectSessionState.READY_PENDING ||
                 !ready.request.matches(proposal) ||
-                proposal.video.codec != QuicVideoCodec.H264
+                !proposal.video.codec.supportsDirectDisplayProfile(proposal.video.profile)
             ) {
                 return false
             }
@@ -5652,7 +5655,7 @@ internal class StreamingQuicConnectionActor
                 acceptedStartSession !== commit.predecessor ||
                 preparedSessionReadyRequest?.hasSameWireSelection(commit.request) != true ||
                 !commit.request.matches(commit.preparation.successor) ||
-                commit.preparation.successor.video.codec != QuicVideoCodec.H264
+                !commit.preparation.successor.video.codec.supportsDirectDisplayProfile(commit.preparation.successor.video.profile)
             ) {
                 return false
             }
@@ -5703,11 +5706,15 @@ internal class StreamingQuicConnectionActor
             proposal: StartSessionResponse,
             ready: SessionReadyRequest,
         ): MediaReceiveGenerationConfig {
-            require(proposal.video.codec == QuicVideoCodec.H264 && ready.matches(proposal)) {
-                "Media receive generation requires its exact accepted H.264 proposal"
+            require(proposal.video.codec.supportsDirectDisplayProfile(proposal.video.profile) && ready.matches(proposal)) {
+                "Media receive generation requires its exact accepted video proposal"
             }
+            require(
+                proposal.video.maximumFecPercentage == 0 ||
+                    isCapabilityNegotiated(StreamingAdmissionResponse.CAPABILITY_VIDEO_RS_FEC),
+            ) { "Video parity requested without negotiated receiver support" }
             val videoConfig =
-                H264VideoReceiveConfig(
+                VideoReceiveConfig(
                     sessionWireId = ready.sessionWireId,
                     mediaEpoch = ready.mediaEpoch,
                     completeDatagram = ready.completeDatagram,
@@ -5715,6 +5722,9 @@ internal class StreamingQuicConnectionActor
                     codecConfigurationGeneration =
                         proposal.video.codecConfigurationGeneration,
                     maximumVideoAccessUnitBytes = ready.maximumVideoAccessUnitBytes,
+                    maximumFecPercentage = proposal.video.maximumFecPercentage,
+                    frameScopedShards =
+                        isCapabilityNegotiated(StreamingAdmissionResponse.CAPABILITY_FRAME_SCOPED_VIDEO_SHARDS),
                 )
             val audioConfig =
                 if (
