@@ -80,6 +80,11 @@ endif
 LOCAL_LDLIBS := -llog
 
 LOCAL_STATIC_LIBRARIES := libopus libcrypto cpufeatures
+ifeq ($(ARTEMIS_QUIC):$(TARGET_ARCH_ABI),1:arm64-v8a)
+LOCAL_STATIC_LIBRARIES += stream-wire
+LOCAL_C_INCLUDES += $(LOCAL_PATH)/../../../../../../../network/stream-wire/include
+LOCAL_CFLAGS += -DMOONLIGHT_STREAM_WIRE
+endif
 LOCAL_LDFLAGS += -Wl,--exclude-libs,ALL
 
 LOCAL_BRANCH_PROTECTION := standard
