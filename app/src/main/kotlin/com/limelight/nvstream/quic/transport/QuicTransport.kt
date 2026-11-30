@@ -183,7 +183,7 @@ class QuicTransportConfig(
  * overwrites the retained opaque TLS ticket and canonical Early Hello. The caller must already
  * have atomically removed the ticket from its volatile one-time store.
  *
- * @param resumptionTicket Nonempty bounded opaque MsQuic ticket.
+ * @param resumptionTicket Nonempty bounded opaque quiche ticket.
  * @param earlyHello Exact Control preface plus one canonical CLIENT_HELLO.
  */
 class QuicEarlyAdmissionAttempt internal constructor(
@@ -712,7 +712,7 @@ sealed class QuicTransportEvent(
      *
      * @param generation Process-local connection generation.
      * @param eventSeq Native event sequence shared with every transport event.
-     * @param ticket Nonempty bounded opaque MsQuic ticket.
+     * @param ticket Nonempty bounded opaque quiche ticket.
      */
     class ResumptionTicket internal constructor(
         generation: Long,
@@ -756,7 +756,7 @@ sealed class QuicTransportEvent(
      * @param offset Absolute stream byte offset.
      * @param data Contiguous bytes at [offset].
      * @property fin Whether the peer closed its side of the stream after these bytes.
-     * @property earlyData Whether MsQuic received these bytes as TLS early data.
+     * @property earlyData Whether quiche received these bytes as TLS early data.
      */
     class Stream0Data internal constructor(
         generation: Long,
@@ -987,7 +987,7 @@ object QuicNativeStatus {
     /** Operation completed successfully. */
     const val SUCCESS: Int = 0
 
-    /** MsQuic or a local transport operation failed without a more specific stable category. */
+    /** quiche or a local transport operation failed without a more specific stable category. */
     const val TRANSPORT_FAILURE: Int = -1
 
     /** The peer certificate did not match the expected Host SPKI digest. */

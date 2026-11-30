@@ -1,23 +1,8 @@
-/**
- * @file native_quic_client.cpp
- * @brief Instance-owned MsQuic client and JNI boundary for Artemis protocol v1.
- *
- * This file deliberately does not use MoonBridge or the legacy process-global
- * callback state. Every handle owns one callback proxy, one MsQuic connection,
- * and one monotonically increasing event sequence. Java ownership may be
- * released immediately after requesting close: a native callback cookie and
- * cleanup worker retain the instance until MsQuic callback rundown completes.
- */
-
-/**
- * @brief Enable the pinned MsQuic v2.6 regular TLS exporter declaration.
- */
-#define QUIC_API_ENABLE_PREVIEW_FEATURES 1
-
+// Instance-owned Artemis JNI bridge. The Rust quiche worker owns sockets,
+// QUIC packet processing and TLS. This bridge owns the JNI callback and
+// active media/input generations for a single application connection.
+#include "artemis_quiche_transport.h"
 #include <jni.h>
-#include <msquic.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -56,7 +41,7 @@ constexpr std::int32_t PROFILE_STREAMING =
     1; ///< Authenticated streaming ALPN profile.
 constexpr std::int32_t STATUS_SUCCESS = 0; ///< Successful native operation.
 constexpr std::int32_t STATUS_TRANSPORT_FAILURE =
-    -1; ///< MsQuic or local transport failure.
+    -1; ///< quiche or local transport failure.
 constexpr std::int32_t STATUS_HOST_IDENTITY_MISMATCH =
     -2; ///< Pinned Host identity mismatch.
 constexpr std::int32_t STATUS_TLS_FAILURE =
@@ -110,7 +95,7 @@ constexpr std::size_t MAX_INPUT_DATAGRAM_BYTES =
     MOONLIGHT_PROTOCOL_V1_TOUCH_MOVE_DATAGRAM_SIZE; ///< Largest exact input
                                                     ///< DATAGRAM.
 constexpr std::size_t MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS =
-    8; ///< Maximum coalescible MOVE sends retained by MsQuic.
+    8; ///< Maximum coalescible MOVE sends retained by quiche.
 constexpr std::size_t MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES =
     MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS *
     MAX_INPUT_DATAGRAM_BYTES; ///< Aggregate real-time input ownership ceiling.
@@ -121,27 +106,10 @@ constexpr std::size_t MIC_DATAGRAM_MAX_BYTES =
     MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
     MOONLIGHT_PROTOCOL_V1_MIC_MAX_PAYLOAD_SIZE; ///< Largest MIC DATAGRAM.
 constexpr std::size_t MAX_OUTSTANDING_MIC_DATAGRAM_SENDS =
-    32; ///< Maximum queued MIC sends retained by MsQuic.
+    32; ///< Maximum queued MIC sends retained by quiche.
 constexpr std::size_t MAX_OUTSTANDING_MIC_DATAGRAM_SEND_BYTES =
     MAX_OUTSTANDING_MIC_DATAGRAM_SENDS * MIC_DATAGRAM_MAX_BYTES;
-                                     ///< Aggregate MIC ownership ceiling.
-constexpr char PAIRING_ALPN[] =
-    "sunshine-pair/1"; ///< Pairing protocol-v1 ALPN.
-constexpr char STREAMING_ALPN[] =
-    "sunshine-stream/1"; ///< Streaming protocol-v1 ALPN.
-constexpr char REGULAR_EXPORTER_LABEL[] =
-    "EXPORTER-Sunshine-Client-Auth-v1"; ///< Exact regular TLS exporter label.
-constexpr char PINNED_MSQUIC_GIT_HASH[] =
-    "5895bf3e1bc35a4f0701b4054b7bc3369ca4dd95"; ///< Validated exporter and
-                                                ///< resumption ABI
-                                                ///< build.
-constexpr QUIC_REGISTRATION_CONFIG REGISTRATION_CONFIG{
-    "Artemis",
-    QUIC_EXECUTION_PROFILE_LOW_LATENCY,
-}; ///< MsQuic registration configuration.
-
-static_assert(sizeof(REGULAR_EXPORTER_LABEL) == 33);
-static_assert(sizeof(PINNED_MSQUIC_GIT_HASH) == 41);
+///< Aggregate MIC ownership ceiling.
 static_assert(MIN_RELIABLE_INPUT_FRAME_BYTES == 58);
 static_assert(MAX_RELIABLE_INPUT_FRAME_BYTES == 72);
 static_assert(MIN_INPUT_DATAGRAM_BYTES == 28);
@@ -152,7 +120,7 @@ static_assert(MAX_INPUT_DATAGRAM_BYTES == 40);
  */
 enum class phase_e {
   created,     ///< Java handle exists but native transport has not started.
-  starting,    ///< MsQuic resources or the initial connection attempt are being
+  starting,    ///< quiche resources or the initial connection attempt are being
                ///< created.
   handshaking, ///< ConnectionStart succeeded and TLS admission is pending.
   awaiting_promotion, ///< Handshake event was accepted; only client stream 0 is
@@ -160,17 +128,6 @@ enum class phase_e {
   promoted,           ///< Post-proof coordinator promoted the connection.
   closing,            ///< Shutdown was requested or reported.
   closed, ///< Native handles completed callback rundown and were destroyed.
-};
-
-/**
- * @brief Result of validating and dispatching one stream receive indication.
- */
-enum class receive_result_e {
-  accepted,         ///< The contiguous bytes were accepted by the Java callback
-                    ///< boundary.
-  protocol_failure, ///< MsQuic supplied data that violated stream-0 invariants.
-  resource_rejected, ///< The bounded Java callback boundary rejected valid
-                     ///< data.
 };
 
 /**
@@ -229,41 +186,25 @@ struct callback_methods_t {
  * @brief Identifies the asynchronous operation owning one send context.
  */
 enum class send_kind_e {
-  early_hello,    ///< Sole pre-start Streaming Early Hello.
   control,        ///< Bidirectional Control Lane stream send.
   reliable_input, ///< Unidirectional Reliable Input Lane stream send.
   input_datagram, ///< Coalescible real-time input DATAGRAM send.
   mic_datagram,   ///< Real-time client microphone DATAGRAM send.
 };
 
-/**
- * @brief Send storage retained until MsQuic reports `SEND_COMPLETE`.
+/** One JNI send reservation retained until the Rust worker releases its copy.
  */
 struct send_context_t {
-  std::vector<std::uint8_t>
-      storage;          ///< Caller bytes owned for the complete async send.
-  QUIC_BUFFER buffer{}; ///< Stable descriptor referencing `storage`.
-  std::int64_t tag{};   ///< Opaque Java correlation tag.
-  std::size_t
-      reserved_bytes{}; ///< Connection budget returned with send ownership.
-  send_kind_e kind{
-      send_kind_e::control}; ///< Completion routing for this owned send.
-
-  /**
-   * @brief Erase the owned payload before releasing its allocation.
-   */
-  ~send_context_t() {
-    if (!storage.empty()) {
-      secure_erase(storage);
-    }
-  }
+  std::size_t reserved_bytes;
+  std::int64_t tag;
+  send_kind_e kind;
 };
 
 /**
  * @brief One already-burned pre-start Streaming resumption attempt.
  */
 struct early_admission_start_t {
-  std::vector<std::uint8_t> ticket; ///< Opaque MsQuic TLS ticket.
+  std::vector<std::uint8_t> ticket; ///< Opaque quiche TLS ticket.
   std::vector<std::uint8_t> hello;  ///< Exact Control preface and CLIENT_HELLO.
 
   /** @brief Construct empty startup ownership. */
@@ -301,15 +242,6 @@ class native_connection_t;
  */
 void unregister_terminal_handle(std::int64_t handle,
                                 const native_connection_t *expected) noexcept;
-
-/**
- * @brief MsQuic callback cookie retaining the connection through native handle
- * close.
- */
-struct callback_cookie_t {
-  std::shared_ptr<native_connection_t>
-      owner; ///< Connection retained through callback rundown.
-};
 
 /**
  * @brief Attach the current native callback thread to the JVM for one dispatch.
@@ -521,74 +453,7 @@ private:
 };
 
 /**
- * @brief Verify that the loaded preview API is the exact exporter-tested MsQuic
- * build.
- *
- * @param api Open MsQuic API table.
- * @return Whether the exact v2.6 build and exporter function are present.
- */
-bool supports_pinned_exporter(const QUIC_API_TABLE &api) noexcept {
-  std::array<std::uint32_t, 4> version{};
-  std::uint32_t version_size = sizeof(version);
-  if (api.GetParam(nullptr, QUIC_PARAM_GLOBAL_LIBRARY_VERSION, &version_size,
-                   version.data()) != QUIC_STATUS_SUCCESS ||
-      version_size != sizeof(version) || version[0] != 2 || version[1] != 6) {
-    return false;
-  }
-
-  std::array<char, 64> git_hash{};
-  std::uint32_t hash_size = sizeof(git_hash);
-  if (api.GetParam(nullptr, QUIC_PARAM_GLOBAL_LIBRARY_GIT_HASH, &hash_size,
-                   git_hash.data()) != QUIC_STATUS_SUCCESS ||
-      hash_size != sizeof(PINNED_MSQUIC_GIT_HASH) ||
-      !std::equal(std::begin(PINNED_MSQUIC_GIT_HASH),
-                  std::end(PINNED_MSQUIC_GIT_HASH), git_hash.begin())) {
-    return false;
-  }
-  return api.ConnectionExportKeyingMaterial != nullptr;
-}
-
-/**
- * @brief Build conservative client settings with peer-created streams disabled.
- *
- * @param profile Pairing or Streaming ALPN profile.
- * @return Settings suitable for the exact protocol-v1 connection profile.
- */
-QUIC_SETTINGS make_client_settings(std::int32_t profile) noexcept {
-  QUIC_SETTINGS settings{};
-  settings.HandshakeIdleTimeoutMs = 10'000;
-  settings.IsSet.HandshakeIdleTimeoutMs = TRUE;
-  settings.IdleTimeoutMs = 30'000;
-  settings.IsSet.IdleTimeoutMs = TRUE;
-  settings.KeepAliveIntervalMs = 5'000;
-  settings.IsSet.KeepAliveIntervalMs = TRUE;
-  settings.PeerBidiStreamCount = 0;
-  settings.IsSet.PeerBidiStreamCount = TRUE;
-  settings.PeerUnidiStreamCount = 0;
-  settings.IsSet.PeerUnidiStreamCount = TRUE;
-  settings.DatagramReceiveEnabled = profile == PROFILE_STREAMING ? TRUE : FALSE;
-  settings.IsSet.DatagramReceiveEnabled = TRUE;
-  return settings;
-}
-
-/**
- * @brief Convert a protocol profile to its only permitted ALPN token.
- *
- * @param profile Kotlin profile value.
- * @return ALPN token, or an empty view for an unsupported profile.
- */
-std::string_view alpn_for_profile(std::int32_t profile) noexcept {
-  if (profile == PROFILE_PAIRING) {
-    return PAIRING_ALPN;
-  }
-  if (profile == PROFILE_STREAMING) {
-    return STREAMING_ALPN;
-  }
-  return {};
-}
-
-/**
- * @brief Validate the JNI Host text before passing it to MsQuic.
+ * @brief Validate the JNI Host text before passing it to quiche.
  *
  * @param host Modified UTF-8 bytes copied from the Java string.
  * @return Whether the value is a bounded printable ASCII DNS name or IP
@@ -753,31 +618,7 @@ bool valid_early_hello(std::span<const std::uint8_t> bytes) noexcept {
 }
 
 /**
- * @brief Ask the kernel which local address it would now send from to reach
- * `remote`.
- *
- * Connecting a UDP socket sends nothing; it only resolves the route, so the
- * answer follows the current default network and any VPN routes the way the
- * connection's own packets would.
- */
-bool routed_source_address(const QUIC_ADDR &remote, QUIC_ADDR &source) noexcept {
-  const bool ipv6 = QuicAddrGetFamily(&remote) == QUIC_ADDRESS_FAMILY_INET6;
-  const int fd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    return false;
-  }
-  const socklen_t remote_length =
-      ipv6 ? sizeof(remote.Ipv6) : sizeof(remote.Ipv4);
-  socklen_t source_length = sizeof(source);
-  const bool resolved =
-      connect(fd, &remote.Ip, remote_length) == 0 &&
-      getsockname(fd, &source.Ip, &source_length) == 0;
-  ::close(fd);
-  return resolved;
-}
-
-/**
- * @brief One instance-owned native MsQuic client.
+ * @brief One instance-owned native quiche client.
  */
 class native_connection_t
     : public std::enable_shared_from_this<native_connection_t> {
@@ -824,7 +665,6 @@ public:
       callback_ = nullptr;
     }
     secure_erase(expected_spki_);
-    secure_erase(peer_spki_);
   }
 
   /**
@@ -837,305 +677,59 @@ public:
    * @param expected_spki Exact Host SPKI SHA-256 pin.
    * @param early_admission Burned Streaming ticket and exact Early Hello, when
    * attempting resumption.
-   * @return Whether MsQuic accepted the asynchronous connection attempt.
+   * @return Whether quiche accepted the asynchronous connection attempt.
    */
   bool start(std::string host, std::uint16_t port, std::int32_t profile,
              const spki_sha256_t &expected_spki,
-             std::optional<early_admission_start_t> early_admission) noexcept {
-    {
-      std::lock_guard lg{state_lock_};
-      if (phase_ != phase_e::created || released_) {
-        return false;
-      }
-      phase_ = phase_e::starting;
-      profile_ = profile;
-      expected_spki_ = expected_spki;
-    }
-
-    const std::string_view alpn = alpn_for_profile(profile);
-    if (!valid_host_text(host) || port == 0 || alpn.empty() ||
-        (early_admission.has_value() &&
-         (profile != PROFILE_STREAMING || early_admission->ticket.empty() ||
-          early_admission->ticket.size() > MAX_RESUMPTION_TICKET_BYTES ||
-          !valid_early_hello(early_admission->hello)))) {
-      fail_unstarted();
+             std::optional<early_admission_start_t> early) noexcept {
+    std::unique_lock lock{state_lock_};
+    if (phase_ != phase_e::created || released_ || !valid_host_text(host) ||
+        port == 0 ||
+        (profile != PROFILE_STREAMING && profile != PROFILE_PAIRING) ||
+        (early && (profile != PROFILE_STREAMING || early->ticket.empty() ||
+                   early->ticket.size() > MAX_RESUMPTION_TICKET_BYTES ||
+                   !valid_early_hello(early->hello))))
       return false;
-    }
-
-    const QUIC_API_TABLE *api = nullptr;
-    if (QUIC_FAILED(MsQuicOpen2(&api)) || !api) {
-      fail_unstarted();
+    transport_ = aq_new(this, worker_event);
+    if (!transport_)
       return false;
-    }
-    {
-      std::lock_guard lg{state_lock_};
-      api_ = api;
-    }
-    if (!supports_pinned_exporter(*api)) {
-      fail_unstarted();
-      return false;
-    }
-
-    HQUIC registration = nullptr;
-    if (QUIC_FAILED(
-            api->RegistrationOpen(&REGISTRATION_CONFIG, &registration))) {
-      fail_unstarted();
-      return false;
-    }
-    {
-      std::lock_guard lg{state_lock_};
-      registration_ = registration;
-    }
-
-    const QUIC_SETTINGS settings = make_client_settings(profile);
-    QUIC_BUFFER alpn_buffer{
-        static_cast<std::uint32_t>(alpn.size()),
-        reinterpret_cast<std::uint8_t *>(const_cast<char *>(alpn.data())),
-    };
-    HQUIC configuration = nullptr;
-    if (QUIC_FAILED(api->ConfigurationOpen(registration, &alpn_buffer, 1,
-                                           &settings, sizeof(settings), nullptr,
-                                           &configuration))) {
-      fail_unstarted();
-      return false;
-    }
-    {
-      std::lock_guard lg{state_lock_};
-      configuration_ = configuration;
-    }
-
-    QUIC_CREDENTIAL_CONFIG credentials{};
-    credentials.Type = QUIC_CREDENTIAL_TYPE_NONE;
-    credentials.Flags = QUIC_CREDENTIAL_FLAG_CLIENT |
-                        QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED |
-                        QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION |
-                        QUIC_CREDENTIAL_FLAG_USE_PORTABLE_CERTIFICATES;
-    if (QUIC_FAILED(
-            api->ConfigurationLoadCredential(configuration, &credentials))) {
-      fail_unstarted();
-      return false;
-    }
-
-    const auto callback_owner = weak_from_this().lock();
-    auto *cookie = callback_owner ? new (std::nothrow)
-                                        callback_cookie_t{callback_owner}
-                                  : nullptr;
-    if (!cookie) {
-      fail_unstarted();
-      return false;
-    }
-    HQUIC connection = nullptr;
-    if (QUIC_FAILED(api->ConnectionOpen(registration, connection_callback,
-                                        cookie, &connection))) {
-      delete cookie;
-      fail_unstarted();
-      return false;
-    }
-    {
-      std::lock_guard lg{state_lock_};
-      callback_cookie_ = cookie;
-      connection_ = connection;
-      ++active_native_calls_;
-    }
-
-    if (early_admission.has_value()) {
-      if (QUIC_FAILED(api->SetParam(
-              connection, QUIC_PARAM_CONN_RESUMPTION_TICKET,
-              static_cast<std::uint32_t>(early_admission->ticket.size()),
-              early_admission->ticket.data()))) {
-        fail_open_without_worker();
-        return false;
-      }
-
-      HQUIC early_stream = nullptr;
-      if (QUIC_FAILED(api->StreamOpen(connection, QUIC_STREAM_OPEN_FLAG_0_RTT,
-                                      stream_callback, cookie,
-                                      &early_stream)) ||
-          !early_stream) {
-        fail_open_without_worker();
-        return false;
-      }
-      std::unique_ptr<send_context_t> early_context{
-          new (std::nothrow) send_context_t};
-      if (!early_context) {
-        api->StreamClose(early_stream);
-        fail_open_without_worker();
-        return false;
-      }
-      early_context->storage = std::move(early_admission->hello);
-      early_context->buffer.Length =
-          static_cast<std::uint32_t>(early_context->storage.size());
-      early_context->buffer.Buffer = early_context->storage.data();
-      early_context->kind = send_kind_e::early_hello;
-      {
-        std::lock_guard lg{state_lock_};
-        stream0_ = early_stream;
-        stream0_opened_ = true;
-        early_admission_attempted_ = true;
-      }
-      send_context_t *const submitted = early_context.release();
-      const QUIC_STATUS early_status = api->StreamSend(
-          early_stream, &submitted->buffer, 1,
-          QUIC_SEND_FLAG_ALLOW_0_RTT | QUIC_SEND_FLAG_START, submitted);
-      if (QUIC_FAILED(early_status)) {
-        std::unique_ptr<send_context_t> rejected{submitted};
-        {
-          std::lock_guard lg{state_lock_};
-          stream0_ = nullptr;
-        }
-        api->StreamClose(early_stream);
-        fail_open_without_worker();
-        return false;
-      }
-    }
-
+    expected_spki_ = expected_spki;
+    profile_ = profile;
+    early_admission_attempted_ = early.has_value();
+    phase_ = phase_e::handshaking;
     try {
+      // Keep the JNI cookie alive until aq_free has joined the IO thread.
       std::thread([self = shared_from_this()] {
         self->cleanup_worker();
       }).detach();
     } catch (...) {
-      fail_open_without_worker();
+      aq_free(std::exchange(transport_, nullptr));
+      phase_ = phase_e::closed;
       return false;
     }
-
-    bool cancelled_before_start = false;
-    {
-      std::lock_guard lg{state_lock_};
-      cancelled_before_start = close_requested_ || released_;
-      if (!cancelled_before_start) {
-        phase_ = phase_e::handshaking;
-      }
+    if (!aq_start(transport_, host.c_str(), port, profile == PROFILE_STREAMING,
+                  early ? early->ticket.data() : nullptr,
+                  early ? early->ticket.size() : 0,
+                  early ? early->hello.data() : nullptr,
+                  early ? early->hello.size() : 0)) {
+      phase_ = phase_e::closed;
+      cleanup_requested_ = true;
+      state_changed_.notify_all();
+      return false;
     }
-
-    QUIC_STATUS start_status = QUIC_STATUS_ABORTED;
-    if (!cancelled_before_start) {
-      start_status =
-          api->ConnectionStart(connection, configuration,
-                               QUIC_ADDRESS_FAMILY_UNSPEC, host.c_str(), port);
-    }
-
-    bool request_shutdown_after_start = false;
-    bool released_during_start = false;
-    std::int32_t shutdown_status = STATUS_SUCCESS;
-    std::uint64_t shutdown_code = 0;
-    {
-      std::lock_guard lg{state_lock_};
-      --active_native_calls_;
-      start_call_returned_ = true;
-      start_accepted_ = !QUIC_FAILED(start_status);
-      released_during_start = released_;
-      if (QUIC_FAILED(start_status)) {
-        phase_ = phase_e::closing;
-        close_status_ =
-            cancelled_before_start ? STATUS_SUCCESS : STATUS_TRANSPORT_FAILURE;
-        cleanup_requested_ = true;
-      } else if (close_requested_) {
-        request_shutdown_after_start = true;
-        shutdown_status = close_status_;
-        shutdown_code = close_app_code_;
-      }
-    }
-    state_changed_.notify_all();
-
-    if (request_shutdown_after_start) {
-      begin_shutdown(shutdown_status, shutdown_code);
-    }
-    return !QUIC_FAILED(start_status) && !released_during_start;
+    return true;
   }
 
-  /**
-   * @brief Send one owned buffer on the sole client-initiated bidirectional
-   * stream 0.
-   *
-   * @param payload Bytes copied from Java.
-   * @param fin Whether this send closes the local stream direction.
-   * @param tag Opaque completion tag.
-   * @return Whether MsQuic accepted ownership of the send context.
-   */
   bool send_stream0(std::vector<std::uint8_t> payload, bool fin,
                     std::int64_t tag) noexcept {
-    cleanse_guard_t payload_guard{payload};
-    if (!valid_stream_send_chunk_size(payload.size())) {
+    cleanse_guard_t guard{payload};
+    std::lock_guard lock{state_lock_};
+    if (!transport_ || !handshake_delivered_ || close_requested_ ||
+        local_fin_submitted_ || !valid_stream_send_chunk_size(payload.size()))
       return false;
-    }
-
-    std::lock_guard send_lg{send_lock_};
-    const QUIC_API_TABLE *api = nullptr;
-    HQUIC stream = nullptr;
-    if (!acquire_stream_call(api, stream, fin)) {
+    if (!send_locked(0, payload, fin, send_kind_e::control, tag))
       return false;
-    }
-    native_call_release_t release{*this};
-
-    if (!stream) {
-      HQUIC opened = nullptr;
-      if (QUIC_FAILED(
-              api->StreamOpen(connection_snapshot(), QUIC_STREAM_OPEN_FLAG_NONE,
-                              stream_callback, callback_cookie_, &opened))) {
-        return false;
-      }
-      bool reject_opened = false;
-      {
-        std::lock_guard lg{state_lock_};
-        if (cleanup_started_ || phase_ == phase_e::closing ||
-            phase_ == phase_e::closed) {
-          reject_opened = true;
-        } else {
-          stream0_ = opened;
-          stream0_opened_ = true;
-          stream = opened;
-        }
-      }
-      if (reject_opened) {
-        api->StreamClose(opened);
-        return false;
-      }
-      const QUIC_STATUS start_status =
-          api->StreamStart(stream, QUIC_STREAM_START_FLAG_IMMEDIATE |
-                                       QUIC_STREAM_START_FLAG_SHUTDOWN_ON_FAIL);
-      if (QUIC_FAILED(start_status)) {
-        {
-          std::lock_guard lg{state_lock_};
-          if (stream0_ == stream) {
-            stream0_ = nullptr;
-          }
-          if (!retired_stream0_) {
-            retired_stream0_ = stream;
-          }
-        }
-        begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        return false;
-      }
-    }
-
-    std::unique_ptr<send_context_t> context{new (std::nothrow) send_context_t};
-    if (!context) {
-      return false;
-    }
-    context->storage = std::move(payload);
-    context->buffer.Length =
-        static_cast<std::uint32_t>(context->storage.size());
-    context->buffer.Buffer =
-        context->storage.empty() ? nullptr : context->storage.data();
-    context->tag = tag;
-    context->reserved_bytes = context->storage.size();
-    if (!reserve_outbound_send(context->reserved_bytes)) {
-      return false;
-    }
-    const QUIC_SEND_FLAGS flags =
-        fin ? QUIC_SEND_FLAG_FIN : QUIC_SEND_FLAG_NONE;
-    send_context_t *const send_context = context.release();
-    const QUIC_STATUS send_status =
-        api->StreamSend(stream, &send_context->buffer, 1, flags, send_context);
-    if (QUIC_FAILED(send_status)) {
-      release_outbound_send(send_context->reserved_bytes);
-      std::unique_ptr<send_context_t> rejected_context{send_context};
-      return false;
-    }
-    if (fin) {
-      std::lock_guard lg{state_lock_};
-      local_fin_submitted_ = true;
-    }
+    local_fin_submitted_ = fin;
     return true;
   }
 
@@ -1358,54 +952,23 @@ public:
       return INPUT_TRANSITION_REJECTED;
     }
 
-    std::lock_guard send_lg{send_lock_};
-    const QUIC_API_TABLE *api = nullptr;
-    HQUIC stream = nullptr;
-    {
-      std::lock_guard state_lg{state_lock_};
-      if (profile_ != PROFILE_STREAMING || phase_ != phase_e::promoted ||
-          cleanup_started_ || close_requested_ || !api_ ||
-          !input_sender_configured_ ||
-          input_session_wire_id_ != predecessor_session_wire_id ||
-          pending_input_session_wire_id_ != 0 || !datagram_send_enabled_ ||
-          datagram_max_send_length_ < MAX_INPUT_DATAGRAM_BYTES) {
-        return INPUT_TRANSITION_REJECTED;
-      }
-      if (!input_stream_) {
-        if (input_stream_opened_) {
-          return INPUT_TRANSITION_REJECTED;
-        }
-        input_session_wire_id_ = successor_session_wire_id;
-        input_preface_submitted_ = false;
-        realtime_input_enabled_ = true;
-        return INPUT_TRANSITION_READY;
-      }
-
-      api = api_;
-      stream = input_stream_;
-      pending_input_session_wire_id_ = successor_session_wire_id;
-      input_sender_configured_ = false;
-      realtime_input_enabled_ = false;
-      ++active_native_calls_;
+    std::lock_guard lock{state_lock_};
+    if (phase_ != phase_e::promoted || close_requested_ ||
+        !input_sender_configured_ ||
+        predecessor_session_wire_id != input_session_wire_id_ ||
+        pending_input_session_wire_id_ || !datagram_send_enabled_ ||
+        datagram_max_send_length_ < MAX_INPUT_DATAGRAM_BYTES)
+      return INPUT_TRANSITION_REJECTED;
+    if (!input_preface_submitted_) {
+      input_session_wire_id_ = successor_session_wire_id;
+      return INPUT_TRANSITION_READY;
     }
-    native_call_release_t release{*this};
-
-    const QUIC_STATUS status =
-        api->StreamShutdown(stream, QUIC_STREAM_SHUTDOWN_FLAG_GRACEFUL, 0);
-    if (!QUIC_FAILED(status)) {
-      return INPUT_TRANSITION_RETIRING;
-    }
-
-    {
-      std::lock_guard state_lg{state_lock_};
-      if (!cleanup_started_ && !close_requested_ && input_stream_ == stream &&
-          pending_input_session_wire_id_ == successor_session_wire_id) {
-        pending_input_session_wire_id_ = 0;
-        input_sender_configured_ = true;
-        realtime_input_enabled_ = true;
-      }
-    }
-    return INPUT_TRANSITION_REJECTED;
+    if (next_input_stream_id_ > MAX_QUIC_STREAM_ID - 4 ||
+        !aq_send(transport_, next_input_stream_id_, nullptr, 0, true, 0))
+      return INPUT_TRANSITION_REJECTED;
+    input_sender_configured_ = false;
+    pending_input_session_wire_id_ = successor_session_wire_id;
+    return INPUT_TRANSITION_RETIRING;
   }
 
   /**
@@ -1416,7 +979,7 @@ public:
    * permitted only after SESSION_READY success.
    *
    * @param frame Complete preface-free notification copied from Java.
-   * @return Whether MsQuic retained the entire reliable record.
+   * @return Whether quiche retained the entire reliable record.
    */
   bool send_direct_input_reliable(std::vector<std::uint8_t> frame) noexcept {
     cleanse_guard_t frame_guard{frame};
@@ -1424,73 +987,11 @@ public:
       return false;
     }
 
-    std::lock_guard send_lg{send_lock_};
-    const QUIC_API_TABLE *api = nullptr;
-    HQUIC connection = nullptr;
-    HQUIC stream = nullptr;
-    std::uint32_t session_wire_id = 0;
-    {
-      std::lock_guard lg{state_lock_};
-      if (cleanup_started_ || close_requested_ || phase_ != phase_e::promoted ||
-          !connection_ || !api_ || !input_sender_configured_ ||
-          (input_stream_opened_ && !input_stream_)) {
-        return false;
-      }
-      api = api_;
-      connection = connection_;
-      stream = input_stream_;
-      session_wire_id = input_session_wire_id_;
-      ++active_native_calls_;
-    }
-    native_call_release_t release{*this};
-
-    if (!stream) {
-      HQUIC opened = nullptr;
-      if (QUIC_FAILED(api->StreamOpen(
-              connection, QUIC_STREAM_OPEN_FLAG_UNIDIRECTIONAL,
-              input_stream_callback, callback_cookie_, &opened))) {
-        return false;
-      }
-      bool reject_opened = false;
-      {
-        std::lock_guard lg{state_lock_};
-        if (cleanup_started_ || close_requested_ ||
-            phase_ != phase_e::promoted || input_stream_opened_) {
-          reject_opened = true;
-        } else {
-          input_stream_ = opened;
-          input_stream_opened_ = true;
-          active_input_stream_id_ = next_input_stream_id_;
-          stream = opened;
-        }
-      }
-      if (reject_opened) {
-        api->StreamClose(opened);
-        return false;
-      }
-      const std::uint16_t priority = std::numeric_limits<std::uint16_t>::max();
-      if (QUIC_FAILED(api->SetParam(stream, QUIC_PARAM_STREAM_PRIORITY,
-                                    sizeof(priority), &priority))) {
-        begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        return false;
-      }
-      const QUIC_STATUS start_status =
-          api->StreamStart(stream, QUIC_STREAM_START_FLAG_IMMEDIATE |
-                                       QUIC_STREAM_START_FLAG_SHUTDOWN_ON_FAIL);
-      if (QUIC_FAILED(start_status)) {
-        {
-          std::lock_guard lg{state_lock_};
-          if (input_stream_ == stream) {
-            input_stream_ = nullptr;
-          }
-          if (!retired_input_stream_) {
-            retired_input_stream_ = stream;
-          }
-        }
-        begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        return false;
-      }
-    }
+    std::lock_guard lock{state_lock_};
+    if (phase_ != phase_e::promoted || close_requested_ ||
+        !input_sender_configured_)
+      return false;
+    const auto session_wire_id = input_session_wire_id_;
 
     const bool include_preface = !input_preface_submitted_;
     std::vector<std::uint8_t> storage;
@@ -1517,188 +1018,37 @@ public:
     }
     std::copy(frame.begin(), frame.end(), storage.begin() + offset);
 
-    std::unique_ptr<send_context_t> context{new (std::nothrow) send_context_t};
-    if (!context) {
+    if (!send_locked(next_input_stream_id_, storage, false,
+                     send_kind_e::reliable_input, 0))
       return false;
-    }
-    context->storage = std::move(storage);
-    context->buffer.Length =
-        static_cast<std::uint32_t>(context->storage.size());
-    context->buffer.Buffer = context->storage.data();
-    context->reserved_bytes = context->storage.size();
-    context->kind = send_kind_e::reliable_input;
-    if (!reserve_outbound_send(context->reserved_bytes)) {
-      return false;
-    }
-    send_context_t *const send_context = context.release();
-    const QUIC_STATUS send_status = api->StreamSend(
-        stream, &send_context->buffer, 1, QUIC_SEND_FLAG_NONE, send_context);
-    if (QUIC_FAILED(send_status)) {
-      release_outbound_send(send_context->reserved_bytes);
-      std::unique_ptr<send_context_t> rejected_context{send_context};
-      return false;
-    }
     input_preface_submitted_ = true;
     return true;
   }
 
-  /**
-   * @brief Send one coalescible real-time input DATAGRAM.
-   *
-   * @param datagram Complete canonical input DATAGRAM copied from Java.
-   * @return Whether MsQuic retained the payload for one send attempt.
-   */
-  bool send_direct_input_datagram(std::vector<std::uint8_t> datagram) noexcept {
-    cleanse_guard_t datagram_guard{datagram};
-    if (datagram.size() < MIN_INPUT_DATAGRAM_BYTES ||
-        datagram.size() > MAX_INPUT_DATAGRAM_BYTES) {
+  bool send_direct_input_datagram(std::vector<std::uint8_t> bytes) noexcept {
+    cleanse_guard_t guard{bytes};
+    std::lock_guard lock{state_lock_};
+    if (!valid_realtime_input_datagram(input_session_wire_id_, bytes) ||
+        !datagram_allowed_locked(bytes.size()))
       return false;
-    }
-
-    const QUIC_API_TABLE *api = nullptr;
-    HQUIC connection = nullptr;
-    std::uint32_t session_wire_id = 0;
-    {
-      std::lock_guard lg{state_lock_};
-      if (cleanup_started_ || close_requested_ || phase_ != phase_e::promoted ||
-          !connection_ || !api_ || !input_sender_configured_ ||
-          !realtime_input_enabled_ || !datagram_send_enabled_ ||
-          datagram_max_send_length_ < datagram.size()) {
-        return false;
-      }
-      api = api_;
-      connection = connection_;
-      session_wire_id = input_session_wire_id_;
-      ++active_native_calls_;
-    }
-    native_call_release_t release{*this};
-    if (!valid_realtime_input_datagram(session_wire_id, datagram)) {
-      return false;
-    }
-
-    std::unique_ptr<send_context_t> context{new (std::nothrow) send_context_t};
-    if (!context) {
-      return false;
-    }
-    context->storage = std::move(datagram);
-    context->buffer.Length =
-        static_cast<std::uint32_t>(context->storage.size());
-    context->buffer.Buffer = context->storage.data();
-    context->reserved_bytes = context->storage.size();
-    context->kind = send_kind_e::input_datagram;
-    if (!reserve_input_datagram_send(context->reserved_bytes)) {
-      return false;
-    }
-    send_context_t *const send_context = context.release();
-    const QUIC_STATUS send_status =
-        api->DatagramSend(connection, &send_context->buffer, 1,
-                          QUIC_SEND_FLAG_CANCEL_ON_BLOCKED, send_context);
-    if (QUIC_FAILED(send_status)) {
-      release_input_datagram_send(send_context->reserved_bytes);
-      std::unique_ptr<send_context_t> rejected_context{send_context};
-      return false;
-    }
-    return true;
+    return send_locked(UINT64_MAX, bytes, false, send_kind_e::input_datagram,
+                       0);
   }
 
-  /**
-   * @brief Send one canonical MIC DATAGRAM (common header plus opus payload).
-   *
-   * Mirrors the real-time input path but accepts the variable opus payload
-   * and skips the touch-move validation.
-   */
-  bool send_direct_mic_datagram(std::vector<std::uint8_t> datagram) noexcept {
-    cleanse_guard_t datagram_guard{datagram};
-    if (datagram.size() < MIC_DATAGRAM_MIN_BYTES ||
-        datagram.size() > MIC_DATAGRAM_MAX_BYTES) {
+  bool send_direct_mic_datagram(std::vector<std::uint8_t> bytes) noexcept {
+    cleanse_guard_t guard{bytes};
+    std::lock_guard lock{state_lock_};
+    if (bytes.size() < MIC_DATAGRAM_MIN_BYTES ||
+        bytes.size() > MIC_DATAGRAM_MAX_BYTES ||
+        !datagram_allowed_locked(bytes.size()))
       return false;
-    }
-
-    const QUIC_API_TABLE *api = nullptr;
-    HQUIC connection = nullptr;
-    {
-      std::lock_guard lg{state_lock_};
-      if (cleanup_started_ || close_requested_ || phase_ != phase_e::promoted ||
-          !connection_ || !api_ || !input_sender_configured_ ||
-          !realtime_input_enabled_ || !datagram_send_enabled_ ||
-          datagram_max_send_length_ < datagram.size()) {
-        return false;
-      }
-      api = api_;
-      connection = connection_;
-      ++active_native_calls_;
-    }
-    native_call_release_t release{*this};
-
-    std::unique_ptr<send_context_t> context{new (std::nothrow) send_context_t};
-    if (!context) {
-      return false;
-    }
-    context->storage = std::move(datagram);
-    context->buffer.Length =
-        static_cast<std::uint32_t>(context->storage.size());
-    context->buffer.Buffer = context->storage.data();
-    context->reserved_bytes = context->storage.size();
-    context->kind = send_kind_e::mic_datagram;
-    if (!reserve_mic_datagram_send(context->reserved_bytes)) {
-      return false;
-    }
-    send_context_t *const send_context = context.release();
-    const QUIC_STATUS send_status =
-        api->DatagramSend(connection, &send_context->buffer, 1,
-                          QUIC_SEND_FLAG_CANCEL_ON_BLOCKED, send_context);
-    if (QUIC_FAILED(send_status)) {
-      release_mic_datagram_send(send_context->reserved_bytes);
-      std::unique_ptr<send_context_t> rejected_context{send_context};
-      return false;
-    }
-    return true;
+    return send_locked(UINT64_MAX, bytes, false, send_kind_e::mic_datagram, 0);
   }
 
-  /**
-   * @brief Move the connection to the local address the system now routes to
-   * the Host from.
-   *
-   * After the device changes networks its old address is gone, but MsQuic
-   * keeps sending from it until the idle timeout closes the connection.
-   * Rebinding to the routed address makes MsQuic migrate instead: the Host
-   * validates the new path in one round trip and the session continues. A
-   * connection through a VPN keeps its tunnel address and is left alone.
-   *
-   * @return Whether the connection moved to a new local address.
-   */
   bool follow_current_route() noexcept {
-    const QUIC_API_TABLE *api = nullptr;
-    HQUIC connection = nullptr;
-    {
-      std::lock_guard lg{state_lock_};
-      if (cleanup_started_ || close_requested_ || phase_ != phase_e::promoted ||
-          !connection_ || !api_) {
-        return false;
-      }
-      api = api_;
-      connection = connection_;
-      ++active_native_calls_;
-    }
-    native_call_release_t release{*this};
-
-    QUIC_ADDR remote{};
-    QUIC_ADDR local{};
-    std::uint32_t remote_size = sizeof(remote);
-    std::uint32_t local_size = sizeof(local);
-    QUIC_ADDR routed{};
-    if (QUIC_FAILED(api->GetParam(connection, QUIC_PARAM_CONN_REMOTE_ADDRESS,
-                                  &remote_size, &remote)) ||
-        QUIC_FAILED(api->GetParam(connection, QUIC_PARAM_CONN_LOCAL_ADDRESS,
-                                  &local_size, &local)) ||
-        !routed_source_address(remote, routed) ||
-        QuicAddrCompareIp(&routed, &local)) {
-      return false;
-    }
-    QuicAddrSetPort(&routed, 0);
-    return QUIC_SUCCEEDED(api->SetParam(connection,
-                                        QUIC_PARAM_CONN_LOCAL_ADDRESS,
-                                        sizeof(routed), &routed));
+    std::lock_guard lock{state_lock_};
+    return phase_ == phase_e::promoted && !close_requested_ &&
+           aq_follow_route(transport_);
   }
 
   /**
@@ -1864,390 +1214,68 @@ private:
                : media_generation_route_e::unknown;
   }
 
-  /**
-   * @brief RAII release for a public MsQuic API call counted against cleanup.
-   */
-  class native_call_release_t {
-  public:
-    /**
-     * @brief Bind a counted call.
-     *
-     * @param owner Connection whose call counter is released.
-     */
-    explicit native_call_release_t(native_connection_t &owner) noexcept
-        : owner_{owner} {}
-
-    /**
-     * @brief Publish completion of the public call.
-     */
-    ~native_call_release_t() { owner_.release_native_call(); }
-
-    native_call_release_t(const native_call_release_t &) = delete;
-    native_call_release_t &operator=(const native_call_release_t &) = delete;
-
-  private:
-    native_connection_t &owner_; ///< Counted connection.
-  };
-
-  /**
-   * @brief Return the current connection handle while a counted call is held.
-   *
-   * @return Current connection handle.
-   */
-  HQUIC connection_snapshot() noexcept {
-    std::lock_guard lg{state_lock_};
-    return connection_;
+  bool datagram_allowed_locked(std::size_t len) const noexcept {
+    return phase_ == phase_e::promoted && !close_requested_ &&
+           input_sender_configured_ && realtime_input_enabled_ &&
+           datagram_send_enabled_ && len <= datagram_max_send_length_;
   }
 
-  /**
-   * @brief Admit one stream send and count it against cleanup.
-   *
-   * @param api Receives the stable API table.
-   * @param stream Receives the current stream handle, possibly null before
-   * first send.
-   * @param fin Whether this call will submit FIN.
-   * @return Whether the connection can accept this operation.
-   */
-  bool acquire_stream_call(const QUIC_API_TABLE *&api, HQUIC &stream,
-                           bool fin) noexcept {
-    (void)fin;
-    std::lock_guard lg{state_lock_};
-    if (cleanup_started_ || !connection_ || !handshake_delivered_ ||
-        (phase_ != phase_e::awaiting_promotion &&
-         phase_ != phase_e::promoted) ||
-        local_fin_submitted_ || (stream0_opened_ && !stream0_)) {
+  send_budget_t &budget(send_kind_e kind) noexcept {
+    switch (kind) {
+    case send_kind_e::mic_datagram:
+      return mic_datagram_send_budget_;
+    case send_kind_e::input_datagram:
+      return input_datagram_send_budget_;
+    default:
+      return outbound_send_budget_;
+    }
+  }
+
+  bool send_locked(std::uint64_t stream, std::span<const std::uint8_t> bytes,
+                   bool fin, send_kind_e kind, std::int64_t tag) noexcept {
+    auto context = std::unique_ptr<send_context_t>{
+        new (std::nothrow) send_context_t{bytes.size(), tag, kind}};
+    if (!context || !budget(kind).reserve(bytes.size()))
+      return false;
+    const auto token = reinterpret_cast<std::uintptr_t>(context.get());
+    const bool accepted =
+        stream == UINT64_MAX
+            ? aq_datagram(transport_, bytes.data(), bytes.size(), token)
+            : aq_send(transport_, stream, bytes.data(), bytes.size(), fin,
+                      token);
+    if (!accepted) {
+      if (!budget(kind).release(bytes.size()))
+        std::terminate();
       return false;
     }
-    api = api_;
-    stream = stream0_;
-    if (!api) {
-      return false;
-    }
-    ++active_native_calls_;
+    context.release();
     return true;
   }
 
-  /**
-   * @brief Release one public call and wake native cleanup.
-   */
-  void release_native_call() noexcept {
-    {
-      std::lock_guard lg{state_lock_};
-      if (active_native_calls_ == 0) {
-        std::terminate();
-      }
-      --active_native_calls_;
-    }
-    state_changed_.notify_all();
+  void begin_shutdown(std::int32_t status, std::uint64_t code) noexcept {
+    std::lock_guard lock{state_lock_};
+    if (close_requested_ || phase_ == phase_e::closed)
+      return;
+    close_requested_ = true;
+    phase_ = phase_e::closing;
+    close_status_ = status;
+    close_app_code_ = code == 0 || code > MAX_QUIC_APPLICATION_CODE
+                          ? APP_CODE_PROTOCOL_FAILURE
+                          : code;
+    if (transport_)
+      aq_close(transport_, close_app_code_);
   }
 
-  /**
-   * @brief Reserve bounded ownership immediately before submitting an
-   * asynchronous send.
-   *
-   * @param bytes Payload bytes retained by the send context.
-   * @return Whether the connection is live and both outstanding-send limits
-   * have capacity.
-   */
-  bool reserve_outbound_send(std::size_t bytes) noexcept {
-    std::lock_guard lg{state_lock_};
-    if (cleanup_started_ || close_requested_ || phase_ == phase_e::closing ||
-        phase_ == phase_e::closed) {
-      return false;
-    }
-    return outbound_send_budget_.reserve(bytes);
-  }
-
-  /**
-   * @brief Return one accepted send's count and byte reservation exactly once.
-   *
-   * @param bytes Exact payload bytes stored in the completed send context.
-   */
-  void release_outbound_send(std::size_t bytes) noexcept {
-    std::lock_guard lg{state_lock_};
-    if (!outbound_send_budget_.release(bytes)) {
-      std::terminate();
-    }
-  }
-
-  /**
-   * @brief Reserve bounded ownership for one coalescible input DATAGRAM.
-   *
-   * This budget is independent from reliable Control and input-edge sends, so
-   * retained or blocked MOVE updates cannot prevent an UP or CANCEL edge.
-   *
-   * @param bytes Exact canonical input DATAGRAM size.
-   * @return Whether the connection and real-time input budget admitted it.
-   */
-  bool reserve_input_datagram_send(std::size_t bytes) noexcept {
-    std::lock_guard lg{state_lock_};
-    if (cleanup_started_ || close_requested_ || phase_ == phase_e::closing ||
-        phase_ == phase_e::closed || !datagram_send_enabled_ ||
-        datagram_max_send_length_ < bytes) {
-      return false;
-    }
-    return input_datagram_send_budget_.reserve(bytes);
-  }
-
-  /**
-   * @brief Return one terminal input DATAGRAM reservation exactly once.
-   *
-   * @param bytes Exact payload bytes retained by the completed send context.
-   */
-  void release_input_datagram_send(std::size_t bytes) noexcept {
-    std::lock_guard lg{state_lock_};
-    if (!input_datagram_send_budget_.release(bytes)) {
-      std::terminate();
-    }
-  }
-
-  /**
-   * @brief Reserve MIC DATAGRAM ownership within the independent mic budget.
-   *
-   * @param bytes Exact payload bytes retained by the pending send.
-   * @return True when the reservation was admitted.
-   */
-  bool reserve_mic_datagram_send(std::size_t bytes) noexcept {
-    std::lock_guard lg{state_lock_};
-    if (cleanup_started_ || close_requested_ || phase_ == phase_e::closing ||
-        phase_ == phase_e::closed || !datagram_send_enabled_ ||
-        datagram_max_send_length_ < bytes) {
-      return false;
-    }
-    return mic_datagram_send_budget_.reserve(bytes);
-  }
-
-  /**
-   * @brief Return one terminal MIC DATAGRAM reservation exactly once.
-   *
-   * @param bytes Exact payload bytes retained by the completed send context.
-   */
-  void release_mic_datagram_send(std::size_t bytes) noexcept {
-    std::lock_guard lg{state_lock_};
-    if (!mic_datagram_send_budget_.release(bytes)) {
-      std::terminate();
-    }
-  }
-
-  /**
-   * @brief Shut down an admitted connection exactly once.
-   *
-   * @param status Closed-event status retained unless an earlier failure won.
-   * @param application_code Bounded local application close code. Zero is
-   * normalized to a protocol failure because protocol v1 does not define
-   * application close code zero.
-   */
-  void begin_shutdown(std::int32_t status,
-                      std::uint64_t application_code) noexcept {
-    const std::uint64_t shutdown_code =
-        application_code == APP_CODE_NONE ||
-                application_code > MAX_QUIC_APPLICATION_CODE
-            ? APP_CODE_PROTOCOL_FAILURE
-            : application_code;
-    const QUIC_API_TABLE *api = nullptr;
-    HQUIC connection = nullptr;
-    {
-      std::lock_guard lg{state_lock_};
-      close_requested_ = true;
-      if (close_status_ == STATUS_SUCCESS && status != STATUS_SUCCESS) {
-        close_status_ = status;
-        close_app_code_ = shutdown_code;
-      } else if (close_status_ == STATUS_SUCCESS && close_app_code_ == 0 &&
-                 shutdown_code <= MAX_QUIC_APPLICATION_CODE) {
-        close_app_code_ = shutdown_code;
-      }
-      if (phase_ == phase_e::created) {
-        phase_ = phase_e::closed;
-        cleanup_requested_ = true;
-        start_call_returned_ = true;
-        state_changed_.notify_all();
-        return;
-      }
-      if (phase_ != phase_e::closed) {
-        phase_ = phase_e::closing;
-      }
-      if (connection_ && start_accepted_ && !shutdown_sent_ &&
-          !cleanup_started_) {
-        shutdown_sent_ = true;
-        ++active_native_calls_;
-        api = api_;
-        connection = connection_;
-      }
-    }
-    if (api && connection) {
-      api->ConnectionShutdown(connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE,
-                              shutdown_code);
-      release_native_call();
-    }
-  }
-
-  /**
-   * @brief Close partially initialized resources before ConnectionStart owns
-   * callbacks.
-   */
-  void fail_unstarted() noexcept {
-    const QUIC_API_TABLE *api = nullptr;
-    HQUIC configuration = nullptr;
-    HQUIC registration = nullptr;
-    std::int64_t registry_handle = 0;
-    {
-      std::lock_guard lg{state_lock_};
-      phase_ = phase_e::closed;
-      close_status_ = STATUS_TRANSPORT_FAILURE;
-      start_call_returned_ = true;
-      api = api_;
-      configuration = std::exchange(configuration_, nullptr);
-      registration = std::exchange(registration_, nullptr);
-      registry_handle = registry_handle_;
-      api_ = nullptr;
-    }
-    if (api) {
-      if (configuration) {
-        api->ConfigurationClose(configuration);
-      }
-      if (registration) {
-        api->RegistrationClose(registration);
-      }
-      MsQuicClose(api);
-    }
-    unregister_terminal_handle(registry_handle, this);
-  }
-
-  /**
-   * @brief Close a never-started connection when cleanup-thread creation fails.
-   *
-   * No MsQuic callback can have run before `ConnectionStart`, so this
-   * exceptional path may synchronously close the handle and break the
-   * callback-cookie ownership cycle.
-   */
-  void fail_open_without_worker() noexcept {
-    const QUIC_API_TABLE *api = nullptr;
-    HQUIC connection = nullptr;
-    HQUIC configuration = nullptr;
-    HQUIC registration = nullptr;
-    callback_cookie_t *cookie = nullptr;
-    std::int64_t registry_handle = 0;
-    {
-      std::lock_guard lg{state_lock_};
-      if (active_native_calls_ == 0) {
-        std::terminate();
-      }
-      --active_native_calls_;
-      cleanup_started_ = true;
-      start_call_returned_ = true;
-      phase_ = phase_e::closed;
-      close_status_ = STATUS_TRANSPORT_FAILURE;
-      api = api_;
-      connection = std::exchange(connection_, nullptr);
-      configuration = std::exchange(configuration_, nullptr);
-      registration = std::exchange(registration_, nullptr);
-      cookie = std::exchange(callback_cookie_, nullptr);
-      registry_handle = registry_handle_;
-      api_ = nullptr;
-    }
-    if (api) {
-      if (connection) {
-        api->ConnectionClose(connection);
-      }
-      delete cookie;
-      if (configuration) {
-        api->ConfigurationClose(configuration);
-      }
-      if (registration) {
-        api->RegistrationClose(registration);
-      }
-      MsQuicClose(api);
-    } else {
-      delete cookie;
-    }
-    unregister_terminal_handle(registry_handle, this);
-  }
-
-  /**
-   * @brief Wait for terminal callback rundown and destroy native handles in
-   * dependency order.
-   */
   void cleanup_worker() noexcept {
-    const QUIC_API_TABLE *api = nullptr;
-    HQUIC connection = nullptr;
-    HQUIC control_stream = nullptr;
-    HQUIC input_stream = nullptr;
-    HQUIC configuration = nullptr;
-    HQUIC registration = nullptr;
-    callback_cookie_t *cookie = nullptr;
-    std::int64_t registry_handle = 0;
+    AqClient *transport;
     {
-      std::unique_lock lk{state_lock_};
-      state_changed_.wait(
-          lk, [this] { return cleanup_requested_ && start_call_returned_; });
+      std::unique_lock lock{state_lock_};
+      state_changed_.wait(lock, [this] { return cleanup_requested_; });
       cleanup_started_ = true;
-      state_changed_.wait(lk, [this] { return active_native_calls_ == 0; });
-      api = api_;
-      connection = std::exchange(connection_, nullptr);
-      if (stream0_ && retired_stream0_ && stream0_ != retired_stream0_) {
-        std::terminate();
-      }
-      control_stream = retired_stream0_ ? retired_stream0_ : stream0_;
-      stream0_ = nullptr;
-      retired_stream0_ = nullptr;
-      if (input_stream_ && retired_input_stream_ &&
-          input_stream_ != retired_input_stream_) {
-        std::terminate();
-      }
-      input_stream =
-          retired_input_stream_ ? retired_input_stream_ : input_stream_;
-      input_stream_ = nullptr;
-      retired_input_stream_ = nullptr;
-      configuration = std::exchange(configuration_, nullptr);
-      registration = std::exchange(registration_, nullptr);
-      cookie = callback_cookie_;
-      registry_handle = registry_handle_;
+      transport = std::exchange(transport_, nullptr);
     }
-
-    if (api) {
-      if (input_stream) {
-        api->StreamClose(input_stream);
-      }
-      if (control_stream) {
-        api->StreamClose(control_stream);
-      }
-      if (connection) {
-        api->ConnectionClose(connection);
-      }
-      {
-        std::lock_guard lg{state_lock_};
-        callback_cookie_ = nullptr;
-        api_ = nullptr;
-      }
-      delete cookie;
-      if (configuration) {
-        api->ConfigurationClose(configuration);
-      }
-      if (registration) {
-        api->RegistrationClose(registration);
-      }
-      MsQuicClose(api);
-    } else {
-      {
-        std::lock_guard lg{state_lock_};
-        callback_cookie_ = nullptr;
-        api_ = nullptr;
-      }
-      delete cookie;
-    }
-
-    {
-      std::lock_guard lg{state_lock_};
-      if (!outbound_send_budget_.empty() ||
-          !input_datagram_send_budget_.empty() ||
-          !mic_datagram_send_budget_.empty()) {
-        std::terminate();
-      }
-      phase_ = phase_e::closed;
-    }
-    unregister_terminal_handle(registry_handle, this);
-    secure_erase(expected_spki_);
-    secure_erase(peer_spki_);
+    aq_free(transport);
+    unregister_terminal_handle(registry_handle_, this);
   }
 
   /**
@@ -2269,7 +1297,7 @@ private:
   /**
    * @brief Ask the platform X.509 provider to verify one exact Host SPKI pin.
    *
-   * @param certificate_der Complete portable DER leaf supplied by MsQuic.
+   * @param certificate_der Complete portable DER leaf supplied by quiche.
    * @return Success, Host identity mismatch, or TLS failure.
    */
   std::int32_t dispatch_peer_certificate_validation(
@@ -2405,11 +1433,11 @@ private:
   /**
    * @brief Copy and dispatch one bounded opaque client resumption ticket.
    *
-   * @param ticket MsQuic callback bytes valid only for the current callback.
+   * @param ticket quiche callback bytes valid only for the current callback.
    * @return Whether the serialized CallbackProxy accepted ownership.
    */
-  bool dispatch_resumption_ticket(
-      std::span<const std::uint8_t> ticket) noexcept {
+  bool
+  dispatch_resumption_ticket(std::span<const std::uint8_t> ticket) noexcept {
     scoped_jni_env_t scope{vm_};
     JNIEnv *const env = scope.get();
     if (!env || ticket.empty() ||
@@ -2457,7 +1485,7 @@ private:
    * @param offset Absolute stream offset.
    * @param bytes Contiguous copied receive bytes.
    * @param fin Whether the peer ended its send direction.
-   * @param early_data Whether MsQuic marked the bytes as 0-RTT.
+   * @param early_data Whether quiche marked the bytes as 0-RTT.
    * @return Whether the CallbackProxy accepted the event.
    */
   bool dispatch_stream_data(std::uint64_t offset,
@@ -2745,154 +1773,8 @@ private:
     }
   }
 
-  /**
-   * @brief Verify and retain the portable peer leaf certificate identity.
-   *
-   * @param portable_certificate MsQuic portable DER certificate buffer.
-   * @return Success to continue TLS or a certificate error to abort it.
-   */
-  QUIC_STATUS
-  handle_peer_certificate(const QUIC_BUFFER *portable_certificate) noexcept {
-    if (!portable_certificate || !portable_certificate->Buffer ||
-        portable_certificate->Length == 0) {
-      record_failure(STATUS_TLS_FAILURE, APP_CODE_NONE);
-      return QUIC_STATUS_CERT_NO_CERT;
-    }
-    if (portable_certificate->Length > MAX_CERTIFICATE_BYTES) {
-      record_failure(STATUS_TLS_FAILURE, APP_CODE_NONE);
-      return QUIC_STATUS_BAD_CERTIFICATE;
-    }
-    const std::int32_t verdict =
-        dispatch_peer_certificate_validation(std::span<const std::uint8_t>{
-            portable_certificate->Buffer,
-            portable_certificate->Length,
-        });
-    if (verdict == STATUS_HOST_IDENTITY_MISMATCH) {
-      record_failure(STATUS_HOST_IDENTITY_MISMATCH, APP_CODE_NONE);
-      return QUIC_STATUS_BAD_CERTIFICATE;
-    }
-    if (verdict != STATUS_SUCCESS) {
-      record_failure(STATUS_TLS_FAILURE, APP_CODE_NONE);
-      return QUIC_STATUS_BAD_CERTIFICATE;
-    }
-    {
-      std::lock_guard lg{state_lock_};
-      if (peer_certificate_verified_) {
-        if (!constant_time_identity_equal(peer_spki_, expected_spki_)) {
-          if (close_status_ == STATUS_SUCCESS) {
-            close_status_ = STATUS_PROTOCOL_FAILURE;
-            close_app_code_ = APP_CODE_PROTOCOL_FAILURE;
-          }
-          return QUIC_STATUS_BAD_CERTIFICATE;
-        }
-        return QUIC_STATUS_SUCCESS;
-      }
-      peer_spki_ = expected_spki_;
-      peer_certificate_verified_ = true;
-    }
-    return QUIC_STATUS_SUCCESS;
-  }
-
-  /**
-   * @brief Capture the exact regular TLS exporter synchronously in CONNECTED.
-   *
-   * @param connection Connected MsQuic handle.
-   * @param output Receives 32 exporter bytes.
-   * @return Whether the pinned exporter API succeeded.
-   */
-  bool
-  capture_exporter(HQUIC connection,
-                   std::array<std::uint8_t, EXPORTER_SIZE> &output) noexcept {
-    const QUIC_KEYING_MATERIAL_CONFIG config{
-        .Label = REGULAR_EXPORTER_LABEL,
-        .ContextLength = 0,
-        .Context = nullptr,
-        .OutputLength = static_cast<std::uint32_t>(output.size()),
-    };
-    return api_ && api_->ConnectionExportKeyingMaterial(connection, &config,
-                                                        output.data()) ==
-                       QUIC_STATUS_SUCCESS;
-  }
-
-  /**
-   * @brief Process a successful TLS connection notification.
-   *
-   * @param connection Connected native handle.
-   * @param connected MsQuic connected event fields.
-   */
-  void handle_connected(
-      HQUIC connection,
-      const decltype(QUIC_CONNECTION_EVENT{}.CONNECTED) &connected) noexcept {
-    // Hold the shared callback gate from the beginning of CONNECTED processing
-    // until the accepted Handshake event and its receive/ticket barrier are
-    // committed. Stream callbacks may run concurrently with connection
-    // callbacks; without this gate they could publish Data ahead of Handshake.
-    std::lock_guard<std::recursive_mutex> callback_lg{callback_lock_};
-    const std::string_view expected_alpn = alpn_for_profile(profile_);
-    const bool resumed = connected.SessionResumed != FALSE;
-    if (connected.NegotiatedAlpnLength != expected_alpn.size() ||
-        !connected.NegotiatedAlpn ||
-        !std::equal(expected_alpn.begin(), expected_alpn.end(),
-                    connected.NegotiatedAlpn)) {
-      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      return;
-    }
-
-    spki_sha256_t peer_spki{};
-    bool invalid_state = false;
-    {
-      std::lock_guard lg{state_lock_};
-      invalid_state =
-          phase_ == phase_e::closing || phase_ == phase_e::closed ||
-          connection_ != connection || handshake_exporter_attempted_ ||
-          (resumed &&
-           (profile_ != PROFILE_STREAMING || !early_admission_attempted_)) ||
-          (!resumed && !peer_certificate_verified_);
-      if (!invalid_state) {
-        handshake_exporter_attempted_ = true;
-        peer_spki = resumed ? expected_spki_ : peer_spki_;
-      }
-    }
-    if (invalid_state) {
-      begin_shutdown(STATUS_TLS_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      return;
-    }
-
-    std::array<std::uint8_t, EXPORTER_SIZE> exporter{};
-    cleanse_guard_t exporter_guard{exporter};
-    if (!capture_exporter(connection, exporter)) {
-      begin_shutdown(STATUS_TLS_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      return;
-    }
-    {
-      std::lock_guard lg{state_lock_};
-      if (phase_ == phase_e::closing || phase_ == phase_e::closed ||
-          connection_ != connection) {
-        return;
-      }
-      phase_ = phase_e::awaiting_promotion;
-      handshake_delivered_ = true;
-    }
-    if (!dispatch_handshake(exporter, peer_spki, resumed)) {
-      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
-    }
-  }
-
-  /**
-   * @brief Parse, reassemble, and conditionally publish one received DATAGRAM.
-   *
-   * @param buffer Atomic MsQuic DATAGRAM payload valid for this callback only.
-   */
-  void handle_datagram_received(const QUIC_BUFFER *buffer) noexcept {
-    if (!buffer || !buffer->Buffer || buffer->Length == 0) {
-      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      return;
-    }
-
-    const auto payload = std::span<const std::uint8_t>{
-        buffer->Buffer,
-        buffer->Length,
-    };
+  void
+  handle_datagram_received(std::span<const std::uint8_t> payload) noexcept {
     MoonlightProtocolV1DatagramHeader header{};
     if (MoonlightProtocolV1DecodeDatagramHeader(
             payload.data(), payload.size(),
@@ -3002,605 +1884,141 @@ private:
     }
   }
 
-  /**
-   * @brief Cache the peer-negotiated DATAGRAM send state.
-   *
-   * @param send_enabled Whether MsQuic currently permits DATAGRAM submission.
-   * @param max_send_length Current maximum complete DATAGRAM payload.
-   */
-  void handle_datagram_state_changed(bool send_enabled,
-                                     std::uint16_t max_send_length) noexcept {
-    std::lock_guard lg{state_lock_};
-    datagram_send_enabled_ = send_enabled;
-    datagram_max_send_length_ = send_enabled ? max_send_length : 0;
+  static bool worker_event(void *ctx, std::uint32_t event, std::uint64_t stream,
+                           std::uint64_t arg, std::uint32_t flags,
+                           const std::uint8_t *data,
+                           std::size_t length) noexcept {
+    auto &self = *static_cast<native_connection_t *>(ctx);
+    try {
+      const bool accepted =
+          self.handle_event(event, stream, arg, flags, {data, length});
+      if (!accepted && event != AQ_CERTIFICATE)
+        self.begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
+      return accepted;
+    } catch (...) {
+      self.begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
+      return false;
+    }
   }
 
-  /**
-   * @brief Release one outbound input DATAGRAM on its terminal send state.
-   *
-   * @param client_context Exact send context passed to MsQuic.
-   * @param state Native DATAGRAM delivery state.
-   */
-  void handle_datagram_send_state(void *client_context,
-                                  QUIC_DATAGRAM_SEND_STATE state) noexcept {
-    switch (state) {
-    case QUIC_DATAGRAM_SEND_ACKNOWLEDGED:
-    case QUIC_DATAGRAM_SEND_ACKNOWLEDGED_SPURIOUS:
-    case QUIC_DATAGRAM_SEND_LOST_DISCARDED:
-    case QUIC_DATAGRAM_SEND_CANCELED: {
+  bool handle_event(std::uint32_t event, std::uint64_t stream,
+                    std::uint64_t arg, std::uint32_t flags,
+                    std::span<const std::uint8_t> bytes) {
+    switch (event) {
+    case AQ_CERTIFICATE: {
+      const auto verdict = dispatch_peer_certificate_validation(bytes);
+      if (verdict != STATUS_SUCCESS) {
+        record_failure(verdict, APP_CODE_NONE);
+        return false;
+      }
+      std::lock_guard lock{state_lock_};
+      peer_certificate_verified_ = true;
+      return !close_requested_;
+    }
+    case AQ_CONNECTED: {
+      const bool resumed = arg == 1;
+      std::array<std::uint8_t, EXPORTER_SIZE> exporter{};
+      cleanse_guard_t guard{exporter};
+      if (bytes.size() != exporter.size())
+        return false;
+      std::copy(bytes.begin(), bytes.end(), exporter.begin());
+      {
+        std::lock_guard lock{state_lock_};
+        if (phase_ != phase_e::handshaking ||
+            (resumed ? !early_admission_attempted_
+                     : !peer_certificate_verified_))
+          return false;
+        handshake_delivered_ = true;
+        phase_ = phase_e::awaiting_promotion;
+      }
+      return dispatch_handshake(exporter, expected_spki_, resumed);
+    }
+    case AQ_TICKET:
+      return profile_ == PROFILE_STREAMING && handshake_delivered_ &&
+             dispatch_resumption_ticket(bytes);
+    case AQ_CONTROL: {
+      const bool fin = flags & AQ_FIN;
+      if (!handshake_delivered_ || stream != 0 ||
+          arg != stream0_next_receive_offset_ ||
+          stream0_receive_fin_delivered_ ||
+          bytes.size() > MAX_STREAM_RECEIVE_CALLBACK_BYTES)
+        return false;
+      stream0_next_receive_offset_ += bytes.size();
+      stream0_receive_fin_delivered_ = fin;
+      return dispatch_stream_data(arg, bytes, fin, flags & AQ_EARLY);
+    }
+    case AQ_DATAGRAM:
+      if (!handshake_delivered_)
+        return false;
+      handle_datagram_received(bytes);
+      return true;
+    case AQ_DATAGRAM_LIMIT: {
+      std::lock_guard lock{state_lock_};
+      datagram_max_send_length_ = std::min<std::uint64_t>(arg, UINT16_MAX);
+      datagram_send_enabled_ = arg != 0;
+      return true;
+    }
+    case AQ_SEND_COMPLETE: {
       std::unique_ptr<send_context_t> context{
-          static_cast<send_context_t *>(client_context)};
-      if (!context) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        return;
-      }
-      switch (context->kind) {
-      case send_kind_e::mic_datagram:
-        release_mic_datagram_send(context->reserved_bytes);
-        return;
-      case send_kind_e::input_datagram:
-        release_input_datagram_send(context->reserved_bytes);
-        return;
-      default:
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        return;
-      }
-    }
-    case QUIC_DATAGRAM_SEND_UNKNOWN:
-    case QUIC_DATAGRAM_SEND_SENT:
-    case QUIC_DATAGRAM_SEND_LOST_SUSPECT:
-      return;
-    default:
-      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      return;
-    }
-  }
-
-  /**
-   * @brief Process one MsQuic connection event.
-   *
-   * @param connection Native connection handle.
-   * @param event Event supplied by MsQuic.
-   * @return Event-specific MsQuic result.
-   */
-  QUIC_STATUS on_connection_event(HQUIC connection,
-                                  QUIC_CONNECTION_EVENT &event) {
-    switch (event.Type) {
-    case QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED:
-      return handle_peer_certificate(reinterpret_cast<const QUIC_BUFFER *>(
-          event.PEER_CERTIFICATE_RECEIVED.Certificate));
-
-    case QUIC_CONNECTION_EVENT_CONNECTED:
-      handle_connected(connection, event.CONNECTED);
-      break;
-
-    case QUIC_CONNECTION_EVENT_PEER_STREAM_STARTED:
-      api_->SetCallbackHandler(
-          event.PEER_STREAM_STARTED.Stream,
-          reinterpret_cast<void *>(rejected_stream_callback), callback_cookie_);
-      api_->StreamShutdown(event.PEER_STREAM_STARTED.Stream,
-                           QUIC_STREAM_SHUTDOWN_FLAG_ABORT,
-                           APP_CODE_PROTOCOL_FAILURE);
-      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      break;
-
-    case QUIC_CONNECTION_EVENT_RESUMPTION_TICKET_RECEIVED: {
-      bool valid_ticket_event = false;
-      bool accepted = false;
+          reinterpret_cast<send_context_t *>(arg)};
+      if (!context)
+        return false;
       {
-        // Serialize the barrier test with Handshake publication so a ticket can
-        // never consume an earlier event sequence or race this state field.
-        std::lock_guard<std::recursive_mutex> callback_lg{callback_lock_};
-        {
-          std::lock_guard state_lg{state_lock_};
-          valid_ticket_event =
-              profile_ == PROFILE_STREAMING && handshake_delivered_ &&
-              phase_ != phase_e::closing && phase_ != phase_e::closed;
-        }
-        valid_ticket_event =
-            valid_ticket_event &&
-            event.RESUMPTION_TICKET_RECEIVED.ResumptionTicket &&
-            event.RESUMPTION_TICKET_RECEIVED.ResumptionTicketLength != 0 &&
-            event.RESUMPTION_TICKET_RECEIVED.ResumptionTicketLength <=
-                MAX_RESUMPTION_TICKET_BYTES;
-        if (valid_ticket_event) {
-          accepted = dispatch_resumption_ticket(std::span<const std::uint8_t>{
-              event.RESUMPTION_TICKET_RECEIVED.ResumptionTicket,
-              event.RESUMPTION_TICKET_RECEIVED.ResumptionTicketLength,
-          });
-        }
+        std::lock_guard lock{state_lock_};
+        if (!budget(context->kind).release(context->reserved_bytes))
+          std::terminate();
       }
-      if (!valid_ticket_event) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        break;
-      }
-      if (!accepted) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
-      }
-      break;
+      return context->kind != send_kind_e::control ||
+             dispatch_send_complete(context->tag, flags & AQ_CANCELED
+                                                      ? STATUS_CANCELLED
+                                                      : STATUS_SUCCESS);
     }
-
-    case QUIC_CONNECTION_EVENT_DATAGRAM_STATE_CHANGED:
-      handle_datagram_state_changed(event.DATAGRAM_STATE_CHANGED.SendEnabled !=
-                                        FALSE,
-                                    event.DATAGRAM_STATE_CHANGED.MaxSendLength);
-      break;
-
-    case QUIC_CONNECTION_EVENT_DATAGRAM_RECEIVED:
-      handle_datagram_received(event.DATAGRAM_RECEIVED.Buffer);
-      break;
-
-    case QUIC_CONNECTION_EVENT_DATAGRAM_SEND_STATE_CHANGED:
-      handle_datagram_send_state(
-          event.DATAGRAM_SEND_STATE_CHANGED.ClientContext,
-          event.DATAGRAM_SEND_STATE_CHANGED.State);
-      break;
-
-    case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT: {
-      std::lock_guard lg{state_lock_};
-      phase_ = phase_e::closing;
-      close_requested_ = true;
-      if (close_status_ == STATUS_SUCCESS) {
-        close_status_ = handshake_delivered_ ? STATUS_TRANSPORT_FAILURE
-                                             : STATUS_TLS_FAILURE;
-        close_app_code_ = 0;
+    case AQ_STREAM_CLOSED: {
+      if (stream == 0) {
+        begin_shutdown(STATUS_SUCCESS, APP_CODE_NORMAL);
+        return true;
       }
-    } break;
-
-    case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_PEER: {
-      std::lock_guard lg{state_lock_};
-      phase_ = phase_e::closing;
-      close_requested_ = true;
-      if (close_status_ == STATUS_SUCCESS) {
-        close_app_code_ = event.SHUTDOWN_INITIATED_BY_PEER.ErrorCode;
-      }
-    } break;
-
-    case QUIC_CONNECTION_EVENT_SHUTDOWN_COMPLETE: {
-      std::int32_t status = STATUS_TRANSPORT_FAILURE;
-      std::uint64_t application_code = 0;
+      std::uint32_t successor;
       {
-        std::lock_guard lg{state_lock_};
-        phase_ = phase_e::closing;
+        std::lock_guard lock{state_lock_};
+        if (close_requested_)
+          return true;
+        if (stream != next_input_stream_id_ || !pending_input_session_wire_id_)
+          return false;
+        successor = std::exchange(pending_input_session_wire_id_, 0);
+        next_input_stream_id_ += 4;
+        input_session_wire_id_ = successor;
+        input_preface_submitted_ = false;
+        input_sender_configured_ = true;
+      }
+      return dispatch_input_sender_ready(successor);
+    }
+    case AQ_CLOSED: {
+      std::int32_t status;
+      std::uint64_t code;
+      {
+        std::lock_guard lock{state_lock_};
+        if (close_status_ == STATUS_SUCCESS && (flags & AQ_FAILED))
+          close_status_ = handshake_delivered_ ? STATUS_TRANSPORT_FAILURE
+                                               : STATUS_TLS_FAILURE;
+        if (flags & AQ_PEER_CLOSE)
+          close_app_code_ = arg;
+        phase_ = phase_e::closed;
         close_requested_ = true;
         status = close_status_;
-        application_code = close_app_code_;
+        code = close_app_code_;
       }
-      dispatch_closed(status, application_code);
+      dispatch_closed(status, code);
       {
-        std::lock_guard lg{state_lock_};
+        std::lock_guard lock{state_lock_};
         cleanup_requested_ = true;
       }
       state_changed_.notify_all();
-    } break;
-
+      return true;
+    }
     default:
-      break;
+      return false;
     }
-    return QUIC_STATUS_SUCCESS;
-  }
-
-  /**
-   * @brief Process a contiguous receive callback after validating MsQuic buffer
-   * accounting.
-   *
-   * @param event Receive event.
-   * @return Whether the event was accepted, malformed, or resource-rejected.
-   */
-  receive_result_e
-  handle_receive(decltype(QUIC_STREAM_EVENT{}.RECEIVE) &event) {
-    if ((event.BufferCount != 0 && !event.Buffers) ||
-        event.TotalBufferLength > MAX_STREAM_RECEIVE_CALLBACK_BYTES ||
-        event.TotalBufferLength >
-            static_cast<std::uint64_t>(
-                std::numeric_limits<std::size_t>::max()) ||
-        event.AbsoluteOffset > std::numeric_limits<std::uint64_t>::max() -
-                                   event.TotalBufferLength) {
-      return receive_result_e::protocol_failure;
-    }
-
-    std::size_t summed = 0;
-    for (std::uint32_t i = 0; i < event.BufferCount; ++i) {
-      const QUIC_BUFFER &buffer = event.Buffers[i];
-      const std::size_t total =
-          static_cast<std::size_t>(event.TotalBufferLength);
-      if ((buffer.Length != 0 && !buffer.Buffer) || summed > total ||
-          buffer.Length > total - summed) {
-        return receive_result_e::protocol_failure;
-      }
-      summed += buffer.Length;
-    }
-    if (summed != event.TotalBufferLength) {
-      return receive_result_e::protocol_failure;
-    }
-
-    // CONNECTED and every post-handshake callback share this outer gate. The
-    // recursive dispatch lock below therefore cannot assign Data an event
-    // sequence until Handshake was accepted and the state barrier was opened.
-    std::lock_guard<std::recursive_mutex> callback_lg{callback_lock_};
-    const bool fin = (event.Flags & QUIC_RECEIVE_FLAG_FIN) != 0;
-    const bool early_data = (event.Flags & QUIC_RECEIVE_FLAG_0_RTT) != 0;
-    {
-      std::lock_guard lg{state_lock_};
-      if (!handshake_delivered_ || phase_ == phase_e::closing ||
-          phase_ == phase_e::closed || cleanup_started_ ||
-          stream0_receive_fin_delivered_ ||
-          event.AbsoluteOffset != stream0_next_receive_offset_) {
-        return receive_result_e::protocol_failure;
-      }
-      stream0_next_receive_offset_ =
-          event.AbsoluteOffset + event.TotalBufferLength;
-      if (fin) {
-        stream0_receive_fin_delivered_ = true;
-      }
-    }
-
-    std::vector<std::uint8_t> bytes(summed);
-    cleanse_guard_t bytes_guard{bytes};
-    std::size_t cursor = 0;
-    for (std::uint32_t i = 0; i < event.BufferCount; ++i) {
-      const QUIC_BUFFER &buffer = event.Buffers[i];
-      if (buffer.Length != 0) {
-        std::copy_n(buffer.Buffer, buffer.Length, bytes.data() + cursor);
-      }
-      cursor += buffer.Length;
-    }
-    return dispatch_stream_data(event.AbsoluteOffset, bytes, fin, early_data)
-               ? receive_result_e::accepted
-               : receive_result_e::resource_rejected;
-  }
-
-  /**
-   * @brief Process one MsQuic stream-0 event.
-   *
-   * @param stream Native stream handle.
-   * @param event Event supplied by MsQuic.
-   * @return Success after consuming the event.
-   */
-  QUIC_STATUS on_stream_event(HQUIC stream, QUIC_STREAM_EVENT &event) {
-    switch (event.Type) {
-    case QUIC_STREAM_EVENT_START_COMPLETE:
-      if (QUIC_FAILED(event.START_COMPLETE.Status) ||
-          event.START_COMPLETE.ID != 0) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      }
-      break;
-
-    case QUIC_STREAM_EVENT_RECEIVE:
-      switch (handle_receive(event.RECEIVE)) {
-      case receive_result_e::accepted:
-        break;
-      case receive_result_e::protocol_failure:
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        break;
-      case receive_result_e::resource_rejected:
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
-        break;
-      }
-      break;
-
-    case QUIC_STREAM_EVENT_SEND_COMPLETE: {
-      std::unique_ptr<send_context_t> context{
-          static_cast<send_context_t *>(event.SEND_COMPLETE.ClientContext)};
-      if (!context) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        break;
-      }
-      if (context->kind == send_kind_e::early_hello) {
-        // The pre-start logical Hello has no actor-visible send tag. MsQuic
-        // retransmits the same STREAM range with 1-RTT protection when early
-        // data is rejected, so completion must never trigger an application
-        // resend or masquerade as Client Proof completion.
-        break;
-      }
-      if (context->kind != send_kind_e::control) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        break;
-      }
-      release_outbound_send(context->reserved_bytes);
-      const std::int32_t status =
-          event.SEND_COMPLETE.Canceled ? STATUS_CANCELLED : STATUS_SUCCESS;
-      if (!dispatch_send_complete(context->tag, status)) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
-      }
-    } break;
-
-    case QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN: {
-      std::uint64_t offset = 0;
-      bool need_fin = false;
-      {
-        std::lock_guard lg{state_lock_};
-        if (!stream0_receive_fin_delivered_) {
-          stream0_receive_fin_delivered_ = true;
-          offset = stream0_next_receive_offset_;
-          need_fin = true;
-        }
-      }
-      if (need_fin &&
-          !dispatch_stream_data(offset, std::span<const std::uint8_t>{}, true,
-                                false)) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
-      }
-    } break;
-
-    case QUIC_STREAM_EVENT_PEER_SEND_ABORTED:
-    case QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED:
-      begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      break;
-
-    case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE: {
-      bool shutdown_connection = false;
-      std::int32_t shutdown_status = STATUS_SUCCESS;
-      std::uint64_t shutdown_code = APP_CODE_NORMAL;
-      {
-        std::lock_guard lg{state_lock_};
-        if (!cleanup_started_) {
-          if (stream0_ == stream) {
-            stream0_ = nullptr;
-          }
-          if (!retired_stream0_) {
-            retired_stream0_ = stream;
-          } else if (retired_stream0_ != stream &&
-                     close_status_ == STATUS_SUCCESS) {
-            close_status_ = STATUS_PROTOCOL_FAILURE;
-            close_app_code_ = APP_CODE_PROTOCOL_FAILURE;
-          }
-          shutdown_connection =
-              !close_requested_ && !event.SHUTDOWN_COMPLETE.ConnectionShutdown;
-          if (shutdown_connection) {
-            if (QUIC_FAILED(event.SHUTDOWN_COMPLETE.ConnectionCloseStatus)) {
-              shutdown_status = STATUS_TRANSPORT_FAILURE;
-              shutdown_code = APP_CODE_PROTOCOL_FAILURE;
-            } else if (!local_fin_submitted_ ||
-                       !stream0_receive_fin_delivered_) {
-              shutdown_status = STATUS_PROTOCOL_FAILURE;
-              shutdown_code = APP_CODE_PROTOCOL_FAILURE;
-            }
-          }
-        }
-      }
-      if (shutdown_connection) {
-        begin_shutdown(shutdown_status, shutdown_code);
-      }
-    } break;
-
-    default:
-      break;
-    }
-    return QUIC_STATUS_SUCCESS;
-  }
-
-  /**
-   * @brief Process one client-initiated Reliable Input Lane event.
-   *
-   * @param stream Native unidirectional stream.
-   * @param event Event supplied by MsQuic.
-   * @return Success after consuming the event.
-   */
-  QUIC_STATUS on_input_stream_event(HQUIC stream,
-                                    QUIC_STREAM_EVENT &event) noexcept {
-    switch (event.Type) {
-    case QUIC_STREAM_EVENT_START_COMPLETE: {
-      bool invalid = false;
-      {
-        std::lock_guard lg{state_lock_};
-        invalid = input_stream_ != stream ||
-                  QUIC_FAILED(event.START_COMPLETE.Status) ||
-                  active_input_stream_id_ == 0 ||
-                  event.START_COMPLETE.ID != active_input_stream_id_;
-      }
-      if (invalid) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      }
-    } break;
-
-    case QUIC_STREAM_EVENT_SEND_COMPLETE: {
-      std::unique_ptr<send_context_t> context{
-          static_cast<send_context_t *>(event.SEND_COMPLETE.ClientContext)};
-      if (!context || context->kind != send_kind_e::reliable_input) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        break;
-      }
-      release_outbound_send(context->reserved_bytes);
-      if (event.SEND_COMPLETE.Canceled) {
-        bool cancellation_expected = false;
-        {
-          std::lock_guard lg{state_lock_};
-          cancellation_expected = close_requested_ || cleanup_started_ ||
-                                  pending_input_session_wire_id_ != 0;
-        }
-        if (!cancellation_expected) {
-          begin_shutdown(STATUS_TRANSPORT_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-        }
-      }
-    } break;
-
-    case QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED: {
-      bool retiring = false;
-      {
-        std::lock_guard lg{state_lock_};
-        retiring =
-            input_stream_ == stream && pending_input_session_wire_id_ != 0;
-      }
-      if (!retiring) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      }
-    } break;
-
-    case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE: {
-      bool shutdown_connection = false;
-      bool close_retired_stream = false;
-      bool replacement_exhausted = false;
-      std::uint32_t successor_session_wire_id = 0;
-      const QUIC_API_TABLE *api = nullptr;
-      {
-        std::lock_guard lg{state_lock_};
-        if (!cleanup_started_) {
-          const bool replacement_retirement =
-              input_stream_ == stream && pending_input_session_wire_id_ != 0 &&
-              !close_requested_ && !event.SHUTDOWN_COMPLETE.ConnectionShutdown;
-          if (replacement_retirement && api_ &&
-              active_input_stream_id_ <= MAX_QUIC_STREAM_ID - 4) {
-            successor_session_wire_id = pending_input_session_wire_id_;
-            pending_input_session_wire_id_ = 0;
-            input_stream_ = nullptr;
-            input_stream_opened_ = false;
-            input_preface_submitted_ = false;
-            next_input_stream_id_ = active_input_stream_id_ + 4;
-            active_input_stream_id_ = 0;
-            input_session_wire_id_ = successor_session_wire_id;
-            input_sender_configured_ = true;
-            realtime_input_enabled_ = true;
-            api = api_;
-            close_retired_stream = api != nullptr;
-          } else if (replacement_retirement) {
-            replacement_exhausted = true;
-          } else {
-            if (input_stream_ == stream) {
-              input_stream_ = nullptr;
-              active_input_stream_id_ = 0;
-            }
-            if (!retired_input_stream_) {
-              retired_input_stream_ = stream;
-            } else if (retired_input_stream_ != stream &&
-                       close_status_ == STATUS_SUCCESS) {
-              close_status_ = STATUS_PROTOCOL_FAILURE;
-              close_app_code_ = APP_CODE_PROTOCOL_FAILURE;
-            }
-            shutdown_connection = !close_requested_ &&
-                                  !event.SHUTDOWN_COMPLETE.ConnectionShutdown;
-          }
-        }
-      }
-      if (close_retired_stream) {
-        api->StreamClose(stream);
-      }
-      if (successor_session_wire_id != 0 &&
-          !dispatch_input_sender_ready(successor_session_wire_id)) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_RESOURCE_LIMIT);
-      }
-      if (replacement_exhausted) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      }
-      if (shutdown_connection) {
-        begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      }
-    } break;
-
-    case QUIC_STREAM_EVENT_RECEIVE:
-      event.RECEIVE.TotalBufferLength = 0;
-      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      break;
-
-    case QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN:
-    case QUIC_STREAM_EVENT_PEER_SEND_ABORTED:
-      begin_shutdown(STATUS_PROTOCOL_FAILURE, APP_CODE_PROTOCOL_FAILURE);
-      break;
-
-    default:
-      break;
-    }
-    return QUIC_STATUS_SUCCESS;
-  }
-
-  /**
-   * @brief Contain all exceptions at the MsQuic connection callback boundary.
-   *
-   * @param connection Native connection handle.
-   * @param context Callback cookie.
-   * @param event Native event.
-   * @return Event-specific status or an internal failure.
-   */
-  static QUIC_STATUS QUIC_API connection_callback(
-      HQUIC connection, void *context, QUIC_CONNECTION_EVENT *event) noexcept {
-    auto *cookie = static_cast<callback_cookie_t *>(context);
-    if (!cookie || !cookie->owner || !event) {
-      return QUIC_STATUS_INVALID_PARAMETER;
-    }
-    try {
-      return cookie->owner->on_connection_event(connection, *event);
-    } catch (...) {
-      cookie->owner->record_failure(STATUS_TRANSPORT_FAILURE,
-                                    APP_CODE_PROTOCOL_FAILURE);
-      if (event->Type == QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED) {
-        return QUIC_STATUS_BAD_CERTIFICATE;
-      }
-      cookie->owner->begin_shutdown(STATUS_TRANSPORT_FAILURE,
-                                    APP_CODE_PROTOCOL_FAILURE);
-      return QUIC_STATUS_SUCCESS;
-    }
-  }
-
-  /**
-   * @brief Contain all exceptions at the MsQuic stream callback boundary.
-   *
-   * @param stream Native stream handle.
-   * @param context Shared connection callback cookie.
-   * @param event Native event.
-   * @return Event-specific status.
-   */
-  static QUIC_STATUS QUIC_API stream_callback(
-      HQUIC stream, void *context, QUIC_STREAM_EVENT *event) noexcept {
-    auto *cookie = static_cast<callback_cookie_t *>(context);
-    if (!cookie || !cookie->owner || !event) {
-      return QUIC_STATUS_INVALID_PARAMETER;
-    }
-    try {
-      return cookie->owner->on_stream_event(stream, *event);
-    } catch (...) {
-      cookie->owner->begin_shutdown(STATUS_TRANSPORT_FAILURE,
-                                    APP_CODE_PROTOCOL_FAILURE);
-      return QUIC_STATUS_SUCCESS;
-    }
-  }
-
-  /**
-   * @brief Contain Reliable Input callback exceptions at the native boundary.
-   *
-   * @param stream Native unidirectional input stream.
-   * @param context Shared connection callback cookie.
-   * @param event Native event.
-   * @return Event-specific status.
-   */
-  static QUIC_STATUS QUIC_API input_stream_callback(
-      HQUIC stream, void *context, QUIC_STREAM_EVENT *event) noexcept {
-    auto *cookie = static_cast<callback_cookie_t *>(context);
-    if (!cookie || !cookie->owner || !event) {
-      return QUIC_STATUS_INVALID_PARAMETER;
-    }
-    try {
-      return cookie->owner->on_input_stream_event(stream, *event);
-    } catch (...) {
-      cookie->owner->begin_shutdown(STATUS_TRANSPORT_FAILURE,
-                                    APP_CODE_PROTOCOL_FAILURE);
-      return QUIC_STATUS_SUCCESS;
-    }
-  }
-
-  /**
-   * @brief Drain and close a forbidden peer-created stream safely.
-   *
-   * @param stream Rejected native stream.
-   * @param context Shared connection callback cookie.
-   * @param event Native stream event.
-   * @return Success after refusing receive ownership.
-   */
-  static QUIC_STATUS QUIC_API rejected_stream_callback(
-      HQUIC stream, void *context, QUIC_STREAM_EVENT *event) noexcept {
-    auto *cookie = static_cast<callback_cookie_t *>(context);
-    if (cookie && cookie->owner && event &&
-        event->Type == QUIC_STREAM_EVENT_RECEIVE) {
-      event->RECEIVE.TotalBufferLength = 0;
-    }
-    if (cookie && cookie->owner && event &&
-        event->Type == QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE &&
-        !event->SHUTDOWN_COMPLETE.AppCloseInProgress) {
-      const QUIC_API_TABLE *api = cookie->owner->api_;
-      if (api) {
-        api->StreamClose(stream);
-      }
-    }
-    return QUIC_STATUS_SUCCESS;
   }
 
   JavaVM *vm_{};       ///< Process Java VM.
@@ -3610,27 +2028,15 @@ private:
 
   std::mutex state_lock_; ///< Native state and handle lock.
   std::condition_variable
-      state_changed_; ///< Cleanup and public-call drain notification.
-  std::mutex
-      send_lock_; ///< Serializes stream creation, FIN, and send submission.
+      state_changed_;     ///< Cleanup and public-call drain notification.
   std::mutex media_lock_; ///< Serializes active/prepared routing, reassembly,
                           ///< decode, promotion, reset, and retirement.
   std::recursive_mutex
       callback_lock_; ///< Serializes all Java event types, including reentry.
   phase_e phase_{phase_e::created}; ///< Current lifecycle phase.
-  const QUIC_API_TABLE *api_{};     ///< Open pinned MsQuic API table.
-  HQUIC registration_{};            ///< MsQuic client registration.
-  HQUIC configuration_{};           ///< One-ALPN client configuration.
-  HQUIC connection_{};              ///< Active native connection.
-  HQUIC stream0_{}; ///< Sole client-initiated bidirectional control stream.
-  HQUIC retired_stream0_{}; ///< Terminal stream awaiting public-call rundown.
-  HQUIC input_stream_{}; ///< Sole client-initiated unidirectional input stream.
-  HQUIC retired_input_stream_{}; ///< Terminal input stream awaiting cleanup.
-  callback_cookie_t
-      *callback_cookie_{};        ///< Cookie deleted after `ConnectionClose`.
-  spki_sha256_t expected_spki_{}; ///< Exact Host identity pin.
-  spki_sha256_t peer_spki_{};     ///< Verified Host identity delivered to Java.
-  std::int32_t profile_{-1};      ///< Pairing or streaming profile.
+  AqClient *transport_{};
+  spki_sha256_t expected_spki_{};             ///< Exact Host identity pin.
+  std::int32_t profile_{-1};                  ///< Pairing or streaming profile.
   std::int32_t close_status_{STATUS_SUCCESS}; ///< First terminal status.
   std::uint64_t close_app_code_{}; ///< Peer or local application close code.
   std::uint64_t
@@ -3639,19 +2045,16 @@ private:
       input_session_wire_id_{}; ///< Exact configured direct-display session.
   std::uint32_t pending_input_session_wire_id_{}; ///< Successor awaiting
                                                   ///< predecessor lane retire.
-  std::uint64_t next_input_stream_id_{2};  ///< Next protocol Reliable Input
-                                           ///< client-unidirectional lane ID.
-  std::uint64_t active_input_stream_id_{}; ///< Open lane's exact QUIC stream
-                                           ///< identifier before retirement.
+  std::uint64_t next_input_stream_id_{2}; ///< Next protocol Reliable Input
+                                          ///< client-unidirectional lane ID.
   std::uint64_t next_event_sequence_{
       1}; ///< Shared strictly increasing Java event sequence.
-  std::size_t active_native_calls_{}; ///< Public calls that cleanup must drain.
-  std::int64_t registry_handle_{};    ///< Opaque lease removed automatically at
-                                      ///< terminal cleanup.
+  std::int64_t registry_handle_{}; ///< Opaque lease removed automatically at
+                                   ///< terminal cleanup.
   send_budget_t outbound_send_budget_{
       MAX_OUTSTANDING_STREAM_SENDS,
       MAX_OUTSTANDING_STREAM_SEND_BYTES,
-  }; ///< Outstanding MsQuic send ownership protected by `state_lock_`.
+  }; ///< Outstanding quiche send ownership protected by `state_lock_`.
   send_budget_t input_datagram_send_budget_{
       MAX_OUTSTANDING_INPUT_DATAGRAM_SENDS,
       MAX_OUTSTANDING_INPUT_DATAGRAM_SEND_BYTES,
@@ -3667,27 +2070,19 @@ private:
   std::array<std::uint32_t, MAX_RETIRED_MEDIA_GENERATIONS>
       retired_media_wire_ids_{}; ///< Bounded recently retired selector ring.
   std::size_t next_retired_media_wire_id_{}; ///< Next retirement ring slot.
-  bool released_{};    ///< Java-owner lease was dropped.
-  bool close_requested_{};     ///< Any local or peer close was observed.
-  bool shutdown_sent_{};       ///< `ConnectionShutdown` was invoked.
-  bool start_call_returned_{}; ///< `ConnectionStart` can no longer race close.
-  bool start_accepted_{};      ///< `ConnectionStart` accepted the asynchronous
-                               ///< attempt.
-  bool cleanup_requested_{};   ///< Worker may close the native handle.
-  bool cleanup_started_{};     ///< New public native calls are forbidden.
+  bool released_{};                          ///< Java-owner lease was dropped.
+  bool close_requested_{};           ///< Any local or peer close was observed.
+  bool cleanup_requested_{};         ///< Worker may close the native handle.
+  bool cleanup_started_{};           ///< New public native calls are forbidden.
   bool peer_certificate_verified_{}; ///< Portable leaf exactly matched the Host
                                      ///< pin.
-  bool handshake_exporter_attempted_{}; ///< Regular exporter has its single
-                                        ///< allowed attempt.
   bool handshake_delivered_{}; ///< Handshake callback admission barrier opened.
   bool early_admission_attempted_{}; ///< Ticket and Early Hello were staged
                                      ///< before ConnectionStart.
-  bool stream0_opened_{}; ///< Stream 0 was allocated and cannot be recreated.
-  bool input_stream_opened_{};     ///< Reliable Input Lane was allocated once.
-  bool input_preface_submitted_{}; ///< First input send included its preface.
-  bool input_sender_configured_{}; ///< SESSION_READY bound the input sender.
+  bool input_preface_submitted_{};   ///< First input send included its preface.
+  bool input_sender_configured_{};   ///< SESSION_READY bound the input sender.
   bool realtime_input_enabled_{}; ///< Input DATAGRAM capability was negotiated.
-  bool datagram_send_enabled_{};  ///< MsQuic currently permits DATAGRAM sends.
+  bool datagram_send_enabled_{};  ///< quiche currently permits DATAGRAM sends.
   std::uint16_t
       datagram_max_send_length_{}; ///< Current peer-negotiated payload ceiling.
   bool local_fin_submitted_{};     ///< No additional local sends are allowed.
@@ -3940,7 +2335,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
  * @param resumption_ticket Optional burned opaque Streaming ticket.
  * @param early_hello Optional exact Control preface and CLIENT_HELLO paired
  * with `resumption_ticket`.
- * @return Whether the asynchronous MsQuic attempt was accepted.
+ * @return Whether the asynchronous quiche attempt was accepted.
  */
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeStart(
@@ -4033,7 +2428,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeStart(
  * @param payload Bytes copied before returning.
  * @param fin Whether to finish the local stream direction.
  * @param tag Opaque completion correlation tag.
- * @return Whether MsQuic accepted the owned send context.
+ * @return Whether quiche accepted the owned send context.
  */
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeSendStream0(

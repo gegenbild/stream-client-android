@@ -1,4 +1,7 @@
-use super::{Bytes, Command, DATAGRAM, Events, OPEN, Send, Shared, Start};
+use super::{
+    Bytes, Command, DATAGRAM, Event, Events, OPEN, PEER_CLOSED, Send, Shared, Start,
+    TRANSPORT_FAILED,
+};
 use boring::rand::rand_bytes;
 use boring::ssl::{SslAlert, SslContextBuilder, SslMethod, SslVerifyError, SslVerifyMode};
 use quiche::{Connection, ConnectionId};
@@ -27,6 +30,19 @@ pub(super) fn routed_socket(peer: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
+// A connected datagram socket may report a delayed ICMP error while Android
+// changes its default network. QUIC can retransmit over the replacement path.
+fn temporary_path_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::AddrNotAvailable
+            | ErrorKind::NetworkDown
+    )
+}
+
 fn config(streaming: bool, alpn: &[u8], events: Events) -> Result<quiche::Config> {
     let mut tls = SslContextBuilder::new(SslMethod::tls())?;
     tls.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
@@ -34,7 +50,7 @@ fn config(streaming: bool, alpn: &[u8], events: Events) -> Result<quiche::Config
             .peer_cert_chain()
             .and_then(|chain| chain.get(0))
             .and_then(|cert| cert.to_der().ok())
-            .is_some_and(|der| events.emit(1, 0, 0, 0, &der));
+            .is_some_and(|der| events.emit(Event::Certificate, 0, 0, 0, &der));
         if accepted {
             Ok(())
         } else {
@@ -84,7 +100,10 @@ impl App {
                 "EXPORTER-Sunshine-Client-Auth-v1",
                 None,
             )?;
-            if !self.events.emit(2, 0, c.is_resumed() as u64, 0, &key[..]) {
+            if !self
+                .events
+                .emit(Event::Connected, 0, c.is_resumed() as u64, 0, &key[..])
+            {
                 return Err("handshake callback failed".into());
             }
             self.connected = true;
@@ -93,7 +112,7 @@ impl App {
             if let Some(ticket) = c.session()
                 && ticket != &self.ticket[..]
             {
-                if !self.events.emit(3, 0, 0, 0, ticket) {
+                if !self.events.emit(Event::Ticket, 0, 0, 0, ticket) {
                     return Err("ticket callback failed".into());
                 }
                 self.ticket = Zeroizing::new(ticket.to_vec());
@@ -101,7 +120,8 @@ impl App {
             let limit = c.dgram_max_writable_len().unwrap_or(0);
             if limit != self.limit {
                 self.limit = limit;
-                self.events.emit(6, 0, limit as u64, 0, &[]);
+                self.events
+                    .emit(Event::DatagramLimit, 0, limit as u64, 0, &[]);
             }
         }
         let mut buf = [0; 16384];
@@ -121,10 +141,13 @@ impl App {
                 {
                     return Err("unexpected early stream response".into());
                 }
-                if !self
-                    .events
-                    .emit(4, 0, self.offset, u32::from(r.fin.is_some()), &buf[..r.len])
-                {
+                if !self.events.emit(
+                    Event::Control,
+                    0,
+                    self.offset,
+                    u32::from(r.fin.is_some()),
+                    &buf[..r.len],
+                ) {
                     return Err("stream callback failed".into());
                 }
                 self.offset += r.len as u64;
@@ -134,13 +157,13 @@ impl App {
             }
         }
         while let Ok(data) = c.dgram_recv_buf() {
-            if !self.events.emit(5, 0, 0, 0, &data) {
+            if !self.events.emit(Event::Datagram, 0, 0, 0, &data) {
                 return Err("DATAGRAM callback failed".into());
             }
         }
         self.closing_streams.retain(|&stream| {
             if c.stream_closed(stream) {
-                self.events.emit(8, stream, 0, 0, &[]);
+                self.events.emit(Event::StreamClosed, stream, 0, 0, &[]);
                 false
             } else {
                 true
@@ -292,6 +315,7 @@ pub(super) fn drive(
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if temporary_path_error(&e) => break,
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -321,7 +345,15 @@ pub(super) fn drive(
         for _ in 0..128 {
             if outgoing.is_none() {
                 match c.send(&mut wire) {
-                    Ok(sent) => outgoing = Some(sent),
+                    Ok(sent) => {
+                        outgoing = Some(sent);
+                        // The first send drives TLS and installs the 0-RTT key.
+                        // Submit the pre-staged Hello before waiting for the peer's
+                        // ServerHello, even when it answers over loopback.
+                        if !app.connected && c.is_in_early_data() && !app.writes.is_empty() {
+                            app.send(&mut c)?;
+                        }
+                    }
                     Err(quiche::Error::Done) => break,
                     Err(e) => return Err(e.into()),
                 }
@@ -343,14 +375,26 @@ pub(super) fn drive(
                     break;
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                _ => return Err("UDP send failed".into()),
+                Err(e) if temporary_path_error(&e) => {
+                    outgoing = None;
+                }
+                Err(e) => return Err(e.into()),
+                Ok(_) => return Err("incomplete UDP datagram".into()),
             }
         }
         if let Some(e) = c.peer_error() {
-            return Ok((e.error_code, 8));
+            return Ok(if e.is_app {
+                (e.error_code, PEER_CLOSED)
+            } else {
+                (0, TRANSPORT_FAILED)
+            });
         }
         if c.is_closed() || c.is_draining() {
-            return Ok(if close != OPEN { (close, 0) } else { (0, 16) });
+            return Ok(if close != OPEN {
+                (close, 0)
+            } else {
+                (0, TRANSPORT_FAILED)
+            });
         }
         if close != OPEN && outgoing.is_none() {
             return Ok((close, 0));

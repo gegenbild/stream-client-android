@@ -10,7 +10,7 @@ import java.util.concurrent.TimeUnit
  * Fixed process-local limits for opaque TLS Early Admission tickets.
  */
 internal object EarlyAdmissionTicketLimits {
-    /** Largest opaque MsQuic ticket retained by Artemis. */
+    /** Largest opaque quiche ticket retained by Artemis. */
     const val MAXIMUM_TICKET_BYTES = 16 * 1024
 
     /** Maximum number of distinct Host/Principal/Credential tuples. */

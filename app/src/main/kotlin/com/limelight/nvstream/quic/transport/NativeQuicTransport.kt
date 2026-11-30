@@ -691,7 +691,7 @@ class NativeQuicTransport internal constructor(
     /**
      * Atomically expose one successor input binding completed by native lane retirement.
      *
-     * <p>This method intentionally uses only atomics because MsQuic may complete retirement on a
+     * <p>This method intentionally uses only atomics because quiche may complete retirement on a
      * callback thread while the initiating JNI call still owns [nativeCallLock].
      *
      * @param sessionWireId Exact pending successor wire identifier.
@@ -938,10 +938,10 @@ class NativeQuicTransport internal constructor(
         private var accepting = true
 
         /**
-         * Verify the portable Host leaf certificate synchronously for the MsQuic TLS callback.
+         * Verify the portable Host leaf certificate synchronously for the quiche TLS callback.
          *
          * <p>Both JNI arrays transfer to this method and are overwritten before it returns. This
-         * callback deliberately bypasses the event executor: MsQuic requires the certificate
+         * callback deliberately bypasses the event executor: quiche requires the certificate
          * verdict before TLS may continue, while all post-handshake events remain serialized by
          * [submit].
          *
@@ -1020,7 +1020,7 @@ class NativeQuicTransport internal constructor(
          * event remains process-local and has no authority until the Streaming actor reaches its
          * complete admission READY state.
          *
-         * @param ticket Nonempty bounded opaque MsQuic ticket; ownership transfers here.
+         * @param ticket Nonempty bounded opaque quiche ticket; ownership transfers here.
          * @param eventSeq Native-assigned connection event sequence.
          * @return Whether the bounded Kotlin dispatcher accepted the event.
          */

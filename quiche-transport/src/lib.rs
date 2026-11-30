@@ -16,6 +16,25 @@ const MAX_SESSION: usize = 64 * 1024;
 const MAX_DATAGRAM: usize = 65535;
 const DATAGRAM: u64 = u64::MAX;
 type Bytes = Zeroizing<Vec<u8>>;
+
+// Discriminants and flag bits are the stable C ABI declared in
+// include/artemis_quiche_transport.h.
+#[repr(u32)]
+#[derive(Clone, Copy)]
+enum Event {
+    Certificate = 1,
+    Connected,
+    Ticket,
+    Control,
+    Datagram,
+    DatagramLimit,
+    SendComplete,
+    StreamClosed,
+    Closed,
+}
+const CANCELED: u32 = 4;
+const PEER_CLOSED: u32 = 8;
+const TRANSPORT_FAILED: u32 = 16;
 type Callback = unsafe extern "C" fn(*mut c_void, u32, u64, u64, u32, *const u8, usize) -> bool;
 
 #[derive(Clone, Copy)]
@@ -25,11 +44,11 @@ struct Events {
 }
 
 impl Events {
-    fn emit(self, event: u32, stream: u64, arg: u64, flags: u32, bytes: &[u8]) -> bool {
+    fn emit(self, event: Event, stream: u64, arg: u64, flags: u32, bytes: &[u8]) -> bool {
         unsafe {
             (self.callback)(
                 self.context as _,
-                event,
+                event as u32,
                 stream,
                 arg,
                 flags,
@@ -60,10 +79,10 @@ impl Send {
         let token = std::mem::take(&mut self.token);
         if token != 0 {
             self.events.emit(
-                7,
+                Event::SendComplete,
                 self.stream,
                 token as u64,
-                if canceled { 4 } else { 0 },
+                if canceled { CANCELED } else { 0 },
                 &[],
             );
         }
@@ -138,6 +157,8 @@ pub extern "C" fn aq_new(context: *mut c_void, callback: Option<Callback>) -> *m
     }))
 }
 
+/// # Safety
+/// The client must remain live throughout the call. Host is NUL-terminated. Both input byte spans are readable for their declared lengths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aq_start(
     p: *mut AqClient,
@@ -193,8 +214,8 @@ pub unsafe extern "C" fn aq_start(
             for cmd in rx.try_iter() {
                 drop(cmd);
             }
-            let (code, flags) = result.unwrap_or((0, 16));
-            events.emit(9, 0, code, flags, &[]);
+            let (code, flags) = result.unwrap_or((0, TRANSPORT_FAILED));
+            events.emit(Event::Closed, 0, code, flags, &[]);
         })
     else {
         return false;
@@ -233,6 +254,8 @@ impl AqClient {
     }
 }
 
+/// # Safety
+/// The client must remain live throughout the call. The byte span is readable. A nonzero accepted token remains owned by the worker until a completion callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aq_send(
     p: *mut AqClient,
@@ -252,6 +275,8 @@ pub unsafe extern "C" fn aq_send(
         .is_some_and(|bytes| client.send(stream, bytes, fin, token))
 }
 
+/// # Safety
+/// The client must remain live throughout the call. The byte span is readable. An accepted token has the same ownership as in aq_send.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aq_datagram(
     p: *mut AqClient,
@@ -267,6 +292,8 @@ pub unsafe extern "C" fn aq_datagram(
             .is_some_and(|bytes| client.send(DATAGRAM, bytes, false, token))
 }
 
+/// # Safety
+/// The client must remain live throughout the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aq_follow_route(p: *mut AqClient) -> bool {
     let Some(c) = (unsafe { p.as_ref() }) else {
@@ -294,6 +321,8 @@ pub unsafe extern "C" fn aq_follow_route(p: *mut AqClient) -> bool {
     accepted
 }
 
+/// # Safety
+/// The client must remain live throughout the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aq_close(p: *mut AqClient, code: u64) {
     if let Some(c) = unsafe { p.as_ref() } {
@@ -307,6 +336,8 @@ pub unsafe extern "C" fn aq_close(p: *mut AqClient, code: u64) {
     }
 }
 
+/// # Safety
+/// The caller exclusively owns this handle, has drained external operations, and is not running on its callback thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aq_free(p: *mut AqClient) {
     if p.is_null() {

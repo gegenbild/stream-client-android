@@ -17,7 +17,7 @@ internal object HostCertificatePinVerifier {
     /**
      * Parse and verify one portable Host certificate.
      *
-     * @param certificateDer Complete canonical DER encoding supplied by MsQuic.
+     * @param certificateDer Complete canonical DER encoding supplied by quiche.
      * @param expectedSpkiSha256 Exact 32-byte paired Host SPKI digest.
      * @return A stable [QuicNativeStatus] result.
      */
