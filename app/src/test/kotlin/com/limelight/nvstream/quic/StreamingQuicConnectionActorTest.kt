@@ -516,6 +516,93 @@ class StreamingQuicConnectionActorTest {
         }
     }
 
+    @Test
+    fun cursorChannelsKeepEarlyShapeAndLatestPositionAcrossSequenceWrap() {
+        val extensions = DisplayCatalogSnapshot.EXT_CURSOR or DisplayCatalogSnapshot.EXT_CURSOR_CHANNELS
+        val fixture = Fixture(offeredDisplayExtensions = extensions, actorQueueCapacity = 2)
+        try {
+            fixture.becomeReady()
+            assertEquals(3L, fixture.actor.sendGetDisplayListRequest())
+            fixture.controlCodec.displayCatalogSnapshot = DisplayCatalogSnapshot(3, 7, emptyList())
+            val catalog = ByteBuffer.allocate(32).putShort(1).putShort(0).putInt(8).putLong(7)
+                .putShort(3).putShort(0).putInt(8).putLong(extensions).array()
+            fixture.emitNextDirectControlFrame(controlResponseFrame(0x0204, 3, catalog))
+            assertTrue(waitUntil { fixture.displayCatalogs.size == 1 })
+
+            val response = startSessionResponse(correlationId = 4)
+            fixture.controlCodec.startSessionResponse = response
+            assertEquals(4L, fixture.actor.sendStartSessionRequest(startSessionRequest()))
+            fixture.emitNextDirectControlFrame(controlResponseFrame(0x0320, 4, byteArrayOf(9)))
+            assertTrue(waitUntil { fixture.startSessionSuccesses.size == 1 })
+            val ready = SessionReadyRequest(response.copySessionId(), response.sessionWireId, response.mediaEpoch,
+                1_000, 960, DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES)
+            assertEquals(5L, fixture.actor.sendSessionReadyRequest(ready))
+            fun updates() = fixture.events.filterIsInstance<StreamingConnectionEvent.CursorUpdated>()
+            val wire = response.sessionWireId.toInt()
+            fun position(id: Int, sequence: Int, x: Int) = ByteBuffer.allocate(32)
+                .putInt(9 shl 24).putInt(id).putInt(0).putInt(sequence)
+                .putInt(800).putInt(600).putInt(x).putInt(7).array()
+            fun shape(sequence: Int, color: Int) = ByteBuffer.allocate(100)
+                .putInt(0x53514d31).putShort(0x0335).putShort(4).putInt(76).putInt(0).putLong(0)
+                .putShort(1).putShort(0).putInt(4).putInt(wire)
+                .putShort(2).putShort(0).putInt(4).putInt(sequence)
+                .putShort(3).putShort(0).putInt(16).putInt(800).putInt(600).putInt(9).putInt(7)
+                .putShort(4).putShort(0).putInt(20).putShort(1).putShort(1)
+                .putInt(0).putInt(0).putShort(1).putShort(1).putInt(color).array()
+
+            fixture.transport.emitCursor(shape(-2, 1))
+            fixture.transport.emitCursor(position(wire, 1, 20))
+            fixture.transport.emitCursor(position(wire + 1, 2, 99))
+            fixture.awaitActor()
+            assertTrue(updates().isEmpty())
+            fixture.emitNextDirectControlFrame(controlResponseFrame(0x0321, 5, ByteArray(0)))
+            assertTrue(waitUntil { updates().size == 1 })
+            assertEquals(20, updates().single().cursor.x)
+            assertArrayEquals(byteArrayOf(0, 0, 0, 1), updates().single().cursor.shape!!.copyBgra())
+            assertTrue(fixture.events.indexOf(fixture.sessionReadySuccesses.single()) <
+                fixture.events.indexOf(updates().single()))
+
+            fixture.transport.emitCursor(position(wire, -1, 10))
+            fixture.transport.emitCursor(shape(-1, 2))
+            fixture.awaitActor()
+            assertEquals(2, updates().size)
+            assertEquals(20, updates().last().cursor.x)
+            assertArrayEquals(byteArrayOf(0, 0, 0, 2), updates().last().cursor.shape!!.copyBgra())
+            // Hold the actor while the position, shape and control deliveries contend for capacity.
+            assertEquals(6L, fixture.actor.sendGetDisplayListRequest())
+            fixture.controlCodec.displayCatalogSnapshot = DisplayCatalogSnapshot(6, 7, emptyList())
+            val entered = java.util.concurrent.CountDownLatch(1)
+            val unblock = java.util.concurrent.CountDownLatch(1)
+            actorExecutor(fixture.actor).execute {
+                entered.countDown()
+                unblock.await(5, TimeUnit.SECONDS)
+            }
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                for (i in 2..200) fixture.transport.emitCursor(position(wire, i, i))
+                fixture.transport.emitCursor(shape(201, 3))
+                fixture.emitNextDirectControlFrame(controlResponseFrame(0x0204, 6, catalog))
+                for (i in 202..400) fixture.transport.emitCursor(position(wire, i, i))
+                fixture.transport.emitCursor(position(wire, 399, 999))
+            } finally {
+                unblock.countDown()
+            }
+            assertTrue(waitUntil { updates().size >= 4 || fixture.failed.get() != null })
+            assertEquals(4, updates().size)
+            val shapeUpdate = updates()[2]
+            assertArrayEquals(byteArrayOf(0, 0, 0, 3), shapeUpdate.cursor.shape!!.copyBgra())
+            assertEquals(400, updates().last().cursor.x)
+            assertNull(updates().last().cursor.shape)
+            val catalogEvent = fixture.displayCatalogs.last()
+            assertEquals(6L, catalogEvent.snapshot.correlationId)
+            assertTrue(fixture.events.indexOf(shapeUpdate) < fixture.events.indexOf(catalogEvent))
+            assertTrue(fixture.events.indexOf(catalogEvent) < fixture.events.indexOf(updates().last()))
+            assertNull(fixture.failed.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
     /**
      * Verifies START_SESSION and SESSION_READY advance only through their exact typed response
      * owners.
@@ -4535,6 +4622,15 @@ class StreamingQuicConnectionActorTest {
                     early,
                 ),
             )
+        }
+
+        fun emitCursor(bytes: ByteArray) {
+            val event = QuicTransportEvent.CursorRecord(generation, 8_000, RemoteCursorUpdate.decodeRecord(bytes), bytes.size)
+            try {
+                listener.onEvent(event)
+            } finally {
+                event.clear()
+            }
         }
 
         fun emitVideoAccessUnit(

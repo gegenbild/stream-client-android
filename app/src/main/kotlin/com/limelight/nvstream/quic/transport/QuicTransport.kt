@@ -1,5 +1,6 @@
 package com.limelight.nvstream.quic.transport
 
+import com.limelight.nvstream.quic.SequencedCursorUpdate
 import com.limelight.nvstream.quic.ProtocolV1VideoAccessUnitLimits
 import java.io.Closeable
 import java.util.Arrays
@@ -745,6 +746,25 @@ sealed class QuicTransportEvent(
                 synchronized(this) {
                     ticketBytes.size
                 }
+    }
+
+    class CursorRecord internal constructor(
+        generation: Long,
+        eventSeq: Long,
+        record: SequencedCursorUpdate,
+        encodedSize: Int,
+    ) : QuicTransportEvent(generation, eventSeq) {
+        override val ownedByteCount = if (record.update.shape == null) 0 else encodedSize
+        private var retained: SequencedCursorUpdate? = record
+
+        internal fun delivery(task: Runnable) = CursorEventQueue.delivery(checkNotNull(retained), task)
+
+        fun take(): SequencedCursorUpdate = checkNotNull(retained).also { retained = null }
+
+        override fun clear() {
+            retained?.update?.shape?.bgra?.fill(0)
+            retained = null
+        }
     }
 
     /**

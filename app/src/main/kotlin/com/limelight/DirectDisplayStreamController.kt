@@ -458,6 +458,8 @@ internal class DirectDisplayStreamController(
     private var audioSinkPlaybackReady = false
     private var sessionReadyPending = false
     private var sessionReadyCorrelationId: Long? = null
+    private var pendingCursor: RemoteCursorUpdate? = null
+    private var publishedCursorWire = 0L
     private var activeSessionReadyRequest: SessionReadyRequest? = null
     private var deferredSessionReadyEvent: StreamingSessionEvent? = null
     private var replacementCatalogRequestPending = false
@@ -913,11 +915,25 @@ internal class DirectDisplayStreamController(
             }
 
             is StreamingSessionEvent.CursorUpdated -> {
-                val active = synchronized(lock) {
-                    !closed && eventAttempt == attempt && event.generation == readyGeneration &&
-                        event.cursor.wireId == currentModel.sessionReady?.sessionWireId
+                synchronized(publicationLock) {
+                    val cursor = event.cursor
+                    val forward = synchronized(lock) {
+                        if (closed || eventAttempt != attempt || event.generation != readyGeneration) return
+                        val active = cursor.wireId == currentModel.sessionReady?.sessionWireId
+                        if (active && publishedCursorWire == cursor.wireId) {
+                            true
+                        } else {
+                            if (active || cursor.wireId == activeSessionReadyRequest?.sessionWireId ||
+                                cursor.wireId == replacementReadyRequest?.sessionWireId
+                            ) {
+                                val earlier = pendingCursor?.takeIf { it.wireId == cursor.wireId }
+                                pendingCursor = cursor.withShape(cursor.shape ?: earlier?.shape)
+                            }
+                            false
+                        }
+                    }
+                    if (forward) videoConsumer.cursorUpdated(cursor)
                 }
-                if (active) videoConsumer.cursorUpdated(event.cursor)
             }
 
             is StreamingSessionEvent.VideoAccessUnit -> {
@@ -3781,6 +3797,8 @@ internal class DirectDisplayStreamController(
     private fun clearTransactionStateLocked() {
         cancelFirstFrameWatchdogLocked()
         clearReplacementTransactionLocked(clearCatalog = true)
+        pendingCursor = null
+        publishedCursorWire = 0L
         readyGeneration = null
         negotiatedCapabilityBits = null
         catalogRequestPending = false
@@ -3886,6 +3904,11 @@ internal class DirectDisplayStreamController(
                 }
             if (current) {
                 onModelChanged(candidate)
+                val cursor = synchronized(lock) {
+                    publishedCursorWire = candidate.sessionReady?.sessionWireId ?: 0L
+                    pendingCursor?.takeIf { it.wireId == publishedCursorWire }?.also { pendingCursor = null }
+                }
+                if (cursor != null) videoConsumer.cursorUpdated(cursor)
             }
         }
     }

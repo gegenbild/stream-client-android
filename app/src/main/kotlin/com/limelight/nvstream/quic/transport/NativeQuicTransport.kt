@@ -1,10 +1,10 @@
 package com.limelight.nvstream.quic.transport
 
+import com.limelight.nvstream.quic.RemoteCursorUpdate
 import com.limelight.nvstream.quic.video.DirectDisplayFrameTrace
 
 import java.util.ArrayList
 import java.util.Arrays
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -267,7 +267,7 @@ class NativeQuicTransport internal constructor(
                 1,
                 0,
                 TimeUnit.MILLISECONDS,
-                ArrayBlockingQueue(eventQueueCapacity),
+                CursorEventQueue(eventQueueCapacity),
                 threadFactory,
                 ThreadPoolExecutor.AbortPolicy(),
             )
@@ -903,7 +903,8 @@ class NativeQuicTransport internal constructor(
         val discarded = ArrayList<Runnable>()
         executor.queue.drainTo(discarded)
         for (runnable in discarded) {
-            (runnable as? EventDelivery)?.discard()
+            val delivery = (runnable as? CursorEventQueue.Position)?.delivery ?: runnable
+            (delivery as? EventDelivery)?.discard()
         }
     }
 
@@ -1051,6 +1052,20 @@ class NativeQuicTransport internal constructor(
                     onProtocolFailure()
                 }
             }
+        }
+
+        @Suppress("unused")
+        fun onCursorRecord(data: ByteArray, eventSeq: Long): Boolean {
+            val record = try {
+                if (isOwnerCloseStarted()) return true
+                RemoteCursorUpdate.decodeRecord(data)
+            } catch (invalid: IllegalArgumentException) {
+                onProtocolFailure()
+                return false
+            } finally {
+                data.fill(0)
+            }
+            return submit(QuicTransportEvent.CursorRecord(generation, eventSeq, record, data.size))
         }
 
         /**
@@ -1411,7 +1426,7 @@ class NativeQuicTransport internal constructor(
                         claimTerminalDelivery,
                     )
                 try {
-                    executor.execute(delivery)
+                    executor.execute(if (event is QuicTransportEvent.CursorRecord) event.delivery(delivery) else delivery)
                 } catch (_: RejectedExecutionException) {
                     delivery.discard()
                     accepting = false

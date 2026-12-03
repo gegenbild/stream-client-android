@@ -954,6 +954,7 @@ class PairingQuicConnectionActor
                 return
             }
             if (
+                event is QuicTransportEvent.CursorRecord ||
                 event is QuicTransportEvent.VideoAccessUnit ||
                 event is QuicTransportEvent.VideoRecoveryRequired ||
                 event is QuicTransportEvent.AudioPcmBlock ||
@@ -995,6 +996,7 @@ class PairingQuicConnectionActor
                         OwnedTransportEvent.Closed(event.status, event.appCode)
                     }
 
+                    is QuicTransportEvent.CursorRecord,
                     is QuicTransportEvent.VideoAccessUnit -> {
                         error("Video event passed the Pairing profile guard")
                     }

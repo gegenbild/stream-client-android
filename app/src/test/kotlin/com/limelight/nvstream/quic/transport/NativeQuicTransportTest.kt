@@ -842,6 +842,55 @@ class NativeQuicTransportTest {
         }
     }
 
+    @Test
+    fun blockedCursorFloodKeepsControlCapacityAndNativeSequenceOrder() {
+        val bindings = FakeNativeQuicBindings()
+        val entered = CountDownLatch(1)
+        val unblock = CountDownLatch(1)
+        val delivered = CountDownLatch(4)
+        val sequences = Collections.synchronizedList(mutableListOf<Long>())
+        val wires = Collections.synchronizedList(mutableListOf<Long>())
+        val transport = NativeQuicTransport({ event ->
+            if (event.eventSeq == 1L) {
+                entered.countDown()
+                unblock.await(5, TimeUnit.SECONDS)
+            }
+            sequences.add(event.eventSeq)
+            if (event is QuicTransportEvent.CursorRecord) wires.add(event.take().update.wireId)
+            delivered.countDown()
+        }, bindings, eventQueueCapacity = 1, eventByteBudget = 64)
+        var nativeSequence = 1L
+        fun position(wire: Int, positionSequence: Int): Long {
+            val data = java.nio.ByteBuffer.allocate(32).putInt(9 shl 24).putInt(wire).putInt(0)
+                .putInt(positionSequence).putInt(800).putInt(600).putInt(7).putInt(8).array()
+            assertTrue(bindings.callback.onCursorRecord(data, ++nativeSequence))
+            return nativeSequence
+        }
+        try {
+            assertTrue(transport.start(validConfig()))
+            assertTrue(bindings.callback.onStream0Data(0, ByteArray(32), false, false, nativeSequence))
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            for (i in 1..200) position(7, i)
+            val control = ++nativeSequence
+            assertTrue(bindings.callback.onStream0Data(32, ByteArray(32), false, false, control))
+            val otherWire = position(8, 1)
+            position(9, 1)
+            for (i in 201..400) position(7, i)
+            val latest = nativeSequence
+            position(7, 399)
+            unblock.countDown()
+            assertTrue(delivered.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf(1L, control, otherWire, latest), sequences)
+            assertEquals(listOf(8L, 7L), wires)
+            assertEquals(0, bindings.closeCalls.get())
+            // Even discarded positions consumed their native event sequence.
+            assertTrue(bindings.callback.onStream0Data(64, byteArrayOf(1), false, false, ++nativeSequence))
+        } finally {
+            unblock.countDown()
+            transport.close()
+        }
+    }
+
     /**
      * Verifies the callback byte budget includes the listener's currently running event and
      * rejected payloads are overwritten before a resource-limit fail-close returns.

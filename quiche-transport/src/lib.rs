@@ -37,6 +37,7 @@ enum Event {
     SendComplete,
     StreamClosed,
     Closed,
+    CursorShape,
 }
 const CANCELED: u32 = 4;
 const PEER_CLOSED: u32 = 8;

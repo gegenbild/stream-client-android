@@ -29,7 +29,7 @@ import java.io.Closeable
 import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.Arrays
-import java.util.concurrent.ArrayBlockingQueue
+import com.limelight.nvstream.quic.transport.CursorEventQueue
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -1371,6 +1371,8 @@ internal class StreamingQuicConnectionActor
                 val early: Boolean,
             ) : OwnedTransportEvent()
 
+            class Cursor(val record: SequencedCursorUpdate) : OwnedTransportEvent()
+
             class SendComplete(
                 val tag: Long,
                 val status: Int,
@@ -1470,6 +1472,7 @@ internal class StreamingQuicConnectionActor
                         clearPcm()
                     }
 
+                    is Cursor,
                     is VideoRecoveryRequired,
                     is DirectInputSenderReady,
                     is SendComplete,
@@ -1686,6 +1689,7 @@ internal class StreamingQuicConnectionActor
         private var preparedMediaReceiveGenerationInstalled = false
         private var replacementDeadline: ScheduledFuture<*>? = null
         private var preparedVideoRecoveryRequired = false
+        private val cursorStates = mutableMapOf<Long, CursorChannelState>()
         private val retiredSessionWireIds = ArrayDeque<Long>()
         private var activeMaximumVideoAccessUnitBytes = 0
         private var activeVideoPipelineBytes = 0
@@ -1716,7 +1720,7 @@ internal class StreamingQuicConnectionActor
                     1,
                     0,
                     TimeUnit.MILLISECONDS,
-                    ArrayBlockingQueue(actorQueueCapacity),
+                    CursorEventQueue(actorQueueCapacity),
                     threadFactory,
                     ThreadPoolExecutor.AbortPolicy(),
                 )
@@ -2931,6 +2935,8 @@ internal class StreamingQuicConnectionActor
                         OwnedTransportEvent.ResumptionTicket(event.takeTicket())
                     }
 
+                    is QuicTransportEvent.CursorRecord -> OwnedTransportEvent.Cursor(event.take())
+
                     is QuicTransportEvent.Stream0Data -> {
                         OwnedTransportEvent.Data(
                             event.offset,
@@ -2988,23 +2994,24 @@ internal class StreamingQuicConnectionActor
                         return
                     }
                 }
-            if (!submitActor {
-                    try {
-                        if (closeRequested.get()) {
-                            closeOnActor()
-                        } else {
-                            handleTransportEvent(owned)
-                        }
-                    } finally {
-                        owned.clear()
-                        if (owned is OwnedTransportEvent.VideoAccessUnit) {
-                            releaseOwnedVideoBytes(owned.reservedByteCount)
-                        } else if (owned is OwnedTransportEvent.AudioPcmBlock) {
-                            releaseOwnedAudioBytes(owned.reservedByteCount)
-                        }
+            val delivery = Runnable {
+                try {
+                    if (closeRequested.get()) {
+                        closeOnActor()
+                    } else {
+                        handleTransportEvent(owned)
+                    }
+                } finally {
+                    owned.clear()
+                    if (owned is OwnedTransportEvent.VideoAccessUnit) {
+                        releaseOwnedVideoBytes(owned.reservedByteCount)
+                    } else if (owned is OwnedTransportEvent.AudioPcmBlock) {
+                        releaseOwnedAudioBytes(owned.reservedByteCount)
                     }
                 }
-            ) {
+            }
+            val task = if (owned is OwnedTransportEvent.Cursor) CursorEventQueue.delivery(owned.record, delivery) else delivery
+            if (!submitActor(task)) {
                 owned.clear()
                 if (owned is OwnedTransportEvent.VideoAccessUnit) {
                     releaseOwnedVideoBytes(owned.reservedByteCount)
@@ -3109,6 +3116,8 @@ internal class StreamingQuicConnectionActor
                 is OwnedTransportEvent.ResumptionTicket -> {
                     handleResumptionTicket(event)
                 }
+
+                is OwnedTransportEvent.Cursor -> handleCursorRecord(event.record)
 
                 is OwnedTransportEvent.Data -> {
                     handleData(event)
@@ -3251,12 +3260,46 @@ internal class StreamingQuicConnectionActor
                 }
             }
 
+        private fun handleCursorRecord(record: SequencedCursorUpdate) {
+            val wire = record.update.wireId
+            if (state != State.READY ||
+                negotiatedDisplayExtensions and DisplayCatalogSnapshot.EXT_CURSOR_CHANNELS == 0L
+            ) {
+                fail(StreamingConnectionFailure.PROTOCOL_FAILED, null)
+                return
+            }
+            val cursor = synchronized(terminalPublicationLock) {
+                val publish = when (classifyMediaGenerationLocked(wire)) {
+                    MediaGenerationRole.ACTIVE -> when (directSessionState) {
+                        DirectSessionState.STREAMING -> true
+                        DirectSessionState.READY_PENDING -> false
+                        else -> return
+                    }
+                    MediaGenerationRole.PREPARED -> {
+                        if (replacementState != ReplacementState.COMMIT_PENDING) return
+                        false
+                    }
+                    MediaGenerationRole.RETIRED, MediaGenerationRole.UNKNOWN -> return
+                }
+                val cursorState = cursorStates.getOrPut(wire) { CursorChannelState() }
+                cursorState.accept(record)
+                if (publish) cursorState.take() else null
+            }
+            if (cursor != null) publishIfOpen(StreamingConnectionEvent.CursorUpdated(transport.generation, cursor))
+        }
+
+        private fun publishDeferredCursor(wire: Long) {
+            val cursor = synchronized(terminalPublicationLock) { cursorStates[wire]?.take() } ?: return
+            publishIfOpen(StreamingConnectionEvent.CursorUpdated(transport.generation, cursor))
+        }
+
         /**
          * Retain a bounded identity tombstone for callbacks already queued at native retirement.
          *
          * @param sessionWireId Exact retired or cancelled generation wire identifier.
          */
         private fun rememberRetiredSessionWireIdLocked(sessionWireId: Long) {
+            cursorStates.remove(sessionWireId)
             retiredSessionWireIds.remove(sessionWireId)
             retiredSessionWireIds.addLast(sessionWireId)
             while (retiredSessionWireIds.size > MAXIMUM_RETIRED_SESSION_WIRE_IDS) {
@@ -4428,7 +4471,8 @@ internal class StreamingQuicConnectionActor
             frame: ByteArray,
         ) {
             if (envelope.flags == 4 && envelope.messageType == RemoteCursorUpdate.MESSAGE) {
-                check(negotiatedDisplayExtensions and DisplayCatalogSnapshot.EXT_CURSOR != 0L)
+                check(negotiatedDisplayExtensions and DisplayCatalogSnapshot.EXT_CURSOR != 0L &&
+                    negotiatedDisplayExtensions and DisplayCatalogSnapshot.EXT_CURSOR_CHANNELS == 0L)
                 val cursor = RemoteCursorUpdate.decode(frame)
                 synchronized(terminalPublicationLock) {
                     if (retiredSessionWireIds.contains(cursor.wireId)) return
@@ -4574,6 +4618,7 @@ internal class StreamingQuicConnectionActor
                             check(directSessionState == DirectSessionState.READY_PENDING) {
                                 "SESSION_READY error arrived outside its pending state"
                             }
+                            cursorStates.remove(expectedResponse.request.sessionWireId)
                             clearDeferredAudioLocked()
                             clearDeferredVideoLocked()
                             directSessionState = DirectSessionState.STARTING
@@ -4884,6 +4929,7 @@ internal class StreamingQuicConnectionActor
                 ) {
                     "SESSION_READY success lost its open actor"
                 }
+                publishDeferredCursor(expectedResponse.request.sessionWireId)
                 if (!publishDeferredAudioPcmBlocks() ||
                     !publishDeferredVideoAccessUnits()
                 ) {
@@ -4990,6 +5036,7 @@ internal class StreamingQuicConnectionActor
                 check(publishIfOpen(committedEvent)) {
                     "Replacement commit success lost its open actor"
                 }
+                publishDeferredCursor(expectedResponse.request.sessionWireId)
                 if (!publishDeferredAudioPcmBlocks() ||
                     !publishDeferredVideoAccessUnits()
                 ) {
@@ -5816,6 +5863,7 @@ internal class StreamingQuicConnectionActor
             preparedMediaReceiveGenerationInstalled = false
             preparedVideoRecoveryRequired = false
             replacementState = ReplacementState.IDLE
+            cursorStates.clear()
             retiredSessionWireIds.clear()
             configuredSessionReadyRequest = null
             activeMaximumVideoAccessUnitBytes = 0
@@ -6348,7 +6396,7 @@ internal class StreamingQuicConnectionActor
             }
         }
 
-        private fun submitActor(command: () -> Unit): Boolean =
+        private fun submitActor(command: Runnable): Boolean =
             try {
                 executor.execute(command)
                 true

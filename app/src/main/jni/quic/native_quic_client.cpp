@@ -89,6 +89,9 @@ constexpr std::size_t MAX_RELIABLE_INPUT_FRAME_BYTES =
     MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
     MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE; ///< Exact preface-free
                                                    ///< TOUCH_EDGE notification.
+constexpr std::uint8_t CURSOR_POSITION_CHANNEL = 9;
+constexpr std::size_t CURSOR_POSITION_BYTES = 32;
+constexpr std::size_t MAX_CURSOR_SHAPE_BYTES = 96 + 96 * 96 * 4;
 constexpr std::size_t MIN_INPUT_DATAGRAM_BYTES =
     MOONLIGHT_PROTOCOL_V1_POINTER_ABSOLUTE_DATAGRAM_SIZE; ///< Smallest exact
                                                          ///< input DATAGRAM.
@@ -162,6 +165,7 @@ struct callback_methods_t {
   jmethodID resumption_ticket{}; ///< `onResumptionTicket(byte[], long)`.
   jmethodID
       stream_data{}; ///< `onStream0Data(long, byte[], boolean, boolean, long)`.
+  jmethodID cursor_record{}; ///< onCursorRecord(byte[], long).
   jmethodID video_access_unit{}; ///< `onVideoAccessUnit(byte[], long, boolean,
                                  ///< long, long, long)`.
   jmethodID video_recovery_required{}; ///< `onVideoRecoveryRequired(long, int,
@@ -1206,30 +1210,30 @@ private:
   }
 
   /**
-   * @brief Copy and dispatch one bounded opaque client resumption ticket.
+   * @brief Copy a complete, caller-bounded byte record into its Kotlin callback.
    *
-   * @param ticket quiche callback bytes valid only for the current callback.
+   * @param bytes quiche callback bytes valid only for the current callback.
+   * @param method Callback accepting the record and native event sequence.
    * @return Whether the serialized CallbackProxy accepted ownership.
    */
   bool
-  dispatch_resumption_ticket(std::span<const std::uint8_t> ticket) noexcept {
+  dispatch_record(std::span<const std::uint8_t> bytes, jmethodID method) noexcept {
     scoped_jni_env_t scope{vm_};
     JNIEnv *const env = scope.get();
-    if (!env || ticket.empty() ||
-        ticket.size() > MAX_RESUMPTION_TICKET_BYTES ||
-        ticket.size() >
+    if (!env || bytes.empty() ||
+        bytes.size() >
             static_cast<std::size_t>(std::numeric_limits<jsize>::max())) {
       return false;
     }
-    jbyteArray array = env->NewByteArray(static_cast<jsize>(ticket.size()));
+    jbyteArray array = env->NewByteArray(static_cast<jsize>(bytes.size()));
     if (!array || env->ExceptionCheck()) {
       env->ExceptionClear();
       env->DeleteLocalRef(array);
       return false;
     }
     scoped_jbyte_array_t array_guard{env, array};
-    env->SetByteArrayRegion(array, 0, static_cast<jsize>(ticket.size()),
-                            reinterpret_cast<const jbyte *>(ticket.data()));
+    env->SetByteArrayRegion(array, 0, static_cast<jsize>(bytes.size()),
+                            reinterpret_cast<const jbyte *>(bytes.data()));
     if (env->ExceptionCheck()) {
       env->ExceptionClear();
       return false;
@@ -1240,7 +1244,7 @@ private:
       std::lock_guard<std::recursive_mutex> callback_lg{callback_lock_};
       if (!closed_dispatched_) {
         const jlong sequence = next_event_sequence_++;
-        accepted = env->CallBooleanMethod(callback_, methods_.resumption_ticket,
+        accepted = env->CallBooleanMethod(callback_, method,
                                           array, sequence) == JNI_TRUE;
         if (env->ExceptionCheck()) {
           env->ExceptionClear();
@@ -1708,7 +1712,8 @@ private:
     }
     case AQ_TICKET:
       return profile_ == PROFILE_STREAMING && handshake_delivered_ &&
-             dispatch_resumption_ticket(bytes);
+             bytes.size() <= MAX_RESUMPTION_TICKET_BYTES &&
+             dispatch_record(bytes, methods_.resumption_ticket);
     case AQ_CONTROL: {
       const bool fin = flags & AQ_FIN;
       if (!handshake_delivered_ || stream != 0 ||
@@ -1720,9 +1725,16 @@ private:
       stream0_receive_fin_delivered_ = fin;
       return dispatch_stream_data(arg, bytes, fin, flags & AQ_EARLY);
     }
+    case AQ_CURSOR_SHAPE:
+      return profile_ == PROFILE_STREAMING && handshake_delivered_ &&
+             stream == 3 && bytes.size() <= MAX_CURSOR_SHAPE_BYTES &&
+             dispatch_record(bytes, methods_.cursor_record);
     case AQ_DATAGRAM:
       if (!handshake_delivered_)
         return false;
+      if (!bytes.empty() && bytes[0] == CURSOR_POSITION_CHANNEL)
+        return profile_ == PROFILE_STREAMING && bytes.size() == CURSOR_POSITION_BYTES &&
+               dispatch_record(bytes, methods_.cursor_record);
       handle_datagram_received(bytes);
       return true;
     case AQ_DATAGRAM_LIMIT: {
@@ -2034,6 +2046,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
       env->GetMethodID(callback_class, "onHandshakeComplete", "(I[B[BZJ)Z"),
       env->GetMethodID(callback_class, "onResumptionTicket", "([BJ)Z"),
       env->GetMethodID(callback_class, "onStream0Data", "(J[BZZJ)Z"),
+      env->GetMethodID(callback_class, "onCursorRecord", "([BJ)Z"),
       env->GetMethodID(callback_class, "onVideoAccessUnit", "([BJZJJJ)Z"),
       env->GetMethodID(callback_class, "onVideoRecoveryRequired", "(JIJ)Z"),
       env->GetMethodID(callback_class, "onAudioPcmBlock", "([SJJIIJ)Z"),
@@ -2043,7 +2056,7 @@ Java_com_limelight_nvstream_quic_transport_NativeQuicTransport_nativeCreate(
   };
   env->DeleteLocalRef(callback_class);
   if (env->ExceptionCheck() || !methods.verify_certificate ||
-      !methods.handshake || !methods.stream_data ||
+      !methods.handshake || !methods.stream_data || !methods.cursor_record ||
       !methods.resumption_ticket || !methods.video_access_unit ||
       !methods.video_recovery_required || !methods.audio_pcm_block ||
       !methods.input_sender_ready || !methods.send_complete ||

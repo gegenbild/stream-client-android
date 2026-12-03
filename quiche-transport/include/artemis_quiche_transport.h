@@ -22,7 +22,8 @@ enum AqEvent {
     AQ_DATAGRAM_LIMIT,    /* arg=live maximum writable length */
     AQ_SEND_COMPLETE,     /* stream=0, arg=original signed control tag */
     AQ_STREAM_CLOSED,     /* acknowledged graceful FIN */
-    AQ_CLOSED             /* arg=application error, flags=peer or local transport failure */
+    AQ_CLOSED,            /* arg=application error, flags=peer or local transport failure */
+    AQ_CURSOR_SHAPE       /* stream=3, one complete validated SQM1 shape record */
 };
 enum AqFlags { AQ_FIN=1, AQ_EARLY=2, AQ_CANCELED=4, AQ_PEER_CLOSE=8, AQ_FAILED=16 };
 typedef bool (*AqCallback)(void *context, uint32_t event, uint64_t stream,
