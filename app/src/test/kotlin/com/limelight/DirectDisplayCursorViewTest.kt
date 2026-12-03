@@ -9,6 +9,8 @@ import androidx.test.core.app.ApplicationProvider
 import com.limelight.nvstream.quic.RemoteCursorUpdate
 import java.nio.ByteBuffer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -37,6 +39,7 @@ class DirectDisplayCursorViewTest {
             view.draw(Canvas(b))
             return b
         }
+        assertNotNull(video.pointerIcon)
         val original = pixels()
         assertEquals(Color.TRANSPARENT, original.getPixel(67, 84))
         assertEquals(Color.RED, original.getPixel(68, 84))
@@ -45,6 +48,18 @@ class DirectDisplayCursorViewTest {
         val predicted = pixels()
         assertEquals(Color.TRANSPARENT, predicted.getPixel(68, 84))
         assertEquals(Color.RED, predicted.getPixel(158, 139))
+        // Captured mouse input leaves the compositor free to warp a stationary cursor.
+        view.configure(7, 200, 200, hostOwnsPosition = true)
+        assertNull(video.pointerIcon)
+        val warp = ByteBuffer.allocate(24 + 20).apply {
+            position(24)
+            putInt(7).putInt(400).putInt(200).putInt(200).putInt(100)
+        }
+        view.update(RemoteCursorUpdate.decode(warp.array()))
+        view.predict(140f, 130f)
+        val warped = pixels()
+        assertEquals(Color.TRANSPARENT, warped.getPixel(158, 139))
+        assertEquals(Color.RED, warped.getPixel(118, 109))
         view.configure(8, 200, 200)
         assertEquals(Color.TRANSPARENT, pixels().getPixel(158, 139))
     }

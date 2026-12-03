@@ -3,10 +3,12 @@ package com.limelight.ui;
 import android.content.Context;
 import android.util.AttributeSet;
 import android.view.SurfaceView;
+import java.util.function.Consumer;
 
 /** Fits the negotiated video dimensions inside the local presentation area. */
 public final class StreamView extends SurfaceView {
     private double desiredAspectRatio;
+    private Consumer<Boolean> pointerCaptureChangeListener;
 
     public StreamView(Context context) {
         super(context);
@@ -14,6 +16,18 @@ public final class StreamView extends SurfaceView {
 
     public StreamView(Context context, AttributeSet attrs) {
         super(context, attrs);
+    }
+
+    public void setPointerCaptureChangeListener(Consumer<Boolean> listener) {
+        pointerCaptureChangeListener = listener;
+    }
+
+    @Override
+    public void onPointerCaptureChange(boolean hasCapture) {
+        super.onPointerCaptureChange(hasCapture);
+        if (pointerCaptureChangeListener != null) {
+            pointerCaptureChangeListener.accept(hasCapture);
+        }
     }
 
     public void setDesiredAspectRatio(double aspectRatio) {

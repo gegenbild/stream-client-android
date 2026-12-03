@@ -28,20 +28,24 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
     private var localX = 0f
     private var localY = 0f
     private var predictedUntil = 0L
+    private var hostOwnsPosition = false
 
     fun bind(surface: View) {
         video = surface
         surface.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> invalidate() }
     }
 
-    fun configure(id: Long, width: Int, height: Int) {
+    fun configure(id: Long, width: Int, height: Int, hostOwnsPosition: Boolean = false) {
+        val transportChanged = this.hostOwnsPosition != hostOwnsPosition
+        this.hostOwnsPosition = hostOwnsPosition
+        if (hostOwnsPosition) predictedUntil = 0
         if (id != streamId) {
             image = null
             shape = null
             position = null
-            if (Build.VERSION.SDK_INT >= 24) video?.pointerIcon = null
             predictedUntil = 0
         }
+        if (id != streamId || transportChanged) updatePointerIcon()
         streamId = id
         encodedWidth = width
         encodedHeight = height
@@ -64,14 +68,24 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
             }
             image = Bitmap.createBitmap(argb, s.bitmapWidth, s.bitmapHeight, Bitmap.Config.ARGB_8888)
             shape = s
-            if (Build.VERSION.SDK_INT >= 24) video?.pointerIcon = PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+            updatePointerIcon()
         }
         invalidate()
     }
 
+    private fun updatePointerIcon() {
+        if (Build.VERSION.SDK_INT >= 24) {
+            video?.pointerIcon = if (image != null && !hostOwnsPosition) {
+                PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+            } else {
+                null
+            }
+        }
+    }
+
     /** Draw at Android's latest absolute mouse sample while its network echo is in flight. */
     fun predict(x: Float, y: Float) {
-        if (image == null) return
+        if (image == null || hostOwnsPosition) return
         localX = x
         localY = y
         predictedUntil = SystemClock.uptimeMillis() + 120

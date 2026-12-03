@@ -127,6 +127,10 @@ class DirectDisplayStreamActivity :
     private var activePointerButtonMask = 0
     private var lastPointerPosition: DirectDisplayPointerPosition? = null
     private var lastMousePointerUptime = 0L
+    private lateinit var capturedPointer: DirectDisplayCapturedPointer
+    private lateinit var capturedTouchpad: DirectDisplayCapturedTouchpad
+    private var relativePointerWire = 0L
+    private var capturedDeviceId: Int? = null
     private var gateway: PairedQuicHostsGateway? = null
     private val displayHistory by lazy { LastStreamedDisplay(this) }
     @Volatile
@@ -215,6 +219,27 @@ class DirectDisplayStreamActivity :
         switchScreenButton = findViewById(R.id.direct_display_stream_switch_screen)
         videoSurface.holder.addCallback(surfaceCallback)
         inputManager = getSystemService(InputManager::class.java)
+        capturedPointer = DirectDisplayCapturedPointer(videoSurface) { delta ->
+            if (ownsCapturedInput()) controller?.submitPointerUpdate(delta)
+        }
+        capturedTouchpad = DirectDisplayCapturedTouchpad(resources.displayMetrics.densityDpi, capturedPointer::move,
+            tap = {
+                applyPointerButton(null, DirectDisplayPointerButton.LEFT, true)
+                applyPointerButton(null, DirectDisplayPointerButton.LEFT, false)
+            },
+            scroll = {
+                capturedPointer.flush()
+                controller?.submitPointerUpdate(it)
+            },
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            videoSurface.isFocusableInTouchMode = true
+            videoSurface.setOnCapturedPointerListener { _, event -> onCapturedPointer(event) }
+            videoSurface.setPointerCaptureChangeListener { captured ->
+                capturedPointer.captureChanged(captured, wantsPointerCapture())
+                if (!captured) resetCapturedInput()
+            }
+        }
         videoSurface.setOnTouchListener(::onVideoSurfaceTouch)
         videoSurface.setOnHoverListener(::onVideoSurfaceGenericMotion)
         videoSurface.setOnGenericMotionListener(::onVideoSurfaceGenericMotion)
@@ -241,6 +266,7 @@ class DirectDisplayStreamActivity :
             )
             if (controller?.model?.state == DirectDisplayStreamState.STREAMING) {
                 overlayView.visibility = View.GONE
+                updatePointerCapture()
             }
         }
         switchScreenButton.setOnClickListener {
@@ -336,6 +362,7 @@ class DirectDisplayStreamActivity :
             releaseActiveInput()
         }
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) updatePointerCapture() else releaseCapture()
     }
 
     /**
@@ -565,6 +592,8 @@ class DirectDisplayStreamActivity :
     private fun stopActiveStream() {
         cursorView.configure(0, 0, 0)
         releaseActiveInput()
+        relativePointerWire = 0L
+        releaseCapture()
         suppressScreenPickerDismiss = true
         screenPickerDialog?.dismiss()
         screenPickerDialog = null
@@ -651,6 +680,7 @@ class DirectDisplayStreamActivity :
         val trace = if (BuildConfig.DEBUG && event.actionMasked == MotionEvent.ACTION_DOWN) decoder?.frameTrace else null
         val callbackNs = if (trace != null) System.nanoTime() else 0L
         if (directDisplayIsMouseEvent(event)) {
+            if (consumeUncapturedMouse()) return true
             return routePointerMotionEvent(touchedView, event)
         }
         val supported =
@@ -688,6 +718,7 @@ class DirectDisplayStreamActivity :
         sourceView: View,
         event: MotionEvent,
     ): Boolean {
+        if (directDisplayIsMouseEvent(event) && consumeUncapturedMouse()) return true
         if (event.actionMasked == MotionEvent.ACTION_SCROLL &&
             event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)
         ) {
@@ -697,6 +728,87 @@ class DirectDisplayStreamActivity :
             return false
         }
         return routePointerMotionEvent(sourceView, event)
+    }
+
+    // Only the focused stream owns the mouse. Android restores its system pointer for local UI.
+    private fun wantsPointerCapture(): Boolean =
+        relativePointerWire != 0L && activityStarted && surfaceReady && hasWindowFocus() &&
+            overlayView.visibility != View.VISIBLE && screenPickerDialog == null &&
+            controller?.model?.state == DirectDisplayStreamState.STREAMING
+
+    private fun ownsCapturedInput(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && wantsPointerCapture() &&
+            videoSurface.hasPointerCapture() && controller?.model?.sessionReady?.sessionWireId == relativePointerWire
+
+    private fun updatePointerCapture() {
+        if (::capturedPointer.isInitialized) capturedPointer.setCapture(wantsPointerCapture())
+    }
+
+    private fun releaseCapture() {
+        if (::capturedPointer.isInitialized) capturedPointer.setCapture(false)
+    }
+
+    private fun resetCapturedInput() {
+        capturedPointer.reset()
+        capturedTouchpad.reset()
+        capturedDeviceId = null
+        if (relativePointerWire != 0L && controller?.model?.sessionReady?.sessionWireId == relativePointerWire) {
+            releasePointerButtons()
+        }
+    }
+
+    // A hover can arrive at the old Android cursor while capture is being acquired or revoked.
+    // Its absolute coordinates have no relation to the current compositor pointer.
+    private fun consumeUncapturedMouse(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            (relativePointerWire == 0L && controller?.model?.relativePointerSupported != true)
+        ) return false
+        updatePointerCapture()
+        return true
+    }
+
+    private fun onCapturedPointer(event: MotionEvent): Boolean {
+        if (!ownsCapturedInput()) return true
+        val touchpad = event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
+        if (!touchpad && !event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return false
+        if (capturedDeviceId != null && capturedDeviceId != event.deviceId) resetCapturedInput()
+        capturedDeviceId = event.deviceId
+        lastMousePointerUptime = event.eventTime
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            resetCapturedInput()
+            return true
+        }
+        if (touchpad) {
+            capturedTouchpad.accept(event)
+        } else if (event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_MOVE ||
+            event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_UP
+        ) {
+            // DOWN/UP can carry this report's motion; the companion BUTTON event repeats its axes.
+            capturedPointer.move(event)
+        }
+        // Android reports raw touchpad finger contact as ACTION_DOWN even without a physical click.
+        val buttons = if (touchpad && event.actionMasked == MotionEvent.ACTION_DOWN) {
+            event.buttonState
+        } else {
+            pointerButtonStateAfter(event)
+        }
+        reconcilePointerButtons(null, buttons)
+        if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            capturedPointer.flush()
+            for (h in 0 until event.historySize) {
+                submitPointerScroll(
+                    null,
+                    event.getHistoricalAxisValue(MotionEvent.AXIS_VSCROLL, h),
+                    event.getHistoricalAxisValue(MotionEvent.AXIS_HSCROLL, h),
+                )
+            }
+            submitPointerScroll(
+                null,
+                event.getAxisValue(MotionEvent.AXIS_VSCROLL),
+                event.getAxisValue(MotionEvent.AXIS_HSCROLL),
+            )
+        }
+        return true
     }
 
     /** Preserve every historical cursor sample, then reconcile the current physical button set. */
@@ -800,7 +912,7 @@ class DirectDisplayStreamActivity :
 
     /** Convert and submit one positioned Android pointer-wheel sample without coalescing it. */
     private fun submitPointerScroll(
-        position: DirectDisplayPointerPosition,
+        position: DirectDisplayPointerPosition?,
         verticalAxis: Float,
         horizontalAxis: Float,
     ) {
@@ -812,10 +924,11 @@ class DirectDisplayStreamActivity :
 
     /** Emit exactly the button edges needed to match Android's current supported button snapshot. */
     private fun reconcilePointerButtons(
-        position: DirectDisplayPointerPosition,
+        position: DirectDisplayPointerPosition?,
         targetButtonMask: Int,
     ) {
         val target = targetButtonMask and POINTER_BUTTON_MASK
+        if (target != activePointerButtonMask) capturedPointer.flush()
         for (mask in POINTER_BUTTON_MASKS) {
             val pressed = target and mask != 0
             if (pressed == (activePointerButtonMask and mask != 0)) {
@@ -879,6 +992,7 @@ class DirectDisplayStreamActivity :
      */
     private fun submitTouchBatch(batch: DirectDisplayTouchBatch): Boolean {
         val activeController = controller ?: return false
+        if (batch.updates.any { it.phase != DirectDisplayTouchPhase.MOVE }) capturedPointer.flush()
         var acceptedDown = false
         for (update in batch.updates) {
             when (activeController.submitTouchUpdate(update)) {
@@ -961,7 +1075,8 @@ class DirectDisplayStreamActivity :
         if (button == null) {
             return true
         }
-        val position = lastPointerPosition ?: return true
+        if (relativePointerWire != 0L && !ownsCapturedInput()) return true
+        val position = if (relativePointerWire != 0L) null else lastPointerPosition ?: return true
         val pressed =
             event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0
         if (!pressed && event.action != KeyEvent.ACTION_UP) {
@@ -976,7 +1091,7 @@ class DirectDisplayStreamActivity :
      * when no mouse key event will do it.
      */
     private fun consumeSynthesizedMouseBack(): Boolean {
-        if (
+        if (overlayView.visibility == View.VISIBLE ||
             !directDisplayIsMouseSynthesizedBack(
                 SystemClock.uptimeMillis(),
                 lastMousePointerUptime,
@@ -986,7 +1101,8 @@ class DirectDisplayStreamActivity :
             return false
         }
         if (activePointerButtonMask and MotionEvent.BUTTON_TERTIARY == 0) {
-            val position = lastPointerPosition ?: return true
+            if (relativePointerWire != 0L && !ownsCapturedInput()) return true
+            val position = if (relativePointerWire != 0L) null else lastPointerPosition ?: return true
             applyPointerButton(position, DirectDisplayPointerButton.MIDDLE, true)
             applyPointerButton(position, DirectDisplayPointerButton.MIDDLE, false)
         }
@@ -994,7 +1110,7 @@ class DirectDisplayStreamActivity :
     }
 
     private fun applyPointerButton(
-        position: DirectDisplayPointerPosition,
+        position: DirectDisplayPointerPosition?,
         button: DirectDisplayPointerButton,
         pressed: Boolean,
     ) {
@@ -1021,6 +1137,7 @@ class DirectDisplayStreamActivity :
             DirectDisplayKeyMappingResult.Unsupported -> false
             DirectDisplayKeyMappingResult.Consumed -> true
             is DirectDisplayKeyMappingResult.Update -> {
+                capturedPointer.flush()
                 if (controller?.submitKeyUpdate(mapping.value) !=
                     DirectDisplayInputSubmitResult.ACCEPTED
                 ) {
@@ -1044,24 +1161,25 @@ class DirectDisplayStreamActivity :
 
     /** Release every key owned by a detached physical keyboard. */
     override fun onInputDeviceRemoved(deviceId: Int) {
+        if (capturedDeviceId == deviceId) resetCapturedInput()
         releaseKeyboardUpdates(keyboardMapper.releaseDevice(deviceId))
     }
 
     /** Release pointer, touch, and keyboard ownership before local UI or lifecycle state takes focus. */
     private fun releaseActiveInput() {
+        capturedPointer.flush()
+        capturedPointer.reset()
+        capturedTouchpad.reset()
+        capturedDeviceId = null
+        lastMousePointerUptime = 0L
         releaseKeyboardUpdates(keyboardMapper.releaseAll())
         releasePointerButtons()
         cancelActiveTouches()
     }
 
-    /** Release every Host-owned pointer button at the last known absolute position. */
+    /** Captured releases apply at the compositor's current position, including after a warp. */
     private fun releasePointerButtons() {
-        val position = lastPointerPosition
-        if (position == null) {
-            activePointerButtonMask = 0
-            return
-        }
-        reconcilePointerButtons(position, 0)
+        reconcilePointerButtons(lastPointerPosition, 0)
         activePointerButtonMask = 0
     }
 
@@ -1109,10 +1227,12 @@ class DirectDisplayStreamActivity :
             DirectDisplayStreamBackAction.SHOW_OVERLAY -> {
                 releaseActiveInput()
                 overlayView.visibility = View.VISIBLE
+                updatePointerCapture()
             }
 
             DirectDisplayStreamBackAction.HIDE_OVERLAY -> {
                 overlayView.visibility = View.GONE
+                updatePointerCapture()
             }
 
             DirectDisplayStreamBackAction.FINISH -> {
@@ -1155,8 +1275,20 @@ class DirectDisplayStreamActivity :
         }
         setVirtualFullscreen(model.onDemandDisplay)
         model.acceptedVideo?.let(::applyAcceptedVideoPresentation)
-        cursorView.configure(model.sessionReady?.sessionWireId ?: 0L,
-            model.acceptedVideo?.width ?: 0, model.acceptedVideo?.height ?: 0)
+        val wire = model.sessionReady?.sessionWireId ?: 0L
+        val relativeWire = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && model.relativePointerSupported) wire else 0L
+        if (relativeWire != relativePointerWire) {
+            // The previous host input session owns its own releases.
+            capturedPointer.reset()
+            capturedTouchpad.reset()
+            lastPointerPosition = null
+            capturedDeviceId = null
+            activePointerButtonMask = 0
+            lastMousePointerUptime = 0L
+            relativePointerWire = relativeWire
+        }
+        cursorView.configure(wire, model.acceptedVideo?.width ?: 0, model.acceptedVideo?.height ?: 0,
+            hostOwnsPosition = relativeWire != 0L)
         statusView.text = replacementStatusText(model) ?: run {
             when (model.state) {
                 DirectDisplayStreamState.STOPPED -> {
@@ -1240,6 +1372,7 @@ class DirectDisplayStreamActivity :
                 ).show()
         }
         lastRenderedState = model.state
+        updatePointerCapture()
         if (model.state == DirectDisplayStreamState.STREAMING) reconnectAttempts = 0
         if (model.state == DirectDisplayStreamState.FAILED && !failureShown && !reconnectPending) {
             if (launchTarget?.catalogRevision == null && activityStarted &&
@@ -1339,6 +1472,7 @@ class DirectDisplayStreamActivity :
                 controller?.dismissReplacementScreens()
             }
             suppressScreenPickerDismiss = false
+            updatePointerCapture()
         }
         screenPickerDialog = dialog
         dialog.show()
@@ -1825,7 +1959,7 @@ internal fun directDisplayPointerPosition(
  * Direction is preserved unchanged on both axes.
  */
 internal fun directDisplayScrollUpdate(
-    position: DirectDisplayPointerPosition,
+    position: DirectDisplayPointerPosition?,
     verticalAxis: Float,
     horizontalAxis: Float,
 ): DirectDisplayPointerUpdate.Scroll? {
