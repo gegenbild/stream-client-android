@@ -680,7 +680,7 @@ class DirectDisplayStreamActivity :
         val trace = if (BuildConfig.DEBUG && event.actionMasked == MotionEvent.ACTION_DOWN) decoder?.frameTrace else null
         val callbackNs = if (trace != null) System.nanoTime() else 0L
         if (directDisplayIsMouseEvent(event)) {
-            if (consumeUncapturedMouse()) return true
+            if (consumeUncapturedMouse(event)) return true
             return routePointerMotionEvent(touchedView, event)
         }
         val supported =
@@ -718,7 +718,7 @@ class DirectDisplayStreamActivity :
         sourceView: View,
         event: MotionEvent,
     ): Boolean {
-        if (directDisplayIsMouseEvent(event) && consumeUncapturedMouse()) return true
+        if (directDisplayIsMouseEvent(event) && consumeUncapturedMouse(event)) return true
         if (event.actionMasked == MotionEvent.ACTION_SCROLL &&
             event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)
         ) {
@@ -734,11 +734,12 @@ class DirectDisplayStreamActivity :
     private fun wantsPointerCapture(): Boolean =
         relativePointerWire != 0L && activityStarted && surfaceReady && hasWindowFocus() &&
             overlayView.visibility != View.VISIBLE && screenPickerDialog == null &&
-            controller?.model?.state == DirectDisplayStreamState.STREAMING
+            controller?.model?.state == DirectDisplayStreamState.STREAMING &&
+            controller?.model?.sessionReady?.sessionWireId == relativePointerWire
 
     private fun ownsCapturedInput(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && wantsPointerCapture() &&
-            videoSurface.hasPointerCapture() && controller?.model?.sessionReady?.sessionWireId == relativePointerWire
+            (videoSurface.hasPointerCapture() || capturedPointer.hasTouchscreenMouseSample)
 
     private fun updatePointerCapture() {
         if (::capturedPointer.isInitialized) capturedPointer.setCapture(wantsPointerCapture())
@@ -759,26 +760,40 @@ class DirectDisplayStreamActivity :
 
     // A hover can arrive at the old Android cursor while capture is being acquired or revoked.
     // Its absolute coordinates have no relation to the current compositor pointer.
-    private fun consumeUncapturedMouse(): Boolean {
+    private fun consumeUncapturedMouse(event: MotionEvent): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
             (relativePointerWire == 0L && controller?.model?.relativePointerSupported != true)
         ) return false
         updatePointerCapture()
+        // Some Bluetooth/DeX mice are dispatched on the touchscreen source even during
+        // capture. Use changes since the last sample from that device, including after a warp.
+        if (wantsPointerCapture() && directDisplayTouchscreenMouse(event)) {
+            routeRelativePointer(event, touchscreenMouse = true)
+        }
         return true
     }
 
     private fun onCapturedPointer(event: MotionEvent): Boolean {
-        if (!ownsCapturedInput()) return true
+        if (!videoSurface.hasPointerCapture() || !wantsPointerCapture()) return true
+        return routeRelativePointer(event, touchscreenMouse = false)
+    }
+
+    private fun routeRelativePointer(event: MotionEvent, touchscreenMouse: Boolean): Boolean {
         val touchpad = event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
-        if (!touchpad && !event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return false
-        if (capturedDeviceId != null && capturedDeviceId != event.deviceId) resetCapturedInput()
+        if (!touchscreenMouse && !touchpad && !event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return false
+        if (capturedDeviceId != null && (capturedDeviceId != event.deviceId ||
+                (!touchscreenMouse && capturedPointer.hasTouchscreenMouseSample))) {
+            resetCapturedInput()
+        }
         capturedDeviceId = event.deviceId
         lastMousePointerUptime = event.eventTime
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
             resetCapturedInput()
             return true
         }
-        if (touchpad) {
+        if (touchscreenMouse) {
+            capturedPointer.moveFromTouchscreenMouse(event)
+        } else if (touchpad) {
             capturedTouchpad.accept(event)
         } else if (event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_MOVE ||
             event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_UP
@@ -1179,7 +1194,7 @@ class DirectDisplayStreamActivity :
 
     /** Captured releases apply at the compositor's current position, including after a warp. */
     private fun releasePointerButtons() {
-        reconcilePointerButtons(lastPointerPosition, 0)
+        reconcilePointerButtons(if (relativePointerWire != 0L) null else lastPointerPosition, 0)
         activePointerButtonMask = 0
     }
 
@@ -1845,6 +1860,10 @@ internal fun directDisplayIsMouseEvent(event: MotionEvent): Boolean {
     return event.pointerCount > 0 &&
         event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
 }
+
+internal fun directDisplayTouchscreenMouse(event: MotionEvent): Boolean =
+    event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) && !event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+        event.pointerCount == 1 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
 
 /** True when a key originated from a physical mouse or relative mouse. */
 internal fun directDisplayIsMouseKeyEvent(event: KeyEvent): Boolean =

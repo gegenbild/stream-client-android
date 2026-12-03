@@ -14,6 +14,9 @@ internal class DirectDisplayCapturedPointer(
     private var captureRequested = false
     private var x = 0.0
     private var y = 0.0
+    private var touchscreenMouseX = Float.NaN
+    private var touchscreenMouseY = Float.NaN
+    val hasTouchscreenMouseSample: Boolean get() = touchscreenMouseX.isFinite()
     private var scheduled = false
     private val frame = Runnable {
         scheduled = false
@@ -48,6 +51,30 @@ internal class DirectDisplayCapturedPointer(
             add(event.getHistoricalAxisValue(axisX, h), event.getHistoricalAxisValue(axisY, h))
         }
         add(event.getAxisValue(axisX), event.getAxisValue(axisY))
+        schedule()
+    }
+
+    /** Some OEM mice retain local screen coordinates. Only send their displacement. */
+    fun moveFromTouchscreenMouse(event: MotionEvent) {
+        if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) {
+            flush()
+            touchscreenMouseX = Float.NaN
+            return
+        }
+        if (!event.x.isFinite() || !event.y.isFinite()) return
+        if (event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_MOVE) {
+            // Absolute samples telescope: the displacement of a whole batch is last minus first.
+            val firstX = if (event.historySize == 0) event.x else event.getHistoricalX(0)
+            val firstY = if (event.historySize == 0) event.y else event.getHistoricalY(0)
+            add(event.x - if (hasTouchscreenMouseSample) touchscreenMouseX else firstX,
+                event.y - if (hasTouchscreenMouseSample) touchscreenMouseY else firstY)
+            schedule()
+        }
+        touchscreenMouseX = event.x
+        touchscreenMouseY = event.y
+    }
+
+    private fun schedule() {
         if (!scheduled && (x.toInt() != 0 || y.toInt() != 0)) {
             scheduled = true
             view.postOnAnimation(frame)
@@ -85,5 +112,6 @@ internal class DirectDisplayCapturedPointer(
         scheduled = false
         x = 0.0
         y = 0.0
+        touchscreenMouseX = Float.NaN
     }
 }

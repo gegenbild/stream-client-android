@@ -73,6 +73,28 @@ class DirectDisplayCapturedPointerTest {
     }
 
     @Test
+    fun touchscreenMouseStartsAtHostPositionAndRetainsOnlyLocalDisplacements() {
+        val source = InputDevice.SOURCE_TOUCHSCREEN
+        move(source, coords(900f, 700f), action = MotionEvent.ACTION_HOVER_ENTER)
+        move(source, coords(900f, 700f), action = MotionEvent.ACTION_BUTTON_PRESS)
+        mouse.flush()
+        assertEquals(emptyList<Delta>(), sent)
+        move(source, coords(901f, 697f), coords(907f, 694f))
+        mouse.flush()
+        assertEquals(listOf(Delta(7, -6)), sent)
+        move(source, coords(907f, 694f), action = MotionEvent.ACTION_HOVER_EXIT)
+        move(source, coords(300f, 120f))
+        mouse.flush()
+        assertEquals(listOf(Delta(7, -6)), sent)
+
+        // New session/device/focus. The first historical sample is the new reference.
+        mouse.reset()
+        move(source, coords(29f, 70f), coords(32f, 66f))
+        mouse.flush()
+        assertEquals(listOf(Delta(7, -6), Delta(3, -4)), sent)
+    }
+
+    @Test
     fun touchpadUsesRelativeAxesAndCaptureLossDropsQueuedMotion() {
         move(InputDevice.SOURCE_TOUCHPAD, coords(890f, 620f, -2.5f, 3.25f))
         mouse.flush()
@@ -87,16 +109,16 @@ class DirectDisplayCapturedPointerTest {
         assertEquals(listOf(Delta(-2, 3)), sent)
     }
 
-    private fun move(source: Int, vararg samples: MotionEvent.PointerCoords) {
+    private fun move(source: Int, vararg samples: MotionEvent.PointerCoords, action: Int = MotionEvent.ACTION_MOVE) {
         val props = MotionEvent.PointerProperties().apply {
             id = 0
             toolType = if (source == InputDevice.SOURCE_TOUCHPAD) MotionEvent.TOOL_TYPE_FINGER else MotionEvent.TOOL_TYPE_MOUSE
         }
-        val event = MotionEvent.obtain(1L, 1L, MotionEvent.ACTION_MOVE, 1, arrayOf(props),
+        val event = MotionEvent.obtain(1L, 1L, action, 1, arrayOf(props),
             arrayOf(samples.first()), 0, 0, 1f, 1f, 1, 0, source, 0)
         try {
             for (i in 1 until samples.size) event.addBatch(1L + i, arrayOf(samples[i]), 0)
-            mouse.move(event)
+            if (directDisplayTouchscreenMouse(event)) mouse.moveFromTouchscreenMouse(event) else mouse.move(event)
         } finally {
             event.recycle()
         }
