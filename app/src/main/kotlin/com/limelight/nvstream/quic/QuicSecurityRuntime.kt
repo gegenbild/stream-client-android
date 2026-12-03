@@ -1,6 +1,7 @@
 package com.limelight.nvstream.quic
 
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.limelight.BuildConfig
@@ -1292,7 +1293,11 @@ class QuicSecurityRuntime private constructor(
                             softwareVersionUtf8,
                             ClientProofQueueScheduler(queue),
                             listener,
-                            offeredDisplayExtensions = DisplayCatalogSnapshot.KNOWN_EXTENSIONS,
+                            offeredDisplayExtensions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                DisplayCatalogSnapshot.KNOWN_EXTENSIONS
+                            } else {
+                                DisplayCatalogSnapshot.KNOWN_EXTENSIONS and DisplayCatalogSnapshot.EXT_CAPTURED_POINTER.inv()
+                            },
                             authorizationUpdater =
                                 ObservedAuthorizationUpdater {
                                     hostId,

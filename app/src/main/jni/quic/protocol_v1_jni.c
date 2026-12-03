@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <stream_wire.h>
 #include <moonlight/protocol/client_proof.h>
 #include <moonlight/protocol/control.h>
 #include <moonlight/protocol/input.h>
@@ -1442,6 +1443,33 @@ cleanup:
   secure_clear(&envelope, sizeof(envelope));
   secure_clear(&scroll, sizeof(scroll));
   return output;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_encodeDirectInputPointerDelta(
+    JNIEnv *env, jclass clazz, jlong sequence, jint dx, jint dy) {
+  (void)clazz;
+  uint8_t frame[STREAM_WIRE_POINTER_DELTA_SIZE] = {0};
+  if (sequence <= 0 || sequence > UINT32_MAX ||
+      !stream_wire_encode_pointer_delta((uint32_t)sequence, dx, dy, frame)) {
+    throw_illegal_argument(env, "Invalid captured pointer delta");
+    return NULL;
+  }
+  return create_byte_array(env, frame, sizeof(frame));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_encodeDirectInputCapturedButton(
+    JNIEnv *env, jclass clazz, jlong sequence, jint button, jboolean pressed) {
+  (void)clazz;
+  uint8_t frame[STREAM_WIRE_CAPTURED_BUTTON_SIZE] = {0};
+  if (sequence <= 0 || sequence > UINT32_MAX || button < 1 || button > UINT8_MAX ||
+      !stream_wire_encode_captured_button((uint32_t)sequence, (uint8_t)button,
+                                          pressed != JNI_FALSE, frame)) {
+    throw_illegal_argument(env, "Invalid captured pointer button");
+    return NULL;
+  }
+  return create_byte_array(env, frame, sizeof(frame));
 }
 
 /**

@@ -2340,9 +2340,9 @@ internal class StreamingQuicConnectionActor
         }
 
         /**
-         * Submit one absolute-pointer update through the exact active input sender.
+         * Submit one pointer update through the exact active input sender.
          *
-         * <p>Moves use the coalescible real-time DATAGRAM lane. Positioned button edges and scroll
+         * <p>Absolute moves use the coalescible real-time DATAGRAM lane. Captured moves, button edges and scroll
          * updates use the reliable lane and fail the connection closed on native rejection. All
          * pointer updates share the same nonzero unsigned 32-bit input sequence.
          *
@@ -2364,6 +2364,8 @@ internal class StreamingQuicConnectionActor
                         !isCapabilityNegotiated(
                             StreamingAdmissionResponse.CAPABILITY_POINTER_INPUT,
                         ) ||
+                        (update.position == null &&
+                            negotiatedDisplayExtensions and DisplayCatalogSnapshot.EXT_CAPTURED_POINTER == 0L) ||
                         (
                             update is DirectDisplayPointerUpdate.Scroll &&
                                 !isCapabilityNegotiated(
@@ -2383,6 +2385,9 @@ internal class StreamingQuicConnectionActor
                                         sequence,
                                         update.position,
                                     )
+
+                                is DirectDisplayPointerUpdate.Delta ->
+                                    inputCodec.encodePointerDelta(sequence, update)
 
                                 is DirectDisplayPointerUpdate.Button ->
                                     inputCodec.encodeReliablePointerButton(sequence, update)
@@ -5223,6 +5228,10 @@ internal class StreamingQuicConnectionActor
                     DisplayCatalogExtensions.decodeResponse(frame, expectedResponse.offered, controlCodec::decodeGetDisplayListResponse)
                 } else {
                     controlCodec.decodeGetDisplayListResponse(frame)
+                }
+                if (snapshot.extensionBits and DisplayCatalogSnapshot.EXT_CAPTURED_POINTER != 0L) {
+                    check(isCapabilityNegotiated(StreamingAdmissionResponse.CAPABILITY_POINTER_INPUT))
+                    check(isCapabilityNegotiated(StreamingAdmissionResponse.CAPABILITY_REALTIME_INPUT_DATAGRAM))
                 }
                 check(snapshot.extensionBits and DisplayCatalogSnapshot.EXT_VIRTUAL_DISPLAY != 0L ||
                     snapshot.displays.none { it.flags and QuicDisplayTarget.FLAG_VIRTUAL != 0 })

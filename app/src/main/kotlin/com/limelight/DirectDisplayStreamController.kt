@@ -1,5 +1,6 @@
 package com.limelight
 
+import com.limelight.nvstream.quic.DisplayCatalogSnapshot
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
 import com.limelight.nvstream.quic.PrepareSessionReplacementResponse
 import com.limelight.nvstream.quic.ProtocolV1FailureStatus
@@ -303,6 +304,7 @@ internal data class DirectDisplayStreamModel(
     val replacementScreenLabel: String? = null,
     val replacementFailure: DirectDisplayReplacementFailure? = null,
     val replacementProtocolStatus: ProtocolV1FailureStatus? = null,
+    val relativePointerSupported: Boolean = false,
 )
 
 /**
@@ -2225,6 +2227,8 @@ internal class DirectDisplayStreamController(
                         state = DirectDisplayStreamState.NEGOTIATING_SESSION,
                         screenLabel = exactDisplay.label,
                         onDemandDisplay = exactDisplay.onDemand,
+                        relativePointerSupported = event.snapshot.extensionBits and
+                            DisplayCatalogSnapshot.EXT_CAPTURED_POINTER != 0L,
                     )
                 startRequestPending = true
                 activeStartRequest = request

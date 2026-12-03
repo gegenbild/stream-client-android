@@ -1004,6 +1004,42 @@ class StreamingQuicConnectionActorTest {
         }
     }
 
+    @Test
+    fun capturedMotionAndClicksUseOneOrderedLaneOnlyWithTheSelectedExtension() {
+        val capture = DisplayCatalogSnapshot.EXT_CAPTURED_POINTER
+        for (selected in listOf(0L, capture)) {
+            val fixture = Fixture(
+                clientCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
+                hostCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
+                offeredDisplayExtensions = capture,
+            )
+            try {
+                fixture.becomeDirectStreaming(selected)
+                val result = if (selected != 0L) DirectDisplayInputSubmitResult.ACCEPTED
+                    else DirectDisplayInputSubmitResult.NOT_READY
+                val delta = DirectDisplayPointerUpdate.Delta(-24, 12)
+                val button = DirectDisplayPointerUpdate.Button(null, DirectDisplayPointerButton.LEFT, true)
+                val scroll = DirectDisplayPointerUpdate.Scroll(null, 120, 0)
+                for (update in listOf(delta, button, scroll)) {
+                    assertEquals(result, fixture.actor.sendDirectDisplayPointer(update))
+                }
+                assertTrue(fixture.transport.inputDatagrams.isEmpty())
+                if (selected != 0L) {
+                    assertEquals(listOf(1L to delta), fixture.inputCodec.deltaCalls)
+                    assertEquals(2L, fixture.inputCodec.pointerButtonCalls.single().inputSequence)
+                    assertEquals(3L, fixture.inputCodec.scrollCalls.single().inputSequence)
+                    assertEquals(3, fixture.transport.reliableInputFrames.size)
+                } else {
+                    assertTrue(fixture.transport.reliableInputFrames.isEmpty())
+                    assertTrue(fixture.inputCodec.deltaCalls.isEmpty())
+                }
+                assertNull(fixture.failed.get())
+            } finally {
+                fixture.close()
+            }
+        }
+    }
+
     /** Verifies an unnegotiated Host never receives or encodes physical-keyboard input. */
     @Test
     fun directPhysicalKeyboardRequiresNegotiatedCapability() {
@@ -4258,13 +4294,23 @@ class StreamingQuicConnectionActorTest {
             }
         }
 
-        fun advanceToSessionReadyResponse(): SessionReadyRequest {
+        fun advanceToSessionReadyResponse(selectedExtensions: Long? = null): SessionReadyRequest {
             becomeReady()
-            val response = startSessionResponse(correlationId = 3)
+            var startId = 3L
+            if (selectedExtensions != null) {
+                assertEquals(startId, actor.sendGetDisplayListRequest())
+                controlCodec.displayCatalogSnapshot = DisplayCatalogSnapshot(startId, 7, emptyList())
+                val catalog = ByteBuffer.allocate(32).putShort(1).putShort(0).putInt(8).putLong(7)
+                    .putShort(3).putShort(0).putInt(8).putLong(selectedExtensions).array()
+                emitNextDirectControlFrame(controlResponseFrame(0x0204, startId, catalog))
+                assertTrue(waitUntil { displayCatalogs.size == 1 })
+                startId++
+            }
+            val response = startSessionResponse(correlationId = startId)
             controlCodec.startSessionResponse = response
-            assertEquals(3L, actor.sendStartSessionRequest(startSessionRequest()))
-            assertTrue(waitUntil { transport.sends.size == 2 })
-            val startFrame = controlResponseFrame(0x0320, 3, byteArrayOf(9))
+            assertEquals(startId, actor.sendStartSessionRequest(startSessionRequest()))
+            assertTrue(waitUntil { transport.sends.size == startId.toInt() - 1 })
+            val startFrame = controlResponseFrame(0x0320, startId, byteArrayOf(9))
             emitNextDirectControlFrame(startFrame)
             assertTrue(waitUntil { startSessionSuccesses.size == 1 })
             val readyRequest =
@@ -4276,15 +4322,15 @@ class StreamingQuicConnectionActorTest {
                     960,
                     DEFAULT_MAXIMUM_ACCESS_UNIT_BYTES,
                 )
-            assertEquals(4L, actor.sendSessionReadyRequest(readyRequest))
-            assertTrue(waitUntil { transport.sends.size == 3 })
+            assertEquals(startId + 1, actor.sendSessionReadyRequest(readyRequest))
+            assertTrue(waitUntil { transport.sends.size == startId.toInt() })
             return readyRequest
         }
 
-        fun becomeDirectStreaming(): SessionReadyRequest {
-            val readyRequest = advanceToSessionReadyResponse()
+        fun becomeDirectStreaming(selectedExtensions: Long? = null): SessionReadyRequest {
+            val readyRequest = advanceToSessionReadyResponse(selectedExtensions)
             emitNextDirectControlFrame(
-                controlResponseFrame(0x0321, 4, ByteArray(0)),
+                controlResponseFrame(0x0321, if (selectedExtensions == null) 4 else 5, ByteArray(0)),
             )
             assertTrue(waitUntil { sessionReadySuccesses.size == 1 })
             return readyRequest
@@ -4906,6 +4952,7 @@ class StreamingQuicConnectionActorTest {
         val calls = CopyOnWriteArrayList<Call>()
         val keyCalls = CopyOnWriteArrayList<KeyCall>()
         val scrollCalls = CopyOnWriteArrayList<ScrollCall>()
+        val deltaCalls = CopyOnWriteArrayList<Pair<Long, DirectDisplayPointerUpdate.Delta>>()
         val pointerMoveCalls = CopyOnWriteArrayList<PointerMoveCall>()
         val pointerButtonCalls = CopyOnWriteArrayList<PointerButtonCall>()
         val encodedReferences = CopyOnWriteArrayList<ByteArray>()
@@ -4925,6 +4972,11 @@ class StreamingQuicConnectionActorTest {
         ): ByteArray {
             pointerMoveCalls.add(PointerMoveCall(sessionWireId, inputSequence, position))
             return ByteArray(28) { 0x27 }.also(encodedReferences::add)
+        }
+
+        override fun encodePointerDelta(inputSequence: Long, update: DirectDisplayPointerUpdate.Delta): ByteArray {
+            deltaCalls.add(inputSequence to update)
+            return ByteArray(62) { 0x44 }.also(encodedReferences::add)
         }
 
         override fun encodeReliablePointerButton(

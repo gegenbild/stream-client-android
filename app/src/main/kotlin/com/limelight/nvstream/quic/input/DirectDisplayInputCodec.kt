@@ -34,7 +34,7 @@ data class DirectDisplayPointerPosition(
     }
 }
 
-/** Canonical physical button on an absolute pointer. */
+/** Canonical physical pointer button. */
 enum class DirectDisplayPointerButton(
     internal val wireValue: Int,
 ) {
@@ -45,29 +45,37 @@ enum class DirectDisplayPointerButton(
     X2(5),
 }
 
-/** One positioned absolute-pointer update submitted through the shared input sequence. */
+/** One mouse update submitted through the shared input sequence. A null position leaves the compositor cursor in place. */
 sealed interface DirectDisplayPointerUpdate {
-    val position: DirectDisplayPointerPosition
+    val position: DirectDisplayPointerPosition?
 
     /** Coalescible current cursor position. */
     data class Move(
         override val position: DirectDisplayPointerPosition,
     ) : DirectDisplayPointerUpdate
 
-    /** Reliable positioned physical-button edge. */
+    /** Captured movement in relative device units, ordered with button and wheel events. */
+    data class Delta(val dx: Int, val dy: Int) : DirectDisplayPointerUpdate {
+        override val position: DirectDisplayPointerPosition? get() = null
+        init {
+            require(dx != 0 || dy != 0)
+        }
+    }
+
+    /** Reliable physical-button edge. */
     data class Button(
-        override val position: DirectDisplayPointerPosition,
+        override val position: DirectDisplayPointerPosition?,
         val button: DirectDisplayPointerButton,
         val pressed: Boolean,
     ) : DirectDisplayPointerUpdate
 
     /**
-     * Reliable positioned high-resolution wheel update.
+     * Reliable high-resolution wheel update.
      *
      * <p>One wheel detent is 120 units. At least one signed 16-bit axis must be nonzero.
      */
     data class Scroll(
-        override val position: DirectDisplayPointerPosition,
+        override val position: DirectDisplayPointerPosition?,
         val vertical: Int,
         val horizontal: Int,
     ) : DirectDisplayPointerUpdate {
@@ -112,6 +120,8 @@ internal interface DirectDisplayInputCodec {
         inputSequence: Long,
         position: DirectDisplayPointerPosition,
     ): ByteArray
+
+    fun encodePointerDelta(inputSequence: Long, update: DirectDisplayPointerUpdate.Delta): ByteArray
 
     /**
      * Encode one reliable positioned pointer-button edge.
@@ -184,29 +194,32 @@ internal object NativeDirectDisplayInputCodec : DirectDisplayInputCodec {
             position.normalizedY,
         )
 
+    override fun encodePointerDelta(inputSequence: Long, update: DirectDisplayPointerUpdate.Delta): ByteArray =
+        ProtocolV1Bridge.encodeDirectInputPointerDelta(inputSequence, update.dx, update.dy)
+
     override fun encodeReliablePointerButton(
         inputSequence: Long,
         update: DirectDisplayPointerUpdate.Button,
-    ): ByteArray =
-        ProtocolV1Bridge.encodeDirectInputPointerButton(
-            inputSequence,
-            update.position.normalizedX,
-            update.position.normalizedY,
-            update.button.wireValue,
-            update.pressed,
+    ): ByteArray {
+        val position = update.position ?: return ProtocolV1Bridge.encodeDirectInputCapturedButton(
+            inputSequence, update.button.wireValue, update.pressed,
         )
+        return ProtocolV1Bridge.encodeDirectInputPointerButton(
+            inputSequence, position.normalizedX, position.normalizedY, update.button.wireValue, update.pressed,
+        )
+    }
 
     override fun encodeReliablePointerScroll(
         inputSequence: Long,
         update: DirectDisplayPointerUpdate.Scroll,
-    ): ByteArray =
-        ProtocolV1Bridge.encodeDirectInputPointerScrollAt(
-            inputSequence,
-            update.position.normalizedX,
-            update.position.normalizedY,
-            update.vertical,
-            update.horizontal,
+    ): ByteArray {
+        val position = update.position ?: return ProtocolV1Bridge.encodeDirectInputPointerScroll(
+            inputSequence, update.vertical, update.horizontal,
         )
+        return ProtocolV1Bridge.encodeDirectInputPointerScrollAt(
+            inputSequence, position.normalizedX, position.normalizedY, update.vertical, update.horizontal,
+        )
+    }
 
     override fun encodeReliableTouchEdge(
         inputSequence: Long,

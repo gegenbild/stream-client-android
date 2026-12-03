@@ -82,9 +82,7 @@ constexpr std::size_t MAX_NATIVE_HANDLES =
 constexpr std::size_t MAX_RETIRED_MEDIA_GENERATIONS =
     8; ///< Bounded stale-DATAGRAM wire-ID retirement fence.
 constexpr std::size_t MIN_RELIABLE_INPUT_FRAME_BYTES =
-    MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
-    MOONLIGHT_PROTOCOL_V1_POINTER_SCROLL_PAYLOAD_SIZE; ///< Exact preface-free
-                                                        ///< POINTER_SCROLL notification.
+    STREAM_WIRE_CAPTURED_BUTTON_SIZE;
 constexpr std::size_t MAX_RELIABLE_INPUT_FRAME_BYTES =
     MOONLIGHT_PROTOCOL_V1_MESSAGE_ENVELOPE_SIZE +
     MOONLIGHT_PROTOCOL_V1_TOUCH_EDGE_PAYLOAD_SIZE; ///< Exact preface-free
@@ -104,7 +102,7 @@ constexpr std::size_t MIC_DATAGRAM_MIN_BYTES =
 constexpr std::size_t MIC_DATAGRAM_MAX_BYTES =
     MOONLIGHT_PROTOCOL_V1_DATAGRAM_HEADER_SIZE +
     MOONLIGHT_PROTOCOL_V1_MIC_MAX_PAYLOAD_SIZE; ///< Largest MIC DATAGRAM.
-static_assert(MIN_RELIABLE_INPUT_FRAME_BYTES == 58);
+static_assert(MIN_RELIABLE_INPUT_FRAME_BYTES == 56);
 static_assert(MAX_RELIABLE_INPUT_FRAME_BYTES == 72);
 static_assert(MIN_INPUT_DATAGRAM_BYTES == 28);
 static_assert(MAX_INPUT_DATAGRAM_BYTES == 40);

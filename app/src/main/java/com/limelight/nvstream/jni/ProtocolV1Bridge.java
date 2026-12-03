@@ -814,6 +814,12 @@ public final class ProtocolV1Bridge {
         return encoded;
     }
 
+    /** Relative motion on the same ordered input lane as physical button edges. */
+    public static native byte[] encodeDirectInputPointerDelta(long sequence, int dx, int dy);
+
+    /** Button edge at the compositor's current pointer position. */
+    public static native byte[] encodeDirectInputCapturedButton(long sequence, int button, boolean pressed);
+
     /**
      * Encode one canonical reliable positioned pointer-button edge.
      *

@@ -228,7 +228,8 @@ class DisplayCatalogSnapshot @JvmOverloads constructor(
         const val EXT_CURSOR = 1L shl 13
         const val EXT_VIRTUAL_DISPLAY = 1L shl 14
         const val EXT_CURSOR_CHANNELS = 1L shl 15
-        const val KNOWN_EXTENSIONS = EXT_CURSOR or EXT_VIRTUAL_DISPLAY or EXT_CURSOR_CHANNELS
+        const val EXT_CAPTURED_POINTER = 1L shl 16
+        const val KNOWN_EXTENSIONS = EXT_CURSOR or EXT_VIRTUAL_DISPLAY or EXT_CURSOR_CHANNELS or EXT_CAPTURED_POINTER
 
         /** First Client request correlation available after proof-first admission. */
         const val FIRST_POST_READY_CORRELATION_ID = 3L
