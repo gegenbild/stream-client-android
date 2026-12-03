@@ -795,7 +795,7 @@
     <string name="pairing_invitation_paste_open">Review invitation</string>
     <string name="paired_quic_hosts_toolbar_subtitle">Screen streaming</string>
     <string name="paired_quic_hosts_title">Your hosts</string>
-    <string name="paired_quic_hosts_intro">Choose a host, then pick the exact screen you want to stream.</string>
+    <string name="paired_quic_hosts_intro">Tap a host to resume your last screen, or use the screen button to choose another.</string>
     <string name="paired_quic_hosts_refresh">Refresh hosts</string>
     <string name="paired_quic_hosts_settings">Streaming settings</string>
     <string name="paired_quic_hosts_keyboard_accessibility">Enable physical keyboard shortcuts</string>
@@ -814,7 +814,7 @@
     </plurals>
     <string name="paired_quic_hosts_unavailable_short">Unavailable</string>
     <string name="paired_quic_hosts_access_limited">Limited access</string>
-    <string name="paired_quic_hosts_open_hint">Tap to view screens</string>
+    <string name="paired_quic_hosts_open_hint">Tap to connect</string>
     <string name="paired_quic_hosts_add_route_hint">Add or enable a route to connect</string>
     <string name="paired_quic_hosts_connecting_hint">Establishing a secure connection…</string>
     <string name="paired_quic_hosts_loading_screens_hint">Looking for screens…</string>

@@ -137,11 +137,13 @@ class DirectDisplayStreamControllerTest {
         val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
         val videoConsumer = FakeVideoConsumer()
         val audioConsumer = FakeAudioConsumer()
+        val presented = mutableListOf<DirectDisplayLaunchTarget>()
         val controller =
             controller(
                 gateway,
                 videoConsumer = videoConsumer,
                 audioConsumer = audioConsumer,
+                onDisplayPresented = presented::add,
             )
         val replacementDisplayId = displayId(2)
         try {
@@ -207,6 +209,7 @@ class DirectDisplayStreamControllerTest {
             assertEquals(1, audioConsumer.replacementResetCalls.get())
             assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
             assertEquals("Studio monitor", controller.model.screenLabel)
+            assertArrayEquals(DISPLAY_ID, presented.single().copyDisplayId())
             assertTrue(controller.model.acceptedVideo === successor.video)
             assertTrue(controller.model.sessionReady === successorReady)
             assertEquals(0, handle.closeCalls.get())
@@ -222,6 +225,18 @@ class DirectDisplayStreamControllerTest {
             assertEquals(2L, videoConsumer.submittedCodecConfigurationGeneration)
             controller.onFirstFrameReleasedToSurface(1)
             assertEquals(DirectDisplayStreamState.STREAMING, controller.model.state)
+            assertArrayEquals(replacementDisplayId, presented.last().copyDisplayId())
+
+            gateway.emitState(StreamingSessionState.CLOSED)
+            assertTrue(controller.start())
+            gateway.emitState(StreamingSessionState.READY)
+            gateway.emitCatalog(DisplayCatalogSnapshot(handle.displayCorrelation, CATALOG_REVISION + 2, listOf(
+                display(DISPLAY_ID, "Primary", primary = true),
+                display(replacementDisplayId, "Studio monitor", primary = false),
+            )))
+            val resumed = requireNotNull(handle.startRequest)
+            assertArrayEquals(replacementDisplayId, resumed.copyDisplayId())
+            assertEquals(CATALOG_REVISION + 2, resumed.catalogRevision)
         } finally {
             controller.close()
         }
@@ -251,6 +266,38 @@ class DirectDisplayStreamControllerTest {
             assertEquals(1L, request.frameRateDenominator)
         } finally {
             controller.close()
+        }
+    }
+
+    @Test
+    fun resumeVirtualDisplayInFreshCatalogUsesCurrentPhoneModeAndRequiresTheSameOffer() {
+        val virtualId = displayId(2)
+        val offer = QuicDisplayTarget(virtualId, "Virtual".toByteArray(), 0, 0, 0, 0, 0, 0, QuicDisplayTarget.FLAG_VIRTUAL)
+        val primary = display(DISPLAY_ID, "Desktop", primary = true)
+        for (available in listOf(true, false)) {
+            val handle = FakeHandle()
+            val gateway = FakeGateway(StreamingSessionStartResult.Started(handle))
+            val controller = controller(gateway, target = DirectDisplayLaunchTarget(HOST_ID_TEXT, virtualId, null),
+                videoPreferences = VIDEO_PREFERENCES.copy(clientMode = ClientDisplayMode(1080, 2340, 120f)))
+            try {
+                controller.start()
+                gateway.emitState(StreamingSessionState.READY)
+                gateway.emitCatalog(DisplayCatalogSnapshot(handle.displayCorrelation, 99,
+                    if (available) listOf(primary, offer) else listOf(primary), DisplayCatalogSnapshot.EXT_VIRTUAL_DISPLAY))
+                if (available) {
+                    val request = requireNotNull(handle.startRequest)
+                    assertArrayEquals(virtualId, request.copyDisplayId())
+                    assertEquals(99L, request.catalogRevision)
+                    assertEquals(1080, request.width)
+                    assertEquals(2340, request.height)
+                    assertEquals(120L, request.frameRateNumerator)
+                } else {
+                    assertNull(handle.startRequest)
+                    assertEquals(DirectDisplayStreamFailure.SCREEN_UNAVAILABLE, controller.model.failure)
+                }
+            } finally {
+                controller.close()
+            }
         }
     }
 
@@ -2023,19 +2070,18 @@ class DirectDisplayStreamControllerTest {
         audioConsumer: DirectDisplayAudioSink = FakeAudioConsumer(),
         timeoutScheduler: DirectDisplayStreamTimeoutScheduler = FakeTimeoutScheduler(),
         videoPreferences: DirectDisplayVideoPreferences = VIDEO_PREFERENCES,
+        target: DirectDisplayLaunchTarget = DirectDisplayLaunchTarget(HOST_ID_TEXT, DISPLAY_ID, CATALOG_REVISION),
+        onDisplayPresented: (DirectDisplayLaunchTarget) -> Unit = {},
     ): DirectDisplayStreamController =
         DirectDisplayStreamController(
             gateway,
-            DirectDisplayLaunchTarget(
-                HOST_ID_TEXT,
-                DISPLAY_ID,
-                CATALOG_REVISION,
-            ),
+            target,
             videoPreferences,
             videoConsumer,
             audioConsumer,
             timeoutScheduler,
-            models::add,
+            onDisplayPresented = onDisplayPresented,
+            onModelChanged = models::add,
         )
 
     /**

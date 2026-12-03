@@ -122,13 +122,13 @@
                 android:text="@string/paired_quic_hosts_manage_routes"
                 android:textAllCaps="false" />
 
-            <ImageView
+            <ImageButton
                 android:id="@+id/paired_quic_host_disclosure"
-                android:layout_width="24dp"
-                android:layout_height="24dp"
-                android:layout_marginStart="12dp"
-                android:contentDescription="@null"
-                android:src="@drawable/ic_chevron_right_24" />
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/paired_quic_hosts_screen_picker_title"
+                android:src="@drawable/ic_monitor_24" />
 
         </LinearLayout>
 

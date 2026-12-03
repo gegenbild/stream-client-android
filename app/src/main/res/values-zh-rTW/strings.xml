@@ -794,4 +794,7 @@
 	<string name="summary_checkbox_full_screen">以沉浸模式隱藏系統列</string>
     <string name="title_direct_display_immediate_video">解碼後立即顯示</string>
     <string name="summary_direct_display_immediate_video">降低顯示延遲。影格到達時間接近時，畫面的流暢度可能下降。</string>
+    <string name="paired_quic_hosts_intro">點選主機可回到上次串流的螢幕，也可以點螢幕按鈕另選。</string>
+    <string name="paired_quic_hosts_open_hint">點選以連線</string>
+    <string name="paired_quic_hosts_screen_picker_title">選擇螢幕</string>
 </resources>

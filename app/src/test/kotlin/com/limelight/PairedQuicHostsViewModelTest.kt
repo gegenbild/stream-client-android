@@ -18,6 +18,7 @@ import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -153,6 +154,23 @@ class PairedQuicHostsViewModelTest {
                     .single()
                     .connectionState,
             )
+        } finally {
+            fixture.store.clear()
+        }
+    }
+
+    @Test
+    fun hostTapOffersTheSavedDisplayOnceAndExplicitPickerClearsIt() {
+        val fixture = Fixture()
+        val id = ByteArray(16) { 2 }
+        try {
+            fixture.viewModel.enterForeground()
+            assertTrue(fixture.viewModel.selectHost(HOST_ID_TEXT, id))
+            assertArrayEquals(id, fixture.viewModel.takeResumeDisplayId(HOST_ID_TEXT))
+            assertNull(fixture.viewModel.takeResumeDisplayId(HOST_ID_TEXT))
+            fixture.viewModel.selectHost(HOST_ID_TEXT, id)
+            fixture.viewModel.selectHost(HOST_ID_TEXT)
+            assertNull(fixture.viewModel.takeResumeDisplayId(HOST_ID_TEXT))
         } finally {
             fixture.store.clear()
         }

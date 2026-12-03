@@ -24,6 +24,7 @@ internal class PairedQuicHostsViewModel(
     private val mutableModels =
         MutableStateFlow(PairedQuicHostsModel(emptyList(), loadFailed = false))
     private val mutableSelectedHostId = MutableStateFlow<String?>(null)
+    private var resumeDisplayId: ByteArray? = null
     private val controller =
         PairedQuicHostsController(gateway) { model ->
             mutableModels.value = model
@@ -117,11 +118,12 @@ internal class PairedQuicHostsViewModel(
      * @param hostId Canonical cryptographic Host ID from the current model.
      * @return Whether the current directory accepted the selection.
      */
-    fun selectHost(hostId: String): Boolean {
+    fun selectHost(hostId: String, resumeId: ByteArray? = null): Boolean {
         val host = models.value.hosts.firstOrNull { it.hostId == hostId } ?: return false
         val previous =
             synchronized(selectionLock) {
                 val retained = mutableSelectedHostId.value
+                resumeDisplayId = resumeId?.clone()
                 mutableSelectedHostId.value = hostId
                 retained
             }
@@ -144,6 +146,11 @@ internal class PairedQuicHostsViewModel(
             }
         }
         return accepted
+    }
+
+    /** Consume the host tap once its authenticated catalog is ready. */
+    fun takeResumeDisplayId(hostId: String): ByteArray? = synchronized(selectionLock) {
+        if (mutableSelectedHostId.value == hostId) resumeDisplayId.also { resumeDisplayId = null } else null
     }
 
     /** Retry the currently selected host after an actionable connection or catalog failure. */

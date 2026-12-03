@@ -12,14 +12,14 @@ import java.util.UUID
  * Display Catalog, and compare [copyDisplayId] exactly before it may negotiate a session.
  *
  * @property hostId Canonical lowercase cryptographic Host UUID.
- * @property catalogRevision Exact nonzero revision observed by the picker.
+ * @property catalogRevision Revision observed by the picker, or null to resume by ID in a fresh catalog.
  * @constructor Validate and defensively retain one picker result.
  * @param displayId Exact nonzero opaque Display ID selected by the user.
  */
 internal class DirectDisplayLaunchTarget(
     val hostId: String,
     displayId: ByteArray,
-    val catalogRevision: Long,
+    val catalogRevision: Long?,
 ) {
     private val retainedDisplayId = displayId.clone()
 
@@ -45,6 +45,9 @@ internal class DirectDisplayLaunchTarget(
      */
     fun copyDisplayId(): ByteArray = retainedDisplayId.clone()
 
+    /** Revalidate this ID against the catalog returned by the next connection. */
+    fun forResume(): DirectDisplayLaunchTarget = DirectDisplayLaunchTarget(hostId, retainedDisplayId, null)
+
     /**
      * Decode the canonical Host UUID into the runtime's exact 16-byte key.
      *
@@ -61,7 +64,7 @@ internal class DirectDisplayLaunchTarget(
 
     override fun toString(): String =
         "DirectDisplayLaunchTarget(hostId=$hostId, catalogRevision=" +
-            java.lang.Long.toUnsignedString(catalogRevision) +
+            (catalogRevision?.let(java.lang.Long::toUnsignedString) ?: "resume") +
             ")"
 
     private companion object {

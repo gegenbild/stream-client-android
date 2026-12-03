@@ -32,6 +32,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.limelight.nvstream.quic.RemoteCursorUpdate
 import com.limelight.nvstream.quic.AcceptedVideoConfiguration
+import com.limelight.nvstream.quic.StreamingConnectionFailure
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioFailure
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioListener
 import com.limelight.nvstream.quic.audio.DirectDisplayAudioRenderer
@@ -94,9 +95,8 @@ internal fun DirectDisplaySettings.toDirectDisplayMediaPreferences(hevcSupported
  * Owns one direct stream for the exact opaque screen selected in the paired-Host picker.
  *
  * <p>This Activity never trusts picker metadata. It reconnects through the durable Host ID,
- * retrieves a fresh Display Catalog, and lets [DirectDisplayStreamController] require exact
- * revision and opaque-ID equality before START_SESSION. There is no application launch RPC and
- * no Desktop, primary, label, ordinal, geometry, or index fallback.
+ * retrieves a fresh Display Catalog, and lets [DirectDisplayStreamController] verify the selected
+ * display before START_SESSION. A resumed Activity returns to its last presented display.
  */
 class DirectDisplayStreamActivity :
     AppCompatActivity(),
@@ -128,7 +128,16 @@ class DirectDisplayStreamActivity :
     private var lastPointerPosition: DirectDisplayPointerPosition? = null
     private var lastMousePointerUptime = 0L
     private var gateway: PairedQuicHostsGateway? = null
+    private val displayHistory by lazy { LastStreamedDisplay(this) }
+    @Volatile
     private var launchTarget: DirectDisplayLaunchTarget? = null
+    private var reconnectAttempts = 0
+    private var reconnectPending = false
+    private val reconnect = Runnable {
+        reconnectPending = false
+        stopActiveStream()
+        startStreamIfReady()
+    }
     private var videoPreferences: DirectDisplayVideoPreferences? = null
     private var immediateVideoPresentation = false
     private var enableAudioFx = false
@@ -286,7 +295,8 @@ class DirectDisplayStreamActivity :
         com.limelight.binding.audio.MicrophoneConfig.opusBitrate =
             selectedSettings.microphoneBitrateKbps * 1000
         gateway = RuntimePairedQuicHostsGateway(runtime)
-        launchTarget = target
+        val presented = savedInstanceState?.getByteArray(STATE_PRESENTED_DISPLAY)
+        launchTarget = if (presented == null) target else DirectDisplayLaunchTarget(target.hostId, presented, null)
         videoPreferences = selectedMediaPreferences.video
         immediateVideoPresentation = selectedSettings.immediateVideoPresentation
         enableAudioFx = selectedMediaPreferences.enableAudioFx
@@ -334,9 +344,19 @@ class DirectDisplayStreamActivity :
     override fun onStop() {
         DirectDisplayKeyboardAccessibilityBridge.detach(this)
         activityStarted = false
+        timeoutHandler.removeCallbacks(reconnect)
+        reconnectPending = false
+        reconnectAttempts = 0
         stopActiveStream()
         unregisterInputDeviceListener()
         super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        launchTarget?.takeIf { it.catalogRevision == null }?.let {
+            outState.putByteArray(STATE_PRESENTED_DISPLAY, it.copyDisplayId())
+        }
+        super.onSaveInstanceState(outState)
     }
 
     /**
@@ -359,7 +379,7 @@ class DirectDisplayStreamActivity :
      * Construct one connection and one decoder only while a valid Surface is visible.
      */
     private fun startStreamIfReady() {
-        if (!activityStarted ||
+        if (!activityStarted || !surfaceReady || reconnectPending ||
             activityDestroyed ||
             isFinishing ||
             mediaRetirementCoordinator.isRetirementInProgress ||
@@ -370,8 +390,7 @@ class DirectDisplayStreamActivity :
             return
         }
         val surface = videoSurface.holder.surface
-        surfaceReady = surfaceReady || surface.isValid
-        if (!surfaceReady || !surface.isValid) {
+        if (!surface.isValid) {
             return
         }
         val currentGateway = gateway ?: return
@@ -507,6 +526,12 @@ class DirectDisplayStreamActivity :
                     videoConsumer,
                     createdAudioRenderer,
                     timeoutScheduler,
+                    onDisplayPresented = { presented ->
+                        createdAttemptGate.dispatch {
+                            displayHistory.remember(presented)
+                            launchTarget = presented
+                        }
+                    },
                 ) { model ->
                     publishModel(createdAttemptGate, model)
                 }
@@ -1215,7 +1240,16 @@ class DirectDisplayStreamActivity :
                 ).show()
         }
         lastRenderedState = model.state
-        if (model.state == DirectDisplayStreamState.FAILED && !failureShown) {
+        if (model.state == DirectDisplayStreamState.STREAMING) reconnectAttempts = 0
+        if (model.state == DirectDisplayStreamState.FAILED && !failureShown && !reconnectPending) {
+            if (launchTarget?.catalogRevision == null && activityStarted &&
+                model.canRetryConnection() && reconnectAttempts < RECONNECT_DELAYS_MS.size
+            ) {
+                reconnectPending = true
+                statusView.setText(R.string.direct_display_stream_status_connecting)
+                timeoutHandler.postDelayed(reconnect, RECONNECT_DELAYS_MS[reconnectAttempts++])
+                return
+            }
             failureShown = true
             LimeLog.warning(
                 "Direct display stream failed: failure=${model.failure}, " +
@@ -1586,6 +1620,9 @@ class DirectDisplayStreamActivity :
     }
 
     companion object {
+        private val RECONNECT_DELAYS_MS = longArrayOf(500, 1_000, 2_000)
+        private const val STATE_PRESENTED_DISPLAY = "presentedDisplay"
+        private const val ACTION_RESUME_DISPLAY = "com.limelight.direct_stream.RESUME_DISPLAY"
         private const val EXTRA_HOST_ID = "com.limelight.direct_stream.HOST_ID"
         private const val EXTRA_DISPLAY_ID = "com.limelight.direct_stream.DISPLAY_ID"
         private const val EXTRA_CATALOG_REVISION =
@@ -1613,10 +1650,13 @@ class DirectDisplayStreamActivity :
             Intent(context, DirectDisplayStreamActivity::class.java)
                 .putExtra(EXTRA_HOST_ID, target.hostId)
                 .putExtra(EXTRA_DISPLAY_ID, target.copyDisplayId())
-                .putExtra(EXTRA_CATALOG_REVISION, target.catalogRevision)
+                .apply {
+                    if (target.catalogRevision == null) action = ACTION_RESUME_DISPLAY
+                    else putExtra(EXTRA_CATALOG_REVISION, target.catalogRevision)
+                }
 
         /**
-         * Strictly decode the three-field internal handoff.
+         * Decode a picker handoff or a previously presented display to revalidate.
          *
          * @param intent Activity Intent.
          * @return Validated target, or `null` without any fallback.
@@ -1625,7 +1665,9 @@ class DirectDisplayStreamActivity :
             val hostId = intent.getStringExtra(EXTRA_HOST_ID) ?: return null
             val displayId = intent.getByteArrayExtra(EXTRA_DISPLAY_ID) ?: return null
             val revision =
-                if (intent.hasExtra(EXTRA_CATALOG_REVISION)) {
+                if (intent.action == ACTION_RESUME_DISPLAY) {
+                    null
+                } else if (intent.hasExtra(EXTRA_CATALOG_REVISION)) {
                     intent.getLongExtra(EXTRA_CATALOG_REVISION, 0L)
                 } else {
                     return null
@@ -1638,6 +1680,19 @@ class DirectDisplayStreamActivity :
         }
     }
 }
+
+internal fun DirectDisplayStreamModel.canRetryConnection(): Boolean =
+    when (failure) {
+        DirectDisplayStreamFailure.CONNECTION_CLOSED -> true
+        DirectDisplayStreamFailure.CONNECTION_FAILED -> when (transportFailure) {
+            StreamingConnectionFailure.START_FAILED,
+            StreamingConnectionFailure.TRANSPORT_CLOSED,
+            StreamingConnectionFailure.CONNECTION_TIMED_OUT,
+            StreamingConnectionFailure.ADMISSION_TIMED_OUT -> true
+            else -> false
+        }
+        else -> false
+    }
 
 /**
  * True only for a physical mouse or touchpad, never a finger contact.

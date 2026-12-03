@@ -3,6 +3,7 @@ package com.limelight
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import android.content.pm.ActivityInfo
 import android.view.Gravity
 import android.view.InputDevice
@@ -106,9 +107,66 @@ class DirectDisplayStreamActivityTest {
         )
     }
 
-    /**
-     * Verifies missing or malformed fields fail without choosing any alternative screen.
-     */
+    @Test
+    fun aFreshActivityCanResumeOnlyTheDisplaySavedForItsHost() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val otherHost = "10020304-0506-0708-090a-0b0c0d0e0f10"
+        val last = DirectDisplayLaunchTarget(HOST_ID_TEXT, DISPLAY_ID, CATALOG_REVISION).forResume()
+        LastStreamedDisplay(context).remember(last)
+        val history = LastStreamedDisplay(context)
+        assertNull(history.displayId(otherHost))
+        assertArrayEquals(DISPLAY_ID, history.displayId(HOST_ID_TEXT))
+        val intent = DirectDisplayStreamActivity.createIntent(context, last)
+        val resumed = requireNotNull(DirectDisplayStreamActivity.decodeLaunchTarget(intent))
+        assertEquals(HOST_ID_TEXT, resumed.hostId)
+        assertArrayEquals(DISPLAY_ID, resumed.copyDisplayId())
+        assertNull(resumed.catalogRevision)
+    }
+
+    @Test
+    fun activityRecreationRestoresThePresentedScreenOverTheOriginalPickerIntent() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val initial = DirectDisplayLaunchTarget(HOST_ID_TEXT, DISPLAY_ID, CATALOG_REVISION)
+        val otherId = DISPLAY_ID.clone().also { it[0] = (it[0] + 1).toByte() }
+        val resumed = DirectDisplayLaunchTarget(HOST_ID_TEXT, otherId, null)
+        val state = Bundle()
+        val previous = Robolectric.buildActivity(DirectDisplayStreamActivity::class.java,
+            DirectDisplayStreamActivity.createIntent(context, resumed)).create()
+        previous.saveInstanceState(state).destroy()
+        val restored = Robolectric.buildActivity(DirectDisplayStreamActivity::class.java,
+            DirectDisplayStreamActivity.createIntent(context, initial)).create(state)
+        try {
+            val savedAgain = Bundle()
+            restored.saveInstanceState(savedAgain)
+            assertArrayEquals(otherId, savedAgain.getByteArray("presentedDisplay"))
+        } finally {
+            restored.destroy()
+        }
+    }
+
+    @Test
+    fun aResumedStreamRetriesAClosedConnectionAndLeavesOnAuthenticationFailure() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val target = DirectDisplayLaunchTarget(HOST_ID_TEXT, DISPLAY_ID, null)
+        val intent = DirectDisplayStreamActivity.createIntent(context, target)
+        val activity = Robolectric.buildActivity(DirectDisplayStreamActivity::class.java, intent).create().start()
+        try {
+            val render = DirectDisplayStreamActivity::class.java.getDeclaredMethod("render", DirectDisplayStreamModel::class.java)
+            render.isAccessible = true
+            render.invoke(activity.get(), DirectDisplayStreamModel(DirectDisplayStreamState.FAILED,
+                failure = DirectDisplayStreamFailure.CONNECTION_CLOSED))
+            assertFalse(activity.get().isFinishing)
+            activity.stop().restart().start()
+            render.invoke(activity.get(), DirectDisplayStreamModel(DirectDisplayStreamState.FAILED,
+                failure = DirectDisplayStreamFailure.CONNECTION_FAILED,
+                transportFailure = com.limelight.nvstream.quic.StreamingConnectionFailure.CLIENT_PROOF_FAILED))
+            assertTrue(activity.get().isFinishing)
+        } finally {
+            activity.stop().destroy()
+        }
+    }
+
+    /** Verifies missing or malformed fields fail without choosing any alternative screen. */
     @Test
     fun malformedIntentNeverCreatesFallbackTarget() {
         val context = ApplicationProvider.getApplicationContext<Context>()

@@ -19,12 +19,13 @@ import com.limelight.databinding.ItemPairedQuicHostBinding
  * outside the primary streaming journey. An unnamed Route-less Host uses only a short Host-ID
  * suffix as non-authoritative visual disambiguation.
  *
- * @param onHostSelected Invoked only when the user explicitly opens one host's screens.
+ * @param onHostSelected Invoked when the user taps the host card to connect.
  * @param onRoutesSelected Invoked only from the independent Route management action.
  */
 internal class PairedQuicHostAdapter(
     private val onHostSelected: (PairedQuicHostModel) -> Unit,
     private val onRoutesSelected: (PairedQuicHostModel) -> Unit = {},
+    private val onScreensSelected: (PairedQuicHostModel) -> Unit = onHostSelected,
 ) : ListAdapter<PairedQuicHostModel, PairedQuicHostAdapter.HostViewHolder>(DIFF_CALLBACK) {
     /** Create one host-card holder. */
     override fun onCreateViewHolder(
@@ -38,6 +39,7 @@ internal class PairedQuicHostAdapter(
                 false,
             ),
             onRoutesSelected,
+            onScreensSelected,
             onHostSelected,
         )
 
@@ -49,10 +51,11 @@ internal class PairedQuicHostAdapter(
         holder.bind(getItem(position))
     }
 
-    /** Owns one Material host card and its single explicit selection action. */
+    /** Owns the host card and its independent screen and route actions. */
     internal class HostViewHolder(
         private val binding: ItemPairedQuicHostBinding,
         private val onRoutesSelected: (PairedQuicHostModel) -> Unit = {},
+        private val onScreensSelected: (PairedQuicHostModel) -> Unit = {},
         private val onHostSelected: (PairedQuicHostModel) -> Unit,
     ) : RecyclerView.ViewHolder(binding.root) {
         /** Render one host without exposing protocol diagnostics. */
@@ -87,6 +90,9 @@ internal class PairedQuicHostAdapter(
                 if (progressVisible) View.VISIBLE else View.GONE
             binding.pairedQuicHostDisclosure.visibility =
                 if (canOpen) View.VISIBLE else View.INVISIBLE
+            binding.pairedQuicHostDisclosure.setOnClickListener {
+                if (canOpen) onScreensSelected(host)
+            }
             binding.root.isEnabled = canOpen
             binding.root.contentDescription =
                 context.getString(

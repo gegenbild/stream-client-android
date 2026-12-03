@@ -364,7 +364,7 @@ internal data class DirectDisplayVideoPreferences(
         return try {
             StartSessionRequest(
                 displayId,
-                target.catalogRevision,
+                requireNotNull(target.catalogRevision),
                 mode?.width ?: width,
                 mode?.height ?: height,
                 rate?.first ?: frameRateNumerator,
@@ -411,15 +411,15 @@ internal data class DirectDisplayVideoPreferences(
  * Android-free state machine for reconnecting and starting one explicitly selected screen.
  *
  * <p>The picker connection is never reused. This controller resolves the Host again by its
- * durable cryptographic ID, retrieves a fresh catalog, requires both the exact picker revision
- * and an exact constant-time opaque-ID match, then performs typed START_SESSION and SESSION_READY.
- * No route, label, primary flag, geometry, ordinal, or application RPC participates in identity.
+ * durable cryptographic ID and matches the display ID in a fresh catalog. An explicit picker
+ * handoff also checks its revision. A reconnect uses the fresh revision of the last presented display.
  *
  * @param gateway Runtime boundary that resolves only durable Host IDs.
  * @param target Minimal picker handoff.
  * @param videoPreferences Validated user Video preferences.
  * @param videoConsumer Bounded decoder pipeline owned by the Activity.
  * @param timeoutScheduler Lifecycle-bound scheduler for first-frame recovery and failure.
+ * @param onDisplayPresented Receives the resume target after the first frame of each display.
  * @param onModelChanged Observer for immutable state transitions.
  */
 internal class DirectDisplayStreamController(
@@ -429,11 +429,13 @@ internal class DirectDisplayStreamController(
     private val videoConsumer: DirectDisplayVideoConsumer,
     private val audioConsumer: DirectDisplayAudioSink,
     private val timeoutScheduler: DirectDisplayStreamTimeoutScheduler,
+    private val onDisplayPresented: (DirectDisplayLaunchTarget) -> Unit = {},
     private val onModelChanged: (DirectDisplayStreamModel) -> Unit,
 ) : Closeable {
     private val lock = Any()
     private val publicationLock = Any()
     private var activeTarget = target
+    private var reconnectTarget = target
     private var closed = false
     private var attempt = 0L
     private var nextAttempt = 1L
@@ -691,7 +693,7 @@ internal class DirectDisplayStreamController(
             oldHandle = handle
             handle = null
             clearTransactionStateLocked()
-            activeTarget = target
+            activeTarget = reconnectTarget
             startAttempt = allocateAttemptLocked()
             attempt = startAttempt
             currentModel = DirectDisplayStreamModel(DirectDisplayStreamState.CONNECTING)
@@ -2175,14 +2177,15 @@ internal class DirectDisplayStreamController(
                         failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
                     return null
                 }
-                if (event.snapshot.catalogRevision != target.catalogRevision) {
+                val expectedRevision = activeTarget.catalogRevision
+                if (expectedRevision != null && event.snapshot.catalogRevision != expectedRevision) {
                     detachedFailureHandle =
                         failLocked(DirectDisplayStreamFailure.SCREEN_CATALOG_CHANGED)
                     return null
                 }
                 val exactDisplay =
                     event.snapshot.displays.firstOrNull { display ->
-                        exactDisplayMatches(target, display)
+                        exactDisplayMatches(activeTarget, display)
                     }
                 if (exactDisplay == null) {
                     detachedFailureHandle =
@@ -2190,9 +2193,12 @@ internal class DirectDisplayStreamController(
                     return null
                 }
                 catalogCorrelationId = null
+                activeTarget = DirectDisplayLaunchTarget(
+                    target.hostId, exactDisplay.copyDisplayId(), event.snapshot.catalogRevision,
+                )
                 val request =
                     try {
-                        videoPreferences.createStartRequest(target, exactDisplay.onDemand, exactDisplay.hdrEnabled)
+                        videoPreferences.createStartRequest(activeTarget, exactDisplay.onDemand, exactDisplay.hdrEnabled)
                     } catch (_: IllegalArgumentException) {
                         detachedFailureHandle =
                             failLocked(DirectDisplayStreamFailure.PROTOCOL_FAILED)
@@ -3608,6 +3614,7 @@ internal class DirectDisplayStreamController(
     private fun acceptFirstSurfaceFrame(frameId: Long) {
         var handleToClose: StreamingSessionHandle? = null
         var published: DirectDisplayStreamModel? = null
+        var presented: DirectDisplayLaunchTarget? = null
         synchronized(lock) {
             if (closed || currentModel.state == DirectDisplayStreamState.STREAMING) {
                 return
@@ -3624,11 +3631,14 @@ internal class DirectDisplayStreamController(
                 }
             } else {
                 cancelFirstFrameWatchdogLocked()
+                reconnectTarget = activeTarget.forResume()
+                presented = reconnectTarget
                 currentModel =
                     currentModel.copy(state = DirectDisplayStreamState.STREAMING)
                 published = currentModel
             }
         }
+        presented?.let(onDisplayPresented)
         closeHandle(handleToClose)
         published?.let(::publishIfCurrent)
     }

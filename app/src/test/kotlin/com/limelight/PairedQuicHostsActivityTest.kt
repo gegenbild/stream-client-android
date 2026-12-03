@@ -63,7 +63,7 @@ class PairedQuicHostsActivityTest {
                     .findViewById<TextView>(R.id.paired_quic_hosts_intro)
                     .text
                     .toString()
-            assertTrue(intro.contains("pick the exact screen"))
+            assertTrue(intro.contains("resume your last screen"))
             assertFalse(intro.contains("Desktop"))
             assertEquals(
                 View.VISIBLE,

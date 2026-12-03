@@ -35,10 +35,9 @@ import kotlinx.coroutines.launch
 /**
  * Product home for pairing a Sunshine host and explicitly selecting one authenticated display.
  *
- * <p>The primary surface is a diff-backed host directory. Selecting a host opens a separate
- * display picker and establishes its authenticated Picker Connection; it never starts media.
- * Only a subsequent explicit display-card click copies the opaque display ID into a direct-stream
- * handoff. QR scanning, pasted invitations, and external links share [PairingInvitationIntake].
+ * <p>Selecting a host resumes its last presented display when the authenticated catalog still
+ * contains that ID. The screen button opens the full picker. QR scanning, pasted invitations,
+ * and external links share [PairingInvitationIntake].
  * The retained [PairedQuicHostsViewModel] owns both connection and picker selection across
  * configuration replacement, while every View and dialog remains Activity-scoped.
  */
@@ -98,8 +97,12 @@ class PairedQuicHostsActivity : AppCompatActivity() {
 
         hostAdapter =
             PairedQuicHostAdapter(
-                ::openHostDisplayPicker,
+                { host ->
+                    displaySelectionStale = false
+                    stateOwner?.selectHost(host.hostId, LastStreamedDisplay(this).displayId(host.hostId))
+                },
                 ::openHostRouteManager,
+                ::openHostDisplayPicker,
             )
         displayAdapter = QuicDisplayAdapter(::startSelectedDisplay)
         activityBinding.pairedQuicHostsContainer.layoutManager = LinearLayoutManager(this)
@@ -447,12 +450,16 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         if (selectedHost == null) {
             dismissDisplayPickerFromState()
         } else {
+            if (selectedHost.displayCatalogState == PairedQuicDisplayCatalogState.COMPLETE) {
+                val resumeId = stateOwner?.takeResumeDisplayId(selectedHost.hostId)
+                if (resumeId != null && launchDisplay(selectedHost.hostId, resumeId, resume = true)) return
+            }
             showOrUpdateDisplayPicker(selectedHost)
         }
     }
 
     /**
-     * Select one host and open its screen picker without starting a stream.
+     * Open the full screen picker for one host.
      *
      * @param host Explicitly clicked host row.
      */
@@ -614,20 +621,24 @@ class PairedQuicHostsActivity : AppCompatActivity() {
         val hostId = owner.selectedHostId.value ?: return
         val displayId = display.copyDisplayId()
         try {
-            val target = streamLaunchPreparer?.invoke(hostId, displayId)
-            if (target == null) {
+            if (!launchDisplay(hostId, displayId, resume = false)) {
                 displaySelectionStale = true
                 owner.models.value.hosts.firstOrNull { it.hostId == hostId }?.let {
                     showOrUpdateDisplayPicker(it)
                 }
-                return
             }
-            owner.completeSelectionHandoff()
-            dismissDisplayPickerFromState()
-            startActivity(DirectDisplayStreamActivity.createIntent(this, target))
         } finally {
             Arrays.fill(displayId, 0.toByte())
         }
+    }
+
+    private fun launchDisplay(hostId: String, displayId: ByteArray, resume: Boolean): Boolean {
+        val owner = stateOwner ?: return false
+        val target = streamLaunchPreparer?.invoke(hostId, displayId) ?: return false
+        owner.completeSelectionHandoff()
+        dismissDisplayPickerFromState()
+        startActivity(DirectDisplayStreamActivity.createIntent(this, if (resume) target.forResume() else target))
+        return true
     }
 
     /** Dismiss a sheet because retained state no longer selects a host. */
