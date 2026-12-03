@@ -104,7 +104,7 @@
 
         <activity
             android:name=".DirectDisplayStreamActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize"
             android:exported="false"
             android:label="@string/direct_display_stream_title"
             android:resizeableActivity="true" />

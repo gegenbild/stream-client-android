@@ -3,6 +3,7 @@ package com.limelight
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import android.content.pm.ActivityInfo
 import android.view.Gravity
@@ -13,6 +14,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.test.core.app.ApplicationProvider
 import com.limelight.nvstream.quic.QuicDisplayTarget
 import com.limelight.nvstream.quic.input.DirectDisplayPointerButton
@@ -22,6 +25,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -222,6 +226,42 @@ class DirectDisplayStreamActivityTest {
             )
         } finally {
             controller.destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "keyshidden-nokeys-navhidden-nonav")
+    fun keyboardReconnectKeepsThePlayerAndVideoSurfaceStarted() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val target = DirectDisplayLaunchTarget(HOST_ID_TEXT, DISPLAY_ID, CATALOG_REVISION)
+        val player = Robolectric.buildActivity(
+            DirectDisplayStreamActivity::class.java, DirectDisplayStreamActivity.createIntent(context, target),
+        ).create().start().resume()
+        try {
+            val activity = player.get()
+            val video = activity.findViewById<StreamView>(R.id.direct_display_stream_video)
+            var stops = 0
+            activity.lifecycle.addObserver(LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_STOP) stops++
+            })
+            val disconnected = Configuration(activity.resources.configuration)
+            val keyboard = Configuration(disconnected).apply {
+                this.keyboard = Configuration.KEYBOARD_QWERTY
+                keyboardHidden = Configuration.KEYBOARDHIDDEN_NO
+                hardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_NO
+            }
+            val withDpad = Configuration(keyboard).apply {
+                navigation = Configuration.NAVIGATION_DPAD
+                navigationHidden = Configuration.NAVIGATIONHIDDEN_NO
+            }
+            for (config in listOf(keyboard, withDpad, disconnected, withDpad)) {
+                player.configurationChange(config)
+                assertEquals("Keyboard hotplug stopped the streaming Activity", 0, stops)
+                assertSame(activity, player.get())
+                assertSame(video, player.get().findViewById<StreamView>(R.id.direct_display_stream_video))
+            }
+        } finally {
+            player.pause().stop().destroy()
         }
     }
 
