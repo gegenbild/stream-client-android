@@ -86,8 +86,15 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
                     (alpha shl 24) or (straight(2) shl 16) or (straight(1) shl 8) or straight(0)
                 }
             }
-            image = Bitmap.createBitmap(argb, s.bitmapWidth, s.bitmapHeight, Bitmap.Config.ARGB_8888)
+            val wasVisible = image != null
+            image = if (argb.any { it != 0 }) {
+                Bitmap.createBitmap(argb, s.bitmapWidth, s.bitmapHeight, Bitmap.Config.ARGB_8888)
+            } else null
             shape = s
+            if (wasVisible != (image != null)) {
+                clearRelativePrediction()
+                predictedUntil = 0
+            }
             updatePointerIcon()
         }
         invalidate()
@@ -173,9 +180,8 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
             }
             return
         }
-        val match = pending.minByOrNull { (it.x - host.x) * (it.x - host.x) + (it.y - host.y) * (it.y - host.y) }!!
-        // PipeWire reports integer source pixels. Anything outside rounding tolerance is a warp.
-        if (abs(host.x - match.x) > 1.5 || abs(host.y - match.y) > 1.5) {
+        val match = matchingStep(host)
+        if (match == null) {
             clearRelativePrediction()
             return
         }
@@ -193,6 +199,27 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
             step.x = x
             step.y = y
         }
+    }
+
+    private fun matchingStep(host: RemoteCursorUpdate): Step? {
+        var closest: Step? = null
+        var distanceSquared = Double.POSITIVE_INFINITY
+        for (step in pending) {
+            val dx = step.x - host.x
+            val dy = step.y - host.y
+            if (abs(dx) > 1.5 || abs(dy) > 1.5) {
+                // A later visit to this location may be a reversal still in flight.
+                if (closest != null) break
+                continue
+            }
+            // Multiple subpixel steps in a single pass can coalesce into one host report.
+            val distance = dx * dx + dy * dy
+            if (distance < distanceSquared) {
+                closest = step
+                distanceSquared = distance
+            }
+        }
+        return closest
     }
 
     private fun expirePrediction() {
@@ -222,7 +249,7 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
 
     private fun updatePointerIcon() {
         if (Build.VERSION.SDK_INT >= 24) {
-            video?.pointerIcon = if (image != null && !hostOwnsPosition) {
+            video?.pointerIcon = if (shape != null && !hostOwnsPosition) {
                 PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
             } else {
                 null

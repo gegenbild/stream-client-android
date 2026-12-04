@@ -12,6 +12,7 @@ import com.limelight.nvstream.quic.RemoteCursorUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate.ViewDelta
 import java.nio.ByteBuffer
 import java.time.Duration
+import kotlin.math.roundToInt
 import org.robolectric.shadows.ShadowSystemClock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -110,6 +111,62 @@ class DirectDisplayCursorViewTest {
         surface.host(160, 180)
         surface.cursor.predictRelative(ViewDelta(2056, 0))
         surface.pixel(168, 180, Color.RED)
+    }
+
+    @Test
+    fun reversalKeepsLaterStepsUntilTheHostReportsTheTurn() {
+        val surface = Surface()
+        surface.host(90, 80, shape = true)
+        for (dx in listOf(10.4, 3.6, -3.95, 11.95)) surface.move(dx)
+        // Both visits to 100 match. The report for the first visit arrives before the turn.
+        surface.host(100, 80)
+        surface.host(104, 80)
+        surface.pixel(112, 80, Color.RED)
+        surface.pixel(104, 80, Color.TRANSPARENT)
+        surface.host(100, 80)
+        surface.host(112, 80)
+        surface.pixel(112, 80, Color.RED)
+    }
+
+    @Test
+    fun onePassUsesClosestValidSampleEvenWhenOtherSamplesWereCoalesced() {
+        val surface = Surface()
+        surface.host(90, 80, shape = true)
+        for (dx in listOf(9.0, 1.0, 4.0)) surface.move(dx)
+        surface.host(100, 80)
+        surface.pixel(102, 80, Color.RED)
+        surface.pixel(107, 80, Color.TRANSPARENT)
+    }
+
+    @Test
+    fun diagonalMatchSurvivesACloserPointOutsideOneAxisTolerance() {
+        val surface = Surface()
+        surface.host(90, 90, shape = true)
+        surface.move(11.4, 11.4)
+        surface.move(0.2, -1.4)
+        surface.move(15.0)
+        surface.host(100, 100)
+        surface.pixel(115, 99, Color.RED)
+        surface.pixel(100, 100, Color.TRANSPARENT)
+    }
+
+    @Test
+    fun hidingAndWarpingAnchorsTheNextVisibleCursorAtTheHostPosition() {
+        val surface = Surface()
+        surface.host(40, 64, shape = true)
+        surface.move(8.0)
+        val hidden = RemoteCursorUpdate.Shape(1, 1, 0, 0, 1, 1, ByteArray(4))
+        surface.cursor.update(RemoteCursorUpdate(7, 256, 256, 48, 64, hidden))
+        surface.host(130, 64)
+        surface.move(12.0)
+        surface.pixel(142, 64, Color.TRANSPARENT)
+        surface.host(130, 64, shape = true)
+        surface.pixel(130, 64, Color.RED)
+        surface.pixel(142, 64, Color.TRANSPARENT)
+
+        surface.cursor.configure(7, 256, 256, hostOwnsPosition = false)
+        surface.cursor.update(RemoteCursorUpdate(7, 256, 256, 130, 64, hidden))
+        assertNotNull(surface.video.pointerIcon)
     }
 
     @Test
@@ -228,6 +285,11 @@ class DirectDisplayCursorViewTest {
             val red = if (shape) RemoteCursorUpdate.Shape(5, 5, 2, 2, 5, 5,
                 ByteArray(5 * 5 * 4) { if (it % 4 >= 2) -1 else 0 }) else null
             cursor.update(RemoteCursorUpdate(7, 256, 256, x, y, red))
+        }
+
+        fun move(dx: Double, dy: Double = 0.0) {
+            val unitsPerPixel = POINTER_VIEW_UNITS / 255
+            cursor.predictRelative(ViewDelta((dx * unitsPerPixel).roundToInt(), (dy * unitsPerPixel).roundToInt()))
         }
 
         fun pixel(x: Int, y: Int, expected: Int) {
