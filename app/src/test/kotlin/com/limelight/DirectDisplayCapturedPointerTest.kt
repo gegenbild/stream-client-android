@@ -5,7 +5,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import androidx.test.core.app.ApplicationProvider
-import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate.Delta
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate.ViewDelta
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -23,6 +23,7 @@ class DirectDisplayCapturedPointerTest {
         var captured = false
         init {
             isFocusableInTouchMode = true
+            layout(0, 0, 1024, 512)
         }
         override fun hasPointerCapture() = captured
         override fun requestPointerCapture() { grants++ }
@@ -37,7 +38,7 @@ class DirectDisplayCapturedPointerTest {
             return true
         }
     }
-    private val sent = mutableListOf<Delta>()
+    private val sent = mutableListOf<ViewDelta>()
     private val mouse = DirectDisplayCapturedPointer(view) { sent.add(it) }
 
     @Test
@@ -61,15 +62,15 @@ class DirectDisplayCapturedPointerTest {
     fun batchesRelativeSamplesAndFlushesOnceBeforeAnEdge() {
         move(InputDevice.SOURCE_MOUSE_RELATIVE, coords(4.5f, -3.25f), coords(-1.25f, 2f))
         move(InputDevice.SOURCE_MOUSE_RELATIVE, coords(2f, .5f))
-        assertEquals(emptyList<Delta>(), sent)
+        // First report leaves immediately; further reports coalesce until a frame or input edge.
+        assertEquals(listOf(ViewDelta(208, -160)), sent)
         mouse.flush()
-        assertNull(view.nextFrame)
-        assertEquals(listOf(Delta(5, 0)), sent)
-
-        // The fractional remainder belongs to the same capture until a focus or wire change.
+        assertEquals(listOf(ViewDelta(208, -160), ViewDelta(128, 64)), sent)
         move(InputDevice.SOURCE_MOUSE_RELATIVE, coords(.75f, -.25f))
-        requireNotNull(view.nextFrame).also { view.nextFrame = null }.run()
-        assertEquals(listOf(Delta(5, 0), Delta(1, -1)), sent)
+        nextFrame()
+        assertEquals(listOf(ViewDelta(208, -160), ViewDelta(128, 64), ViewDelta(48, -32)), sent)
+        nextFrame()
+        assertNull(view.nextFrame)
     }
 
     @Test
@@ -78,27 +79,27 @@ class DirectDisplayCapturedPointerTest {
         move(source, coords(900f, 700f), action = MotionEvent.ACTION_HOVER_ENTER)
         move(source, coords(900f, 700f), action = MotionEvent.ACTION_BUTTON_PRESS)
         mouse.flush()
-        assertEquals(emptyList<Delta>(), sent)
+        assertEquals(emptyList<ViewDelta>(), sent)
         move(source, coords(901f, 697f), coords(907f, 694f))
         mouse.flush()
-        assertEquals(listOf(Delta(7, -6)), sent)
+        assertEquals(listOf(ViewDelta(448, -768)), sent)
         move(source, coords(907f, 694f), action = MotionEvent.ACTION_HOVER_EXIT)
         move(source, coords(300f, 120f))
         mouse.flush()
-        assertEquals(listOf(Delta(7, -6)), sent)
+        assertEquals(listOf(ViewDelta(448, -768)), sent)
 
         // New session/device/focus. The first historical sample is the new reference.
         mouse.reset()
         move(source, coords(29f, 70f), coords(32f, 66f))
         mouse.flush()
-        assertEquals(listOf(Delta(7, -6), Delta(3, -4)), sent)
+        assertEquals(listOf(ViewDelta(448, -768), ViewDelta(192, -512)), sent)
     }
 
     @Test
     fun touchpadUsesRelativeAxesAndCaptureLossDropsQueuedMotion() {
         move(InputDevice.SOURCE_TOUCHPAD, coords(890f, 620f, -2.5f, 3.25f))
         mouse.flush()
-        assertEquals(listOf(Delta(-2, 3)), sent)
+        assertEquals(listOf(ViewDelta(-160, 416)), sent)
         move(InputDevice.SOURCE_TOUCHPAD, coords(900f, 610f, -1f, 1f))
         mouse.reset()
         assertNull(view.nextFrame)
@@ -106,8 +107,24 @@ class DirectDisplayCapturedPointerTest {
         mouse.flush()
         move(InputDevice.SOURCE_MOUSE, coords(999f, 777f))
         mouse.flush()
-        assertEquals(listOf(Delta(-2, 3)), sent)
+        assertEquals(listOf(ViewDelta(-160, 416), ViewDelta(-32, 96)), sent)
     }
+
+    @Test
+    fun fractionalNormalizedCountsSurviveFlushAndResizeUsesTheNewSurfaceSize() {
+        view.layout(0, 0, 2048, 1024)
+        repeat(16) {
+            move(InputDevice.SOURCE_MOUSE_RELATIVE, coords(1f / 256, -1f / 256))
+            mouse.flush()
+        }
+        assertEquals(2, sent.sumOf { it.dx })
+        assertEquals(-4, sent.sumOf { it.dy })
+        view.layout(0, 0, 128, 256)
+        move(InputDevice.SOURCE_MOUSE_RELATIVE, coords(8f, 4f))
+        assertEquals(ViewDelta(4096, 1024), sent.last())
+    }
+
+    private fun nextFrame() = requireNotNull(view.nextFrame).also { view.nextFrame = null }.run()
 
     private fun move(source: Int, vararg samples: MotionEvent.PointerCoords, action: Int = MotionEvent.ACTION_MOVE) {
         val props = MotionEvent.PointerProperties().apply {

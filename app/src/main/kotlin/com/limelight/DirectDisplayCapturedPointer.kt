@@ -4,12 +4,14 @@ import android.os.Build
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
-import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate.ViewDelta
+
+internal const val POINTER_VIEW_UNITS = 65536.0
 
 /** Manage Android pointer capture and batch its relative motion until the next frame or input edge. */
 internal class DirectDisplayCapturedPointer(
     private val view: View,
-    private val send: (DirectDisplayPointerUpdate.Delta) -> Unit,
+    private val send: (ViewDelta) -> Unit,
 ) {
     private var captureRequested = false
     private var x = 0.0
@@ -18,9 +20,25 @@ internal class DirectDisplayCapturedPointer(
     private var touchscreenMouseY = Float.NaN
     val hasTouchscreenMouseSample: Boolean get() = touchscreenMouseX.isFinite()
     private var scheduled = false
-    private val frame = Runnable {
-        scheduled = false
-        drain()
+    private val frame = Runnable { nextFrame() }
+
+    init {
+        view.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (l != oldL || r != oldR || t != oldT || b != oldB) {
+                // Pending deltas were already converted using the old size. Rebase OEM samples.
+                flush()
+                reset()
+            }
+        }
+    }
+
+    private fun nextFrame() {
+        if (hasMovement()) {
+            drain()
+            if (scheduled) view.postOnAnimation(frame)
+        } else {
+            scheduled = false
+        }
     }
 
     fun setCapture(enabled: Boolean) {
@@ -68,32 +86,32 @@ internal class DirectDisplayCapturedPointer(
             val firstY = if (event.historySize == 0) event.y else event.getHistoricalY(0)
             add(event.x - if (hasTouchscreenMouseSample) touchscreenMouseX else firstX,
                 event.y - if (hasTouchscreenMouseSample) touchscreenMouseY else firstY)
-            schedule()
         }
         touchscreenMouseX = event.x
         touchscreenMouseY = event.y
+        schedule()
     }
 
+    private fun hasMovement() = x.toInt() != 0 || y.toInt() != 0
+
     private fun schedule() {
-        if (!scheduled && (x.toInt() != 0 || y.toInt() != 0)) {
+        if (!scheduled && hasMovement()) {
             scheduled = true
-            view.postOnAnimation(frame)
+            // Start immediately after an idle frame, then send at most once per vsync until idle.
+            drain()
+            if (scheduled) view.postOnAnimation(frame)
         }
     }
 
     private fun add(dx: Float, dy: Float) {
-        if (dx.isFinite() && dy.isFinite()) {
-            x += dx
-            y += dy
+        if (dx.isFinite() && dy.isFinite() && view.width > 0 && view.height > 0) {
+            x += dx * POINTER_VIEW_UNITS / view.width
+            y += dy * POINTER_VIEW_UNITS / view.height
         }
     }
 
     fun flush() {
-        if (scheduled) {
-            view.removeCallbacks(frame)
-            scheduled = false
-            drain()
-        }
+        drain()
     }
 
     private fun drain() {
@@ -103,7 +121,7 @@ internal class DirectDisplayCapturedPointer(
         x %= 1.0
         y %= 1.0
         if (dx != 0 || dy != 0) {
-            send(DirectDisplayPointerUpdate.Delta(dx, dy))
+            send(ViewDelta(dx, dy))
         }
     }
 

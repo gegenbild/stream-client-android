@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.os.SystemClock
@@ -11,6 +12,7 @@ import android.util.AttributeSet
 import android.view.PointerIcon
 import android.view.View
 import com.limelight.nvstream.quic.RemoteCursorUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate.ViewDelta
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -29,10 +31,19 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
     private var localY = 0f
     private var predictedUntil = 0L
     private var hostOwnsPosition = false
+    private val viewport = Rect()
+    private data class Step(val dx: Double, val dy: Double, var x: Double, var y: Double, val sentAt: Long)
+    private val pending = ArrayDeque<Step>()
+    private var lastRelativeInput = 0L
+    private var frozen = false
+    private var waitingForAnchor = false
+    private val expire = Runnable { expirePrediction() }
 
     fun bind(surface: View) {
         video = surface
-        surface.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> invalidate() }
+        surface.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (l != oldL || t != oldT || r != oldR || b != oldB) clearRelativePrediction()
+        }
     }
 
     fun configure(id: Long, width: Int, height: Int, hostOwnsPosition: Boolean = false) {
@@ -45,16 +56,22 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
             position = null
             predictedUntil = 0
         }
+        if (id != streamId || transportChanged || width != encodedWidth || height != encodedHeight) {
+            clearRelativePrediction()
+        }
         if (id != streamId || transportChanged) updatePointerIcon()
         streamId = id
         encodedWidth = width
         encodedHeight = height
+        updateViewport()
         invalidate()
     }
 
     fun update(event: RemoteCursorUpdate) {
         if (event.wireId != streamId) return
+        reconcilePrediction(event)
         position = event
+        updateViewport()
         event.shape?.let { s ->
             // Bitmap.setPixels takes straight ARGB colors independent of native Skia byte order.
             val argb = IntArray(s.bitmapWidth * s.bitmapHeight) { i ->
@@ -71,6 +88,113 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
             updatePointerIcon()
         }
         invalidate()
+    }
+
+    /** Even NV12 content dimensions and chroma-aligned origin inside the encoded frame. */
+    private fun updateViewport() {
+        val cursor = position
+        if (cursor == null || encodedWidth <= 0 || encodedHeight <= 0) {
+            viewport.setEmpty()
+            return
+        }
+        val fit = minOf(encodedWidth.toDouble() / cursor.sourceWidth, encodedHeight.toDouble() / cursor.sourceHeight)
+        val w = maxOf(2, (cursor.sourceWidth * fit / 2).roundToInt() * 2)
+        val h = maxOf(2, (cursor.sourceHeight * fit / 2).roundToInt() * 2)
+        val l = (encodedWidth - w) / 4 * 2
+        val t = (encodedHeight - h) / 4 * 2
+        viewport.set(l, t, l + w, t + h)
+    }
+
+    /** Only submitted view-relative displacements can advance the displayed host pointer. */
+    internal fun predictRelative(delta: ViewDelta) {
+        val cursor = position ?: return
+        if (!hostOwnsPosition || viewport.isEmpty || waitingForAnchor || image == null ||
+            cursor.x !in 0 until cursor.sourceWidth || cursor.y !in 0 until cursor.sourceHeight) return
+        val now = SystemClock.uptimeMillis()
+        lastRelativeInput = now
+        if (frozen) return
+        if (pending.size >= MAX_PENDING_MOVES ||
+            (pending.isNotEmpty() && now - pending.first().sentAt >= STALL_MS)
+        ) {
+            // Keep displaying the last endpoint and its history until the compositor catches up.
+            frozen = true
+            return
+        }
+        // Derivative of the host's absolute mapping from the full encoded view to desktop pixels.
+        val dx = delta.dx / POINTER_VIEW_UNITS * (encodedWidth - 1) / (viewport.width() - 1) * (cursor.sourceWidth - 1)
+        val dy = delta.dy / POINTER_VIEW_UNITS * (encodedHeight - 1) / (viewport.height() - 1) * (cursor.sourceHeight - 1)
+        val baseX = pending.lastOrNull()?.x ?: cursor.x.toDouble()
+        val baseY = pending.lastOrNull()?.y ?: cursor.y.toDouble()
+        val x = (baseX + dx).coerceIn(0.0, cursor.sourceWidth - 1.0)
+        val y = (baseY + dy).coerceIn(0.0, cursor.sourceHeight - 1.0)
+        if (x == baseX && y == baseY) return
+        if (pending.isEmpty()) postDelayed(expire, HARD_IDLE_MS)
+        pending.addLast(Step(dx, dy, x, y, now))
+        invalidate()
+    }
+
+    private fun reconcilePrediction(host: RemoteCursorUpdate) {
+        waitingForAnchor = false
+        if (pending.isEmpty()) return
+        val old = position
+        if (old == null || host.sourceWidth != old.sourceWidth || host.sourceHeight != old.sourceHeight) {
+            clearRelativePrediction()
+            return
+        }
+        if (host.x == old.x && host.y == old.y) {
+            // A fresh position heartbeat settles a constrained cursor. A shape-only echo or
+            // a heartbeat already in flight before the move must not undo a recent prediction.
+            val now = SystemClock.uptimeMillis()
+            if (host.shape == null && (now - lastRelativeInput >= STALL_MS ||
+                    (frozen && now - pending.first().sentAt >= HEARTBEAT_MS))) {
+                clearRelativePrediction()
+            }
+            return
+        }
+        val match = pending.minByOrNull { (it.x - host.x) * (it.x - host.x) + (it.y - host.y) * (it.y - host.y) }!!
+        // PipeWire reports integer source pixels. Anything outside rounding tolerance is a warp.
+        if (abs(host.x - match.x) > 1.5 || abs(host.y - match.y) > 1.5) {
+            clearRelativePrediction()
+            return
+        }
+        while (pending.removeFirst() !== match) { /* discard through the acknowledged endpoint */ }
+        if (pending.isEmpty()) {
+            frozen = false
+            removeCallbacks(expire)
+            return
+        }
+        var x = host.x.toDouble()
+        var y = host.y.toDouble()
+        for (step in pending) {
+            x = (x + step.dx).coerceIn(0.0, host.sourceWidth - 1.0)
+            y = (y + step.dy).coerceIn(0.0, host.sourceHeight - 1.0)
+            step.x = x
+            step.y = y
+        }
+    }
+
+    private fun expirePrediction() {
+        if (pending.isEmpty()) return
+        val remaining = HARD_IDLE_MS - (SystemClock.uptimeMillis() - lastRelativeInput)
+        if (remaining > 0) {
+            postDelayed(expire, remaining)
+        } else {
+            clearRelativePrediction()
+            waitingForAnchor = true
+        }
+    }
+
+    internal fun clearRelativePrediction() {
+        removeCallbacks(expire)
+        pending.clear()
+        frozen = false
+        waitingForAnchor = false
+        invalidate()
+    }
+
+    override fun onDetachedFromWindow() {
+        clearRelativePrediction()
+        super.onDetachedFromWindow()
     }
 
     private fun updatePointerIcon() {
@@ -99,16 +223,14 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
         val cursor = position ?: return
         val v = video ?: return
         if (encodedWidth <= 0 || encodedHeight <= 0 || v.width <= 0 || v.height <= 0) return
-        // Match the encoder's even NV12 viewport and its even chroma-aligned origin.
-        val fit = minOf(encodedWidth.toDouble() / cursor.sourceWidth, encodedHeight.toDouble() / cursor.sourceHeight)
-        val fw = maxOf(2, (cursor.sourceWidth * fit / 2).roundToInt() * 2)
-        val fh = maxOf(2, (cursor.sourceHeight * fit / 2).roundToInt() * 2)
         val vx = v.width.toFloat() / encodedWidth
         val vy = v.height.toFloat() / encodedHeight
-        val sx = fw * vx / cursor.sourceWidth
-        val sy = fh * vy / cursor.sourceHeight
-        var x = (encodedWidth - fw) / 4 * 2 * vx + cursor.x * sx
-        var y = (encodedHeight - fh) / 4 * 2 * vy + cursor.y * sy
+        val sx = viewport.width() * vx / cursor.sourceWidth
+        val sy = viewport.height() * vy / cursor.sourceHeight
+        if (pending.isNotEmpty() && SystemClock.uptimeMillis() - lastRelativeInput >= HARD_IDLE_MS) expirePrediction()
+        val latest = pending.lastOrNull()
+        var x = viewport.left * vx + (latest?.x?.toFloat() ?: cursor.x.toFloat()) * sx
+        var y = viewport.top * vy + (latest?.y?.toFloat() ?: cursor.y.toFloat()) * sy
         if (predictedUntil > SystemClock.uptimeMillis()) {
             if (abs(x - localX) <= 1.5f && abs(y - localY) <= 1.5f) {
                 predictedUntil = 0
@@ -126,3 +248,8 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
         canvas.restore()
     }
 }
+
+private const val MAX_PENDING_MOVES = 64
+private const val STALL_MS = 500L
+private const val HEARTBEAT_MS = 1000L
+private const val HARD_IDLE_MS = 2000L

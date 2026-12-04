@@ -220,7 +220,9 @@ class DirectDisplayStreamActivity :
         videoSurface.holder.addCallback(surfaceCallback)
         inputManager = getSystemService(InputManager::class.java)
         capturedPointer = DirectDisplayCapturedPointer(videoSurface) { delta ->
-            if (ownsCapturedInput()) controller?.submitPointerUpdate(delta)
+            if (ownsCapturedInput() && controller?.submitPointerUpdate(delta) == DirectDisplayInputSubmitResult.ACCEPTED) {
+                cursorView.predictRelative(delta)
+            }
         }
         capturedTouchpad = DirectDisplayCapturedTouchpad(resources.displayMetrics.densityDpi, capturedPointer::move,
             tap = {
@@ -752,6 +754,7 @@ class DirectDisplayStreamActivity :
     private fun resetCapturedInput() {
         capturedPointer.reset()
         capturedTouchpad.reset()
+        cursorView.clearRelativePrediction()
         capturedDeviceId = null
         if (relativePointerWire != 0L && controller?.model?.sessionReady?.sessionWireId == relativePointerWire) {
             releasePointerButtons()
@@ -762,7 +765,7 @@ class DirectDisplayStreamActivity :
     // Its absolute coordinates have no relation to the current compositor pointer.
     private fun consumeUncapturedMouse(event: MotionEvent): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
-            (relativePointerWire == 0L && controller?.model?.relativePointerSupported != true)
+            (relativePointerWire == 0L && controller?.model?.viewPointerSupported != true)
         ) return false
         updatePointerCapture()
         // Some Bluetooth/DeX mice are dispatched on the touchscreen source even during
@@ -1185,6 +1188,7 @@ class DirectDisplayStreamActivity :
         capturedPointer.flush()
         capturedPointer.reset()
         capturedTouchpad.reset()
+        cursorView.clearRelativePrediction()
         capturedDeviceId = null
         lastMousePointerUptime = 0L
         releaseKeyboardUpdates(keyboardMapper.releaseAll())
@@ -1291,7 +1295,7 @@ class DirectDisplayStreamActivity :
         setVirtualFullscreen(model.onDemandDisplay)
         model.acceptedVideo?.let(::applyAcceptedVideoPresentation)
         val wire = model.sessionReady?.sessionWireId ?: 0L
-        val relativeWire = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && model.relativePointerSupported) wire else 0L
+        val relativeWire = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && model.viewPointerSupported) wire else 0L
         if (relativeWire != relativePointerWire) {
             // The previous host input session owns its own releases.
             capturedPointer.reset()

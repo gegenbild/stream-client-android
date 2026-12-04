@@ -7,7 +7,10 @@ import android.graphics.Color
 import android.view.View
 import androidx.test.core.app.ApplicationProvider
 import com.limelight.nvstream.quic.RemoteCursorUpdate
+import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate.ViewDelta
 import java.nio.ByteBuffer
+import java.time.Duration
+import org.robolectric.shadows.ShadowSystemClock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotNull
@@ -63,4 +66,113 @@ class DirectDisplayCursorViewTest {
         view.configure(8, 200, 200)
         assertEquals(Color.TRANSPARENT, pixels().getPixel(158, 139))
     }
+
+    @Test
+    fun fastSweepDrawsBeforeFeedbackAndDelayedEchoDoesNotRewindOrDoubleCount() {
+        val surface = Surface()
+        surface.host(32, 64, shape = true)
+        // 8 reports over 32 ms, each moving the pointer by 8 source px.
+        repeat(8) {
+            surface.cursor.predictRelative(ViewDelta(2056, 0))
+            advance(4)
+        }
+        surface.pixel(96, 64, Color.RED)
+        surface.pixel(32, 64, Color.TRANSPARENT)
+        advance(196) // feedback for the third report is delayed 220 ms
+        surface.pixel(96, 64, Color.RED)
+        surface.host(56, 64)
+        surface.pixel(96, 64, Color.RED)
+        surface.pixel(56, 64, Color.TRANSPARENT)
+        surface.host(56, 64, shape = true) // shape-only notification at the same anchor
+        surface.pixel(96, 64, Color.RED)
+        advance(150) // feedback for the eighth report is delayed 350 ms
+        surface.pixel(96, 64, Color.RED)
+        surface.host(96, 64)
+        surface.pixel(96, 64, Color.RED)
+        surface.cursor.predictRelative(ViewDelta(2056, 0))
+        surface.pixel(104, 64, Color.RED)
+
+        // A compositor window switch reanchors immediately even during our movement.
+        surface.host(151, 180)
+        surface.pixel(151, 180, Color.RED)
+        surface.pixel(104, 64, Color.TRANSPARENT)
+        surface.cursor.predictRelative(ViewDelta(2056, 0))
+        surface.pixel(159, 180, Color.RED)
+        advance(190)
+        surface.host(151, 180) // heartbeat already in flight when the user moved
+        surface.pixel(159, 180, Color.RED)
+        advance(810)
+        surface.host(151, 180) // stationary heartbeat confirms a constrained cursor
+        surface.pixel(151, 180, Color.RED)
+        surface.pixel(159, 180, Color.TRANSPARENT)
+        surface.host(160, 180)
+        surface.cursor.predictRelative(ViewDelta(2056, 0))
+        surface.pixel(168, 180, Color.RED)
+    }
+
+    @Test
+    fun stalledFeedbackFreezesTheLatestEndpointAndKeepsMatchingDelayedPositions() {
+        val surface = Surface()
+        surface.host(32, 64, shape = true)
+        repeat(70) {
+            surface.cursor.predictRelative(ViewDelta(514, 0)) // approximately two source px
+            advance(2)
+        }
+        surface.pixel(160, 64, Color.RED)
+        advance(180)
+        surface.host(92, 64) // ack report 30 after history filled at 64
+        surface.pixel(160, 64, Color.RED)
+        surface.host(172, 64) // compositor passed the frozen endpoint
+        surface.pixel(172, 64, Color.RED)
+
+        surface.cursor.predictRelative(ViewDelta(2056, 0))
+        advance(1600)
+        surface.pixel(180, 64, Color.RED)
+        advance(401) // two missed heartbeats after input stopped
+        surface.pixel(172, 64, Color.RED)
+    }
+
+    @Test
+    fun clampResizeFocusAndNewWireDiscardThePreviousPrediction() {
+        val surface = Surface()
+        surface.host(243, 100, shape = true)
+        surface.cursor.predictRelative(ViewDelta(32768, 0))
+        surface.pixel(255, 100, Color.RED)
+        surface.host(255, 100)
+        surface.cursor.predictRelative(ViewDelta(-2056, 0))
+        surface.pixel(247, 100, Color.RED)
+        surface.video.layout(0, 0, 128, 128)
+        surface.pixel(127, 50, Color.RED)
+        surface.cursor.predictRelative(ViewDelta(-8224, 0))
+        surface.pixel(111, 50, Color.RED)
+        surface.cursor.clearRelativePrediction()
+        surface.pixel(127, 50, Color.RED)
+        surface.cursor.configure(8, 256, 256, hostOwnsPosition = true)
+        surface.host(127, 50) // delayed old-wire sample
+        surface.pixel(127, 50, Color.TRANSPARENT)
+    }
+
+    private class Surface {
+        private val context = ApplicationProvider.getApplicationContext<Context>()
+        val video = View(context).apply { layout(0, 0, 256, 256) }
+        val cursor = DirectDisplayCursorView(context, null).apply {
+            layout(0, 0, 256, 256)
+            bind(video)
+            configure(7, 256, 256, hostOwnsPosition = true)
+        }
+
+        fun host(x: Int, y: Int, shape: Boolean = false) {
+            val red = if (shape) RemoteCursorUpdate.Shape(5, 5, 2, 2, 5, 5,
+                ByteArray(5 * 5 * 4) { if (it % 4 >= 2) -1 else 0 }) else null
+            cursor.update(RemoteCursorUpdate(7, 256, 256, x, y, red))
+        }
+
+        fun pixel(x: Int, y: Int, expected: Int) {
+            val bitmap = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
+            cursor.draw(Canvas(bitmap))
+            assertEquals("pixel ($x, $y)", expected, bitmap.getPixel(x, y))
+        }
+    }
+
+    private fun advance(ms: Long) = ShadowSystemClock.advanceBy(Duration.ofMillis(ms))
 }
