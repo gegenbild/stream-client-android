@@ -6,6 +6,7 @@ import com.limelight.nvstream.jni.ProtocolV1Bridge
 import com.limelight.nvstream.quic.input.DirectDisplayInputCodec
 import com.limelight.nvstream.quic.input.DirectDisplayKeyUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayInputSubmitResult
+import com.limelight.nvstream.quic.input.DirectDisplayPointerButton
 import com.limelight.nvstream.quic.input.DirectDisplayPointerUpdate
 import com.limelight.nvstream.quic.input.DirectDisplayTouchPhase
 import com.limelight.nvstream.quic.input.DirectDisplayTouchUpdate
@@ -1680,6 +1681,8 @@ internal class StreamingQuicConnectionActor
         private var configuredSessionReadyRequest: SessionReadyRequest? = null
         private var directInputSenderReady = false
         private var nextInputSequence = FIRST_INPUT_SEQUENCE
+        private val heldPointerButtons = mutableSetOf<DirectDisplayPointerButton>()
+        private val commitButtonChanges = linkedMapOf<DirectDisplayPointerButton, DirectDisplayPointerUpdate.Button>()
         private val micSequence = java.util.concurrent.atomic.AtomicLong(FIRST_INPUT_SEQUENCE)
         private var microphoneStream: com.limelight.binding.audio.MicrophoneStream? = null
         private var microphoneSessionWireId = 0L
@@ -2350,7 +2353,6 @@ internal class StreamingQuicConnectionActor
          * @return Exact transport disposition.
          */
         fun sendDirectDisplayPointer(update: DirectDisplayPointerUpdate): DirectDisplayInputSubmitResult {
-            var fatalFailure = false
             val result =
                 synchronized(terminalPublicationLock) {
                     val proposal = acceptedStartSession
@@ -2358,9 +2360,10 @@ internal class StreamingQuicConnectionActor
                         closeRequested.get() ||
                         state != State.READY ||
                         directSessionState != DirectSessionState.STREAMING ||
-                        replacementState == ReplacementState.COMMIT_PENDING ||
                         !directInputSenderReady ||
                         proposal == null ||
+                        (update is DirectDisplayPointerUpdate.Button &&
+                            update.sessionWireId != null && update.sessionWireId != proposal.sessionWireId) ||
                         !isCapabilityNegotiated(
                             StreamingAdmissionResponse.CAPABILITY_POINTER_INPUT,
                         ) ||
@@ -2377,60 +2380,62 @@ internal class StreamingQuicConnectionActor
                     ) {
                         return@synchronized DirectDisplayInputSubmitResult.NOT_READY
                     }
-                    val sequence = nextInputSequence
-                    val encoded =
-                        try {
-                            when (update) {
-                                is DirectDisplayPointerUpdate.Move ->
-                                    inputCodec.encodePointerMoveDatagram(
-                                        proposal.sessionWireId,
-                                        sequence,
-                                        update.position,
-                                    )
-
-                                is DirectDisplayPointerUpdate.Delta ->
-                                    inputCodec.encodePointerDelta(sequence, update)
-
-                                is DirectDisplayPointerUpdate.ViewDelta ->
-                                    inputCodec.encodeViewPointerDelta(sequence, update)
-
-                                is DirectDisplayPointerUpdate.Button ->
-                                    inputCodec.encodeReliablePointerButton(sequence, update)
-
-                                is DirectDisplayPointerUpdate.Scroll ->
-                                    inputCodec.encodeReliablePointerScroll(sequence, update)
-                            }
-                        } catch (_: IllegalArgumentException) {
-                            fatalFailure = true
-                            return@synchronized DirectDisplayInputSubmitResult.FAILED
-                        } catch (_: IllegalStateException) {
-                            fatalFailure = true
-                            return@synchronized DirectDisplayInputSubmitResult.FAILED
+                    if (replacementState == ReplacementState.COMMIT_PENDING) {
+                        if (update !is DirectDisplayPointerUpdate.Button) return@synchronized DirectDisplayInputSubmitResult.NOT_READY
+                        // The predecessor may survive. Keep only the physical state difference
+                        // for each button; an entire click during the fence is never replayed.
+                        commitButtonChanges.remove(update.button)
+                        if (update.pressed != (update.button in heldPointerButtons)) {
+                            commitButtonChanges[update.button] = update
                         }
-                    try {
-                        val accepted =
-                            if (update is DirectDisplayPointerUpdate.Move) {
-                                transport.sendDirectInputDatagram(encoded)
-                            } else {
-                                transport.sendDirectInputReliable(encoded)
-                            }
-                        if (accepted) {
-                            nextInputSequence = incrementInputSequence(sequence)
-                            DirectDisplayInputSubmitResult.ACCEPTED
-                        } else if (update is DirectDisplayPointerUpdate.Move) {
-                            DirectDisplayInputSubmitResult.DROPPED
-                        } else {
-                            fatalFailure = true
-                            DirectDisplayInputSubmitResult.FAILED
-                        }
-                    } finally {
-                        Arrays.fill(encoded, 0.toByte())
+                        return@synchronized DirectDisplayInputSubmitResult.DEFERRED_BUTTON
                     }
+                    sendPointerLocked(proposal.sessionWireId, update)
                 }
-            if (fatalFailure) {
-                requestClose(RESOURCE_LIMIT_CODE)
-            }
+            if (result == DirectDisplayInputSubmitResult.FAILED) requestClose(RESOURCE_LIMIT_CODE)
             return result
+        }
+
+        private fun sendPointerLocked(wire: Long, update: DirectDisplayPointerUpdate): DirectDisplayInputSubmitResult {
+            val sequence = nextInputSequence
+            val frame = try {
+                when (update) {
+                    is DirectDisplayPointerUpdate.Move -> inputCodec.encodePointerMoveDatagram(wire, sequence, update.position)
+                    is DirectDisplayPointerUpdate.Delta -> inputCodec.encodePointerDelta(sequence, update)
+                    is DirectDisplayPointerUpdate.ViewDelta -> inputCodec.encodeViewPointerDelta(sequence, update)
+                    is DirectDisplayPointerUpdate.Button -> inputCodec.encodeReliablePointerButton(sequence, update)
+                    is DirectDisplayPointerUpdate.Scroll -> inputCodec.encodeReliablePointerScroll(sequence, update)
+                }
+            } catch (_: IllegalArgumentException) {
+                return DirectDisplayInputSubmitResult.FAILED
+            } catch (_: IllegalStateException) {
+                return DirectDisplayInputSubmitResult.FAILED
+            }
+            try {
+                if (update is DirectDisplayPointerUpdate.Move) {
+                    if (!transport.sendDirectInputDatagram(frame)) return DirectDisplayInputSubmitResult.DROPPED
+                } else if (!transport.sendDirectInputReliable(frame)) {
+                    return DirectDisplayInputSubmitResult.FAILED
+                }
+                if (update is DirectDisplayPointerUpdate.Button) {
+                    if (update.pressed) heldPointerButtons.add(update.button) else heldPointerButtons.remove(update.button)
+                }
+                nextInputSequence = incrementInputSequence(sequence)
+                return DirectDisplayInputSubmitResult.ACCEPTED
+            } finally {
+                Arrays.fill(frame, 0.toByte())
+            }
+        }
+
+        /** Restore the predecessor's held buttons before any input producer sees the fence reopen. */
+        private fun restoreCommitButtonsLocked(predecessor: StartSessionResponse) {
+            check(acceptedStartSession === predecessor)
+            for (update in commitButtonChanges.values) {
+                check(sendPointerLocked(predecessor.sessionWireId, update) == DirectDisplayInputSubmitResult.ACCEPTED) {
+                    "Could not restore predecessor pointer buttons after replacement rollback"
+                }
+            }
+            commitButtonChanges.clear()
         }
 
         /**
@@ -4662,6 +4667,7 @@ internal class StreamingQuicConnectionActor
                             check(cancelPreparedMediaReceiveGenerationLocked()) {
                                 "Native media generation rejected replacement error rollback"
                             }
+                            restoreCommitButtonsLocked(expectedResponse.predecessor)
                             if (status == ProtocolV1FailureStatus.CONFLICT) {
                                 clearPreparedReplacementLocked()
                             } else {
@@ -5007,6 +5013,8 @@ internal class StreamingQuicConnectionActor
                         rememberRetiredSessionWireIdLocked(
                             expectedResponse.predecessor.sessionWireId,
                         )
+                        heldPointerButtons.clear()
+                        commitButtonChanges.clear()
                         acceptedStartSession = expectedResponse.preparation.successor
                         configuredSessionReadyRequest = expectedResponse.request
                         activeMaximumVideoAccessUnitBytes =
@@ -5613,6 +5621,7 @@ internal class StreamingQuicConnectionActor
                     check(cancelPreparedMediaReceiveGenerationLocked()) {
                         "Native media generation rejected local commit rollback"
                     }
+                    restoreCommitButtonsLocked(response.predecessor)
                     stage = SessionReplacementStage.COMMIT
                     request = prepared.request
                     replacementState = ReplacementState.PREPARED
@@ -5888,6 +5897,8 @@ internal class StreamingQuicConnectionActor
             maximumPendingOwnedAudioBytes.set(0)
             maximumDeferredVideoBytes = 0
             acceptedStartSession = null
+            heldPointerButtons.clear()
+            commitButtonChanges.clear()
             directSessionState = DirectSessionState.IDLE
             directInputSenderReady = false
             nextInputSequence = FIRST_INPUT_SEQUENCE

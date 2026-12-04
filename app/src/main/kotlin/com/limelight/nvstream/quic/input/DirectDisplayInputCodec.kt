@@ -9,6 +9,9 @@ enum class DirectDisplayInputSubmitResult {
     /** The exact reliable record or DATAGRAM was retained by native transport. */
     ACCEPTED,
 
+    /** The actor retained the predecessor's final button state while display commit is pending. */
+    DEFERRED_BUTTON,
+
     /** A coalescible current position was not retained and may be replaced by newer state. */
     DROPPED,
 
@@ -75,6 +78,8 @@ sealed interface DirectDisplayPointerUpdate {
         override val position: DirectDisplayPointerPosition?,
         val button: DirectDisplayPointerButton,
         val pressed: Boolean,
+        /** Local ownership fence; the reliable lane carries the session identity on the wire. */
+        val sessionWireId: Long? = null,
     ) : DirectDisplayPointerUpdate
 
     /**

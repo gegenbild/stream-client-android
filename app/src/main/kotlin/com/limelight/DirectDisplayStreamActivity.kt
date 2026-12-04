@@ -124,6 +124,7 @@ class DirectDisplayStreamActivity :
     private val orientationPolicy = DirectDisplayStreamOrientationPolicy()
     private val touchMapper = DirectDisplayTouchMapper()
     private val keyboardMapper = DirectDisplayKeyboardMapper()
+    private var buttonWire = 0L
     private var activePointerButtonMask = 0
     private var lastPointerPosition: DirectDisplayPointerPosition? = null
     private var lastMousePointerUptime = 0L
@@ -595,6 +596,7 @@ class DirectDisplayStreamActivity :
         cursorView.configure(0, 0, 0)
         releaseActiveInput()
         relativePointerWire = 0L
+        buttonWire = 0L
         releaseCapture()
         suppressScreenPickerDismiss = true
         screenPickerDialog?.dismiss()
@@ -968,9 +970,10 @@ class DirectDisplayStreamActivity :
                         position,
                         pointerButton(mask),
                         pressed,
+                        sessionWireId = buttonWire,
                     ),
                 ) ?: DirectDisplayInputSubmitResult.NOT_READY
-            if (result != DirectDisplayInputSubmitResult.ACCEPTED) {
+            if (result != DirectDisplayInputSubmitResult.ACCEPTED && result != DirectDisplayInputSubmitResult.DEFERRED_BUTTON) {
                 activePointerButtonMask = 0
                 return
             }
@@ -1026,6 +1029,7 @@ class DirectDisplayStreamActivity :
             when (activeController.submitTouchUpdate(update)) {
                 DirectDisplayInputSubmitResult.ACCEPTED -> if (update.phase == DirectDisplayTouchPhase.DOWN) acceptedDown = true
                 DirectDisplayInputSubmitResult.DROPPED -> Unit
+                DirectDisplayInputSubmitResult.DEFERRED_BUTTON,
                 DirectDisplayInputSubmitResult.NOT_READY,
                 DirectDisplayInputSubmitResult.FAILED,
                 -> {
@@ -1306,7 +1310,7 @@ class DirectDisplayStreamActivity :
         model.acceptedVideo?.let(::applyAcceptedVideoPresentation)
         val wire = model.sessionReady?.sessionWireId ?: 0L
         val relativeWire = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && model.viewPointerSupported) wire else 0L
-        if (relativeWire != relativePointerWire) {
+        if (wire != buttonWire || relativeWire != relativePointerWire) {
             // The previous host input session owns its own releases.
             capturedPointer.reset()
             capturedTouchpad.reset()
@@ -1314,6 +1318,7 @@ class DirectDisplayStreamActivity :
             capturedDeviceId = null
             activePointerButtonMask = 0
             lastMousePointerUptime = 0L
+            buttonWire = wire
             relativePointerWire = relativeWire
         }
         cursorView.configure(wire, model.acceptedVideo?.width ?: 0, model.acceptedVideo?.height ?: 0,

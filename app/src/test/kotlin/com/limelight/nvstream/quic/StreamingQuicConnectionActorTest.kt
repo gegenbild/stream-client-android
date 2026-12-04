@@ -1186,6 +1186,91 @@ class StreamingQuicConnectionActorTest {
         }
     }
 
+    @Test
+    fun rejectedAndCommittedReplacementsReconcileButtonsOnlyOnTheirOwnerWire() {
+        val accepted = DirectDisplayInputSubmitResult.ACCEPTED
+        val deferred = DirectDisplayInputSubmitResult.DEFERRED_BUTTON
+        for (position in listOf(null, DirectDisplayPointerPosition(301, 702))) {
+            for (committed in listOf(false, true)) {
+                val extension = if (position == null) DisplayCatalogSnapshot.CAPTURE_EXTENSIONS else null
+                val fixture = Fixture(clientCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
+                    hostCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK, offeredDisplayExtensions = extension ?: 0)
+                try {
+                    val oldWire = fixture.becomeDirectStreaming(extension).sessionWireId
+                    val left = DirectDisplayPointerUpdate.Button(position, DirectDisplayPointerButton.LEFT, true, oldWire)
+                    val right = left.copy(button = DirectDisplayPointerButton.RIGHT)
+                    val up = left.copy(pressed = false,
+                        position = position?.let { DirectDisplayPointerPosition(801, 912) })
+                    fun submit(button: DirectDisplayPointerUpdate.Button) = fixture.actor.sendDirectDisplayPointer(button)
+                    assertEquals(accepted, submit(left))
+                    val prepareId = if (extension == null) 5L else 6L
+                    val (_, preparation) = fixture.prepareReplacementFromStreaming(prepareId)
+                    val ready = fixture.replacementReadyRequest(preparation)
+                    val commitId = prepareId + 1
+                    assertEquals(commitId, fixture.actor.commitSessionReplacement(ready))
+                    assertTrue(waitUntil { fixture.transport.sends.size == commitId.toInt() - 1 })
+
+                    // The old left is released twice with an intervening press. Only the final
+                    // release and the final right press belong on a surviving predecessor.
+                    for (button in listOf(up, left, right, right.copy(pressed = false), up, right)) {
+                        assertEquals(deferred, submit(button))
+                    }
+                    assertEquals(listOf(left), fixture.inputCodec.pointerButtonCalls.map { it.update })
+                    assertEquals(DirectDisplayInputSubmitResult.NOT_READY,
+                        submit(up.copy(sessionWireId = ready.sessionWireId)))
+
+                    if (committed) {
+                        fixture.emitNextDirectControlFrame(controlResponseFrame(0x0325, commitId, ByteArray(0)))
+                        assertTrue(waitUntil { fixture.replacementCommitted.size == 1 })
+                        assertEquals(DirectDisplayInputSubmitResult.NOT_READY, submit(up))
+                        val newDown = right.copy(sessionWireId = ready.sessionWireId)
+                        assertEquals(accepted, submit(newDown))
+                        assertEquals(listOf(left, newDown), fixture.inputCodec.pointerButtonCalls.map { it.update })
+                        assertEquals(listOf(1L, 1L), fixture.inputCodec.pointerButtonCalls.map { it.inputSequence })
+                    } else {
+                        fixture.emitNextDirectControlFrame(controlFrame(0x0325, 3, commitId, ByteArray(0),
+                            ProtocolV1FailureStatus.CONFLICT.wireValue))
+                        assertTrue(waitUntil { fixture.replacementCommitFailures.size == 1 })
+                        // Reconciliation happened without another UI event, before subsequent input.
+                        assertEquals(listOf(left, up, right), fixture.inputCodec.pointerButtonCalls.map { it.update })
+                        assertEquals(accepted, submit(right.copy(pressed = false)))
+                        assertEquals(listOf(1L, 2L, 3L, 4L),
+                            fixture.inputCodec.pointerButtonCalls.map { it.inputSequence })
+                    }
+                    assertNull(fixture.failed.get())
+                } finally {
+                    fixture.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun localCommitSubmissionRejectionRestoresButtonBeforeReopeningOldInput() {
+        val fixture = Fixture(clientCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
+            hostCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK)
+        val resume = java.util.concurrent.CountDownLatch(1)
+        try {
+            val oldWire = fixture.becomeDirectStreaming().sessionWireId
+            val down = DirectDisplayPointerUpdate.Button(DirectDisplayPointerPosition(100, 200),
+                DirectDisplayPointerButton.LEFT, true, oldWire)
+            val up = down.copy(pressed = false)
+            assertEquals(DirectDisplayInputSubmitResult.ACCEPTED, fixture.actor.sendDirectDisplayPointer(down))
+            val (_, preparation) = fixture.prepareReplacementFromStreaming()
+            fixture.transport.acceptPreparedMediaConfiguration.set(false)
+            actorExecutor(fixture.actor).execute { resume.await(5, TimeUnit.SECONDS) }
+            assertEquals(6L, fixture.actor.commitSessionReplacement(fixture.replacementReadyRequest(preparation)))
+            assertEquals(DirectDisplayInputSubmitResult.DEFERRED_BUTTON, fixture.actor.sendDirectDisplayPointer(up))
+            resume.countDown()
+            assertTrue(waitUntil { fixture.replacementLocalFailures.size == 1 })
+            assertEquals(listOf(down, up), fixture.inputCodec.pointerButtonCalls.map { it.update })
+            assertNull(fixture.failed.get())
+        } finally {
+            resume.countDown()
+            fixture.close()
+        }
+    }
+
     /**
      * Verifies local successor receiver rejection rolls back without sending commit or resetting
      * predecessor input state, and the retained preparation remains cancellable.
@@ -4355,7 +4440,7 @@ class StreamingQuicConnectionActorTest {
             return readyRequest
         }
 
-        fun prepareReplacementFromStreaming(): Pair<StartSessionRequest, PrepareSessionReplacementResponse> {
+        fun prepareReplacementFromStreaming(correlation: Long = 5L): Pair<StartSessionRequest, PrepareSessionReplacementResponse> {
             val successorRequest =
                 startSessionRequest(
                     displaySeed = 81,
@@ -4363,22 +4448,22 @@ class StreamingQuicConnectionActorTest {
                 )
             val successor =
                 startSessionResponse(
-                    correlationId = 5,
+                    correlationId = correlation,
                     sessionSeed = 65,
                     sessionWireId = 0x0506_0708,
                 )
             val response =
                 PrepareSessionReplacementResponse(
-                    correlationId = 5,
+                    correlationId = correlation,
                     replacementId = ByteArray(16) { (it + 97).toByte() },
                     successor = successor,
                     commitLifetimeMillis = 15_000,
                 )
             controlCodec.replacementPrepareResponse = response
-            assertEquals(5L, actor.prepareSessionReplacement(successorRequest))
-            assertTrue(waitUntil { transport.sends.size == 4 })
+            assertEquals(correlation, actor.prepareSessionReplacement(successorRequest))
+            assertTrue(waitUntil { transport.sends.size == correlation.toInt() - 1 })
             emitNextDirectControlFrame(
-                controlResponseFrame(0x0324, 5, byteArrayOf(9)),
+                controlResponseFrame(0x0324, correlation, byteArrayOf(9)),
             )
             assertTrue(waitUntil { replacementPrepared.size == 1 })
             return Pair(successorRequest, response)
