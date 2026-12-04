@@ -573,16 +573,17 @@ int test_secure_erase() {
 }
 
 /**
- * @brief Reopen recovery when a repair key is abandoned by window exhaustion.
+ * @brief Request recovery when a key frame is abandoned by window exhaustion.
  *
  * @return Zero on success or a failing source line.
  */
-int test_repair_window_exhaustion_reopens_recovery() {
+int test_key_window_exhaustion_requests_recovery() {
   auto receiver = make_receiver();
   const auto head = codec_bytes(TEST_MEANINGFUL_BYTES, 41, true);
-  const auto complete_predicted =
+  const auto initial_key =
       encode_datagram(1, 0, 1, 0, 1, head,
-                      MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_START_OF_FRAME |
+                      MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_KEY_FRAME |
+                          MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_START_OF_FRAME |
                           MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_END_OF_FRAME,
                       1);
   const auto partial = [&head](std::uint32_t frame_id, std::uint32_t sequence,
@@ -596,11 +597,9 @@ int test_repair_window_exhaustion_reopens_recovery() {
 
   using artemis::quic::video_reassembly_status_e;
   using artemis::quic::video_recovery_reason_e;
-  const auto initial = receiver->consume(complete_predicted);
+  const auto initial = receiver->consume(initial_key);
   if (const int failure = require(
-          initial.status == video_reassembly_status_e::recovery_required &&
-              initial.recovery_reason ==
-                  video_recovery_reason_e::key_frame_missing &&
+          initial.status == video_reassembly_status_e::access_unit_ready &&
               receiver->consume(partial(2, 2, true)).status ==
                   video_reassembly_status_e::accepted &&
               receiver->consume(partial(3, 3, false)).status ==
@@ -608,10 +607,10 @@ int test_repair_window_exhaustion_reopens_recovery() {
           __LINE__)) {
     return failure;
   }
-  const auto reopened = receiver->consume(partial(4, 4, false));
+  const auto recovery = receiver->consume(partial(4, 4, false));
   if (const int failure = require(
-          reopened.status == video_reassembly_status_e::recovery_required &&
-              reopened.recovery_reason ==
+          recovery.status == video_reassembly_status_e::recovery_required &&
+              recovery.recovery_reason ==
                   video_recovery_reason_e::window_exhausted,
           __LINE__)) {
     return failure;
@@ -622,17 +621,18 @@ int test_repair_window_exhaustion_reopens_recovery() {
 }
 
 /**
- * @brief Reopen recovery when a repair key contains a conflicting shard.
+ * @brief Request recovery when a key frame contains a conflicting shard.
  *
  * @return Zero on success or a failing source line.
  */
-int test_repair_conflict_reopens_recovery() {
+int test_key_conflict_requests_recovery() {
   auto receiver = make_receiver();
   const auto head = codec_bytes(TEST_MEANINGFUL_BYTES, 51, true);
   const auto changed = codec_bytes(TEST_MEANINGFUL_BYTES, 52, true);
-  const auto initial_predicted =
+  const auto initial_key =
       encode_datagram(1, 0, 1, 0, 1, head,
-                      MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_START_OF_FRAME |
+                      MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_KEY_FRAME |
+                          MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_START_OF_FRAME |
                           MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_END_OF_FRAME,
                       1);
   const auto repair_start =
@@ -649,33 +649,34 @@ int test_repair_conflict_reopens_recovery() {
   using artemis::quic::video_reassembly_status_e;
   using artemis::quic::video_recovery_reason_e;
   if (const int failure =
-          require(receiver->consume(initial_predicted).status ==
-                          video_reassembly_status_e::recovery_required &&
+          require(receiver->consume(initial_key).status ==
+                          video_reassembly_status_e::access_unit_ready &&
                       receiver->consume(repair_start).status ==
                           video_reassembly_status_e::accepted,
                   __LINE__)) {
     return failure;
   }
-  const auto reopened = receiver->consume(conflicting_start);
-  return require(reopened.status ==
+  const auto recovery = receiver->consume(conflicting_start);
+  return require(recovery.status ==
                          video_reassembly_status_e::recovery_required &&
-                     reopened.recovery_reason ==
+                     recovery.recovery_reason ==
                          video_recovery_reason_e::conflicting_shard,
                  __LINE__);
 }
 
 /**
- * @brief Reopen recovery when a complete repair key is not canonical Annex-B.
+ * @brief Request recovery when a complete key frame is not canonical Annex-B.
  *
  * @return Zero on success or a failing source line.
  */
-int test_invalid_repair_access_unit_reopens_recovery() {
+int test_invalid_key_access_unit_requests_recovery() {
   auto receiver = make_receiver();
   const auto valid = codec_bytes(8, 61, true);
   const auto invalid = codec_bytes(8, 62);
-  const auto initial_predicted =
+  const auto initial_key =
       encode_datagram(1, 0, 1, 0, 1, valid,
-                      MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_START_OF_FRAME |
+                      MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_KEY_FRAME |
+                          MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_START_OF_FRAME |
                           MOONLIGHT_PROTOCOL_V1_VIDEO_FLAG_END_OF_FRAME,
                       1);
   const auto invalid_repair =
@@ -688,15 +689,15 @@ int test_invalid_repair_access_unit_reopens_recovery() {
   using artemis::quic::video_reassembly_status_e;
   using artemis::quic::video_recovery_reason_e;
   if (const int failure =
-          require(receiver->consume(initial_predicted).status ==
-                      video_reassembly_status_e::recovery_required,
+          require(receiver->consume(initial_key).status ==
+                      video_reassembly_status_e::access_unit_ready,
                   __LINE__)) {
     return failure;
   }
-  const auto reopened = receiver->consume(invalid_repair);
-  return require(reopened.status ==
+  const auto recovery = receiver->consume(invalid_repair);
+  return require(recovery.status ==
                          video_reassembly_status_e::recovery_required &&
-                     reopened.recovery_reason ==
+                     recovery.recovery_reason ==
                          video_recovery_reason_e::invalid_access_unit,
                  __LINE__);
 }
@@ -1206,13 +1207,13 @@ int main() {
   if (const int failure = test_secure_erase()) {
     return failure;
   }
-  if (const int failure = test_repair_window_exhaustion_reopens_recovery()) {
+  if (const int failure = test_key_window_exhaustion_requests_recovery()) {
     return failure;
   }
-  if (const int failure = test_repair_conflict_reopens_recovery()) {
+  if (const int failure = test_key_conflict_requests_recovery()) {
     return failure;
   }
-  if (const int failure = test_invalid_repair_access_unit_reopens_recovery()) {
+  if (const int failure = test_invalid_key_access_unit_requests_recovery()) {
     return failure;
   }
   if (const int failure = test_missing_initial_key_frame_recovery()) {
