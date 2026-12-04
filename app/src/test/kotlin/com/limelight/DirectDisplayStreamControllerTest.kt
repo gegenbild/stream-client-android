@@ -199,6 +199,15 @@ class DirectDisplayStreamControllerTest {
             val successorReady = requireNotNull(handle.replacementReadyRequest)
             assertTrue(successorReady.matches(successor))
 
+            videoConsumer.submitResult = DirectDisplayVideoSubmitResult.RETRY_KEY_FRAME
+            gateway.emitVideoAccessUnit(
+                byteArrayOf(0, 0, 0, 1, 0x41),
+                frameId = 2,
+                keyFrame = false,
+                codecConfigurationGeneration = predecessor.video.codecConfigurationGeneration,
+            )
+            assertEquals(0, handle.requestFreshIdrCalls.get())
+            videoConsumer.submitResult = DirectDisplayVideoSubmitResult.ACCEPTED
             gateway.emitReplacementCommitted(
                 predecessor,
                 preparation,
@@ -1058,9 +1067,17 @@ class DirectDisplayStreamControllerTest {
 
             assertEquals(2, handle.requestIdrCalls.get())
             assertEquals(0, handle.requestFreshIdrCalls.get())
-            controller.onKeyFrameSubmitted(FRAME_ID + 2)
+            videoConsumer.submitResult = DirectDisplayVideoSubmitResult.RETRY_KEY_FRAME
+            gateway.emitVideoAccessUnit(
+                byteArrayOf(0, 0, 0, 1, 0x41),
+                frameId = FRAME_ID + 2,
+                keyFrame = false,
+                codecConfigurationGeneration = startResponse.video.codecConfigurationGeneration,
+            )
+            assertEquals(1, handle.requestFreshIdrCalls.get())
+            controller.onKeyFrameSubmitted(FRAME_ID + 3)
             assertEquals(1, handle.confirmVideoRecoveryCalls.get())
-            assertEquals(FRAME_ID + 2, handle.confirmedRecoveryFrameId)
+            assertEquals(FRAME_ID + 3, handle.confirmedRecoveryFrameId)
             assertEquals(DirectDisplayStreamState.WAITING_FOR_VIDEO, controller.model.state)
             assertEquals(0, handle.closeCalls.get())
         } finally {
@@ -2638,7 +2655,7 @@ class DirectDisplayStreamControllerTest {
     private class FakeVideoConsumer(
         private val configureResult: DirectDisplayVideoConfigureResult =
             DirectDisplayVideoConfigureResult.ACCEPTED,
-        private val submitResult: DirectDisplayVideoSubmitResult =
+        var submitResult: DirectDisplayVideoSubmitResult =
             DirectDisplayVideoSubmitResult.ACCEPTED,
         private val operations: MutableList<String>? = null,
         override val maximumAccessUnitBytes: Int =

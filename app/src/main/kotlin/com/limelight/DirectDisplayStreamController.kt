@@ -3340,12 +3340,14 @@ internal class DirectDisplayStreamController(
         if (
             result == DirectDisplayVideoSubmitResult.OVERFLOW ||
             result == DirectDisplayVideoSubmitResult.AWAITING_KEY_FRAME ||
+            result == DirectDisplayVideoSubmitResult.RETRY_KEY_FRAME ||
             result == DirectDisplayVideoSubmitResult.STALE_FRAME
         ) {
             val recoveryHandle =
                 synchronized(lock) {
                     if (isCurrentLocked(eventAttempt) &&
                         event.generation == readyGeneration &&
+                        currentModel.replacementState != DirectDisplayReplacementState.COMMITTING_SESSION &&
                         (
                             currentModel.state ==
                                 DirectDisplayStreamState.WAITING_FOR_VIDEO ||
@@ -3361,8 +3363,8 @@ internal class DirectDisplayStreamController(
             val accepted =
                 try {
                     if (
-                        result == DirectDisplayVideoSubmitResult.OVERFLOW &&
-                        event.keyFrame
+                        result == DirectDisplayVideoSubmitResult.RETRY_KEY_FRAME ||
+                        (result == DirectDisplayVideoSubmitResult.OVERFLOW && event.keyFrame)
                     ) {
                         recoveryHandle.requestFreshIdr() != null
                     } else {
@@ -3380,6 +3382,7 @@ internal class DirectDisplayStreamController(
             synchronized(lock) {
                 if (isCurrentLocked(eventAttempt) &&
                     event.generation == readyGeneration &&
+                    currentModel.replacementState != DirectDisplayReplacementState.COMMITTING_SESSION &&
                     handle === recoveryHandle
                 ) {
                     handleToClose =

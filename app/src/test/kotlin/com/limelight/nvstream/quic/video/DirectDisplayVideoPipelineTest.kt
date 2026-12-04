@@ -588,6 +588,41 @@ class DirectDisplayVideoPipelineTest {
     }
 
     @Test
+    fun continuingPredictionFramesRetryLostKeyWithBackoffUntilRecovery() {
+        var nowMillis = 0L
+        val factory = FakeBackendFactory()
+        val pipeline = pipeline(factory, nanoTime = { nowMillis * 1_000_000L })
+        fun predict(frameId: Long, atMillis: Long): DirectDisplayVideoSubmitResult {
+            nowMillis = atMillis
+            return pipeline.submitAccessUnit(accessUnit(nalType = 1), frameId, false, 7)
+        }
+        try {
+            pipeline.configure(acceptedVideo())
+            assertEquals(DirectDisplayVideoSubmitResult.ACCEPTED, pipeline.submitAccessUnit(accessUnit(), 1, true, 7))
+            factory.backend.awaitSubmissions(1)
+            // Both the missing prediction frame and the first requested IDR lost every shard.
+            assertEquals(DirectDisplayVideoSubmitResult.AWAITING_KEY_FRAME, predict(3, 0))
+            assertEquals(DirectDisplayVideoSubmitResult.AWAITING_KEY_FRAME, predict(5, 499))
+            assertEquals(DirectDisplayVideoSubmitResult.STALE_FRAME, predict(5, 500))
+            assertEquals(DirectDisplayVideoSubmitResult.RETRY_KEY_FRAME, predict(6, 500))
+            assertEquals(DirectDisplayVideoSubmitResult.AWAITING_KEY_FRAME, predict(7, 1_499))
+            assertEquals(DirectDisplayVideoSubmitResult.RETRY_KEY_FRAME, predict(8, 1_500))
+            assertEquals(DirectDisplayVideoSubmitResult.AWAITING_KEY_FRAME, predict(9, 3_499))
+            assertEquals(DirectDisplayVideoSubmitResult.RETRY_KEY_FRAME, predict(10, 3_500))
+            assertEquals(DirectDisplayVideoSubmitResult.RETRY_KEY_FRAME, predict(11, 5_500))
+            assertEquals(DirectDisplayVideoSubmitResult.ACCEPTED, pipeline.submitAccessUnit(accessUnit(), 12, true, 7))
+            assertEquals(DirectDisplayVideoSubmitResult.ACCEPTED, predict(13, 12_000))
+            factory.backend.awaitSubmissions(3)
+            assertEquals(listOf(1L, 12L, 13L), factory.backend.submittedFrameIds)
+
+            assertEquals(DirectDisplayVideoSubmitResult.AWAITING_KEY_FRAME, predict(15, 12_001))
+            assertEquals(DirectDisplayVideoSubmitResult.RETRY_KEY_FRAME, predict(16, 12_501))
+        } finally {
+            pipeline.close()
+        }
+    }
+
+    @Test
     fun frameIdDoesNotWrapWithinASession() {
         val factory = FakeBackendFactory()
         val pipeline = pipeline(factory)
@@ -1141,12 +1176,14 @@ class DirectDisplayVideoPipelineTest {
         factory: FakeBackendFactory,
         listener: DirectDisplayVideoDecoderListener = RecordingListener(),
         limits: DirectDisplayVideoDecoderLimits = DirectDisplayVideoDecoderLimits(),
+        nanoTime: () -> Long = System::nanoTime,
     ): DirectDisplayVideoPipeline =
         DirectDisplayVideoPipeline(
             limits,
             Executor(Runnable::run),
             listener,
             factory,
+            nanoTime = nanoTime,
         )
 
     private class RecordingListener : DirectDisplayVideoDecoderListener {

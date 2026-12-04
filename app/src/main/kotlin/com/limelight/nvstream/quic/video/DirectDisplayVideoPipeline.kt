@@ -154,6 +154,9 @@ enum class DirectDisplayVideoSubmitResult {
     /** A prediction frame was discarded while the decoder was waiting for an IDR. */
     AWAITING_KEY_FRAME,
 
+    /** New prediction frames continue to arrive after the requested key frame was due. */
+    RETRY_KEY_FRAME,
+
     /** The access unit carried a codec-configuration generation other than the negotiated one. */
     GENERATION_MISMATCH,
 
@@ -458,6 +461,7 @@ internal class DirectDisplayVideoPipeline(
     private val backendFactory: DirectDisplayVideoBackendFactory,
     threadFactory: ThreadFactory = DirectDisplayVideoThreadFactory(),
     private val closeWaitMillis: Long = DEFAULT_CLOSE_WAIT_MILLIS,
+    private val nanoTime: () -> Long = System::nanoTime,
 ) : Closeable {
     private val lock = Object()
     private val queuedFrames = ArrayDeque<DirectDisplayVideoFrame>()
@@ -474,6 +478,8 @@ internal class DirectDisplayVideoPipeline(
     private var ownedByteCount = 0L
     private var lastSeenFrameId = 0L
     private var awaitingKeyFrame = true
+    private var lastKeyFrameRequestNanos: Long? = null
+    private var keyFrameRetryDelayNanos = INITIAL_KEY_FRAME_RETRY_NANOS
     private var flushBeforeNextFrame = false
     private var closed = false
     private var terminalFailure: DirectDisplayVideoDecoderFailure? = null
@@ -607,6 +613,7 @@ internal class DirectDisplayVideoPipeline(
                     discardQueuedLocked()
                     lastSeenFrameId = 0L
                     awaitingKeyFrame = true
+                    lastKeyFrameRequestNanos = null
                     flushBeforeNextFrame = false
                     configurationReadyReported = false
                     firstSurfaceReleaseReported = false
@@ -763,7 +770,7 @@ internal class DirectDisplayVideoPipeline(
             flushBeforeNextFrame = true
         }
         if (awaitingKeyFrame && !frame.keyFrame) {
-            return DirectDisplayVideoSubmitResult.AWAITING_KEY_FRAME
+            return waitingForKeyFrameLocked()
         }
 
         val exceedsBudget =
@@ -794,10 +801,26 @@ internal class DirectDisplayVideoPipeline(
         }
 
         queuedFrames.addLast(frame)
+        if (frame.keyFrame) lastKeyFrameRequestNanos = null
         ownedFrameCount++
         ownedByteCount += frame.bytes.size.toLong()
         lock.notifyAll()
         return DirectDisplayVideoSubmitResult.ACCEPTED
+    }
+
+    /** Called only for a new, complete prediction frame the decoder cannot use. */
+    private fun waitingForKeyFrameLocked(): DirectDisplayVideoSubmitResult {
+        val now = nanoTime()
+        val previous = lastKeyFrameRequestNanos
+        if (previous == null) {
+            lastKeyFrameRequestNanos = now
+            keyFrameRetryDelayNanos = INITIAL_KEY_FRAME_RETRY_NANOS
+        } else if (now - previous >= keyFrameRetryDelayNanos) {
+            lastKeyFrameRequestNanos = now
+            keyFrameRetryDelayNanos = (keyFrameRetryDelayNanos * 2).coerceAtMost(MAX_KEY_FRAME_RETRY_NANOS)
+            return DirectDisplayVideoSubmitResult.RETRY_KEY_FRAME
+        }
+        return DirectDisplayVideoSubmitResult.AWAITING_KEY_FRAME
     }
 
     /**
@@ -1393,6 +1416,8 @@ internal class DirectDisplayVideoPipeline(
     )
 
     private companion object {
+        const val INITIAL_KEY_FRAME_RETRY_NANOS = 500_000_000L
+        const val MAX_KEY_FRAME_RETRY_NANOS = 2_000_000_000L
         const val MINIMUM_FRAME_ID = 1L
         const val MAXIMUM_FRAME_ID = Int.MAX_VALUE.toLong()
         const val INPUT_RETRY_INTERVAL_MILLIS = 2L
