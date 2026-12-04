@@ -166,6 +166,8 @@ class DirectDisplayStreamActivity :
     private val surfaceCallback =
         object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
+                // On Android 11–13 this request only takes effect after window attachment.
+                updateUnbufferedPointerSources()
                 surfaceReady = holder.surface.isValid
                 startStreamIfReady()
             }
@@ -238,6 +240,7 @@ class DirectDisplayStreamActivity :
             videoSurface.isFocusableInTouchMode = true
             videoSurface.setOnCapturedPointerListener { _, event -> onCapturedPointer(event) }
             videoSurface.setPointerCaptureChangeListener { captured ->
+                updateUnbufferedPointerSources()
                 capturedPointer.captureChanged(captured, wantsPointerCapture())
                 if (!captured) resetCapturedInput()
             }
@@ -245,9 +248,6 @@ class DirectDisplayStreamActivity :
         videoSurface.setOnTouchListener(::onVideoSurfaceTouch)
         videoSurface.setOnHoverListener(::onVideoSurfaceGenericMotion)
         videoSurface.setOnGenericMotionListener(::onVideoSurfaceGenericMotion)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            videoSurface.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
-        }
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
@@ -745,6 +745,16 @@ class DirectDisplayStreamActivity :
 
     private fun updatePointerCapture() {
         if (::capturedPointer.isInitialized) capturedPointer.setCapture(wantsPointerCapture())
+    }
+
+    private fun updateUnbufferedPointerSources() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        var sources = InputDevice.SOURCE_CLASS_POINTER
+        if (videoSurface.hasPointerCapture()) {
+            // Android assigns captured mice to TRACKBALL and captured touchpads to POSITION.
+            sources = sources or InputDevice.SOURCE_CLASS_TRACKBALL or InputDevice.SOURCE_CLASS_POSITION
+        }
+        videoSurface.requestUnbufferedDispatch(sources)
     }
 
     private fun releaseCapture() {
