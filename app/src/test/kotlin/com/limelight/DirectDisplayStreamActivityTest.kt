@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
+import android.os.Looper
 import android.content.pm.ActivityInfo
 import android.view.Gravity
 import android.view.InputDevice
@@ -31,8 +32,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowToast
+import java.util.concurrent.TimeUnit
 
 /**
  * Exercises the internal direct-stream Activity's minimal exact-selection boundary.
@@ -167,6 +170,57 @@ class DirectDisplayStreamActivityTest {
             assertTrue(activity.get().isFinishing)
         } finally {
             activity.stop().destroy()
+        }
+    }
+
+    @Test
+    fun firstFrameTimeoutOnReconnectUsesTheRemainingAttempts() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val target = DirectDisplayLaunchTarget(HOST_ID_TEXT, DISPLAY_ID, null)
+        val activity = Robolectric.buildActivity(
+            DirectDisplayStreamActivity::class.java,
+            DirectDisplayStreamActivity.createIntent(context, target),
+        ).create().start()
+        val render = DirectDisplayStreamActivity::class.java
+            .getDeclaredMethod("render", DirectDisplayStreamModel::class.java).apply { isAccessible = true }
+        val closed = DirectDisplayStreamModel(
+            DirectDisplayStreamState.FAILED,
+            failure = DirectDisplayStreamFailure.CONNECTION_CLOSED,
+        )
+        val timeout = closed.copy(failure = DirectDisplayStreamFailure.VIDEO_START_TIMEOUT)
+        try {
+            render.invoke(activity.get(), closed)
+            for (delayMs in listOf(500L, 1_000L, 2_000L)) {
+                assertFalse(activity.get().isFinishing)
+                shadowOf(Looper.getMainLooper()).idleFor(delayMs, TimeUnit.MILLISECONDS)
+                render.invoke(activity.get(), timeout)
+            }
+            assertTrue(activity.get().isFinishing)
+        } finally {
+            activity.stop().destroy()
+        }
+    }
+
+    @Test
+    fun firstFrameTimeoutOnPickerLaunchAndDecoderFailureOnResumeFinishImmediately() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val picked = DirectDisplayLaunchTarget(HOST_ID_TEXT, DISPLAY_ID, CATALOG_REVISION)
+        val render = DirectDisplayStreamActivity::class.java
+            .getDeclaredMethod("render", DirectDisplayStreamModel::class.java).apply { isAccessible = true }
+        for ((target, failure) in listOf(
+            picked to DirectDisplayStreamFailure.VIDEO_START_TIMEOUT,
+            picked.forResume() to DirectDisplayStreamFailure.VIDEO_DECODER_FAILED,
+        )) {
+            val activity = Robolectric.buildActivity(
+                DirectDisplayStreamActivity::class.java,
+                DirectDisplayStreamActivity.createIntent(context, target),
+            ).create().start()
+            try {
+                render.invoke(activity.get(), DirectDisplayStreamModel(DirectDisplayStreamState.FAILED, failure = failure))
+                assertTrue(activity.get().isFinishing)
+            } finally {
+                activity.stop().destroy()
+            }
         }
     }
 

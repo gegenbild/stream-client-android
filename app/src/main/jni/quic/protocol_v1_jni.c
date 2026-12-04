@@ -763,6 +763,14 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_nativeEncodePostReadyGetHostInf
       env, MOONLIGHT_PROTOCOL_V1_MESSAGE_GET_HOST_INFO, correlation_id);
 }
 
+JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_encodePostReadyPingRequest(
+    JNIEnv *env, jclass clazz, jlong correlation_id) {
+  (void)clazz;
+  return encode_empty_post_ready_control_request(
+      env, MOONLIGHT_PROTOCOL_V1_MESSAGE_PING, correlation_id);
+}
+
 /**
  * @brief Encodes one strict empty post-READY GET_DISPLAY_LIST Client request.
  *

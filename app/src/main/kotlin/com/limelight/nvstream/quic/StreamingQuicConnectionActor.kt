@@ -365,6 +365,9 @@ interface StreamingControlCodec {
      */
     fun encodeGetDisplayListRequest(correlationId: Long): ByteArray
 
+    fun encodePingRequest(correlationId: Long): ByteArray =
+        ProtocolV1Bridge.encodePostReadyPingRequest(correlationId)
+
     /**
      * Encode one successful PING response that echoes the peer token.
      *
@@ -637,7 +640,10 @@ enum class StreamingConnectionFailure {
     /** The two-second proof and admission deadline expired. */
     ADMISSION_TIMED_OUT,
 
-    /** The native transport closed before admission completed. */
+    /** A streaming control request received no response within the liveness deadline. */
+    CONTROL_TIMED_OUT,
+
+    /** The native transport closed before an orderly control shutdown. */
     TRANSPORT_CLOSED,
 
     /** The bounded application callback mailbox could not retain another event. */
@@ -1619,6 +1625,8 @@ internal class StreamingQuicConnectionActor
             class RequestIdr(
                 val request: RequestIdrRequest,
             ) : PendingResponse(ProtocolV1Bridge.MESSAGE_REQUEST_IDR)
+
+            object Ping : PendingResponse(ProtocolV1Bridge.MESSAGE_PING)
         }
 
         private val softwareVersion = softwareVersionUtf8.clone()
@@ -1644,6 +1652,10 @@ internal class StreamingQuicConnectionActor
         private var proofCancellation: StreamingProofCancellation? = null
         private var connectionTimeout: ScheduledFuture<*>? = null
         private var admissionTimeout: ScheduledFuture<*>? = null
+        private var controlCheck: ScheduledFuture<*>? = null
+        private var controlCheckGeneration = 0L
+        private var lastControlReplyNanos = 0L
+        private var controlStallStartNanos: Long? = null
         private val responseBytes = ByteArray(STREAMING_RESPONSE_BYTES)
         private var responseSize = 0
         private val earlyHelloResponseBytes = ByteArray(EARLY_HELLO_RESPONSE_BYTES)
@@ -3336,7 +3348,12 @@ internal class StreamingQuicConnectionActor
                 }
             when (role) {
                 MediaGenerationRole.ACTIVE -> {
-                    if (requestFreshIdr() == null) {
+                    val repair = synchronized(terminalPublicationLock) {
+                        // A predecessor cannot receive new control requests across the commit.
+                        if (replacementState == ReplacementState.COMMIT_PENDING) return
+                        requestFreshIdr()
+                    }
+                    if (repair == null) {
                         fail(StreamingConnectionFailure.MEDIA_PIPELINE_OVERFLOW, null)
                     }
                 }
@@ -4543,6 +4560,20 @@ internal class StreamingQuicConnectionActor
             check(expectedResponse?.messageType == envelope.messageType) {
                 "Control response has an unknown, duplicate, or mismatched correlation"
             }
+            synchronized(terminalPublicationLock) {
+                lastControlReplyNanos = monotonicNanos()
+                if (controlStallStartNanos != null) {
+                    controlStallStartNanos = null
+                    scheduleControlCheckLocked(CONTROL_PROBE_INTERVAL_NANOS)
+                }
+            }
+            if (expectedResponse === PendingResponse.Ping) {
+                check(envelope.isSuccessfulResponse && envelope.payloadLength == 0) {
+                    "Control PING did not receive the empty echo"
+                }
+                synchronized(terminalPublicationLock) { pendingResponses.remove(envelope.correlationId) }
+                return
+            }
 
             if (envelope.isErrorResponse) {
                 check(
@@ -4932,6 +4963,8 @@ internal class StreamingQuicConnectionActor
                     directInputSenderReady = inputNegotiated
                     nextInputSequence = FIRST_INPUT_SEQUENCE
                     directSessionState = DirectSessionState.STREAMING
+                    lastControlReplyNanos = monotonicNanos()
+                    scheduleControlCheckLocked(CONTROL_PROBE_INTERVAL_NANOS)
                 }
                 startMicrophoneIfNegotiated(expectedResponse.request.sessionWireId)
                 check(
@@ -5349,6 +5382,61 @@ internal class StreamingQuicConnectionActor
                 !closeRequested.get() &&
                 state == State.READY
 
+        // A correlated reply proves the peer's control loop is running even on a static
+        // desktop. QUIC ACKs, video and cursor traffic do not prove that stream 0 works.
+        private fun scheduleControlCheckLocked(delayNanos: Long) {
+            val generation = ++controlCheckGeneration
+            controlCheck?.cancel(false)
+            controlCheck = scheduler.schedule(
+                { submitDeadline { checkControlOnActor(generation) } },
+                delayNanos,
+                TimeUnit.NANOSECONDS,
+            )
+        }
+
+        private fun checkControlOnActor(generation: Long) {
+            try {
+                synchronized(terminalPublicationLock) {
+                    if (generation != controlCheckGeneration || !canAcceptOutboundLocked() || controlFinReceived) return
+                    if (directSessionState != DirectSessionState.STREAMING && pendingResponses.isEmpty()) {
+                        controlCheck = null
+                        controlStallStartNanos = null
+                        return
+                    }
+                    val now = monotonicNanos()
+                    val idleRemaining = CONTROL_PROBE_INTERVAL_NANOS - (now - lastControlReplyNanos)
+                    if (idleRemaining > 0) {
+                        scheduleControlCheckLocked(idleRemaining)
+                        return
+                    }
+                    val started = controlStallStartNanos ?: now.also { controlStallStartNanos = it }
+                    val remaining = CONTROL_RESPONSE_TIMEOUT_NANOS - (now - started)
+                    if (remaining > 0) {
+                        // An existing request already probes the lane. Reserve and queue a
+                        // single empty PING only when the application has no unanswered work.
+                        if (pendingResponses.isEmpty()) queueControlPingLocked()
+                        scheduleControlCheckLocked(minOf(CONTROL_PROBE_INTERVAL_NANOS, remaining))
+                        return
+                    }
+                }
+                fail(StreamingConnectionFailure.CONTROL_TIMED_OUT, null)
+            } catch (failure: Throwable) {
+                if (isFatal(failure)) throw failure
+                fail(StreamingConnectionFailure.PROTOCOL_FAILED, failure)
+            }
+        }
+
+        private fun queueControlPingLocked() {
+            val id = allocateCorrelationIdLocked() ?: return
+            val bytes = controlCodec.encodePingRequest(id)
+            if (!reserveOutboundLocked(bytes, id, PendingResponse.Ping, fin = false)) {
+                bytes.fill(0)
+                return
+            }
+            val tag = outboundSends.values.last().tag
+            if (!submitActor { submitOutboundOnActor(tag) }) discardOutboundLocked(tag)
+        }
+
         /**
          * Allocate one correlation ID outside the proof/admission namespace.
          *
@@ -5448,6 +5536,12 @@ internal class StreamingQuicConnectionActor
                 )
             if (expectedResponse != null) {
                 pendingResponses[requireNotNull(correlationId)] = expectedResponse
+                if (controlCheck == null) {
+                    // Reconnecting clients can stall before SESSION_READY too. An idle
+                    // catalog connection only needs a timer while a request is outstanding.
+                    lastControlReplyNanos = monotonicNanos()
+                    scheduleControlCheckLocked(CONTROL_PROBE_INTERVAL_NANOS)
+                }
             }
             pendingOutboundBytes += bytes.size
             return true
@@ -5516,7 +5610,10 @@ internal class StreamingQuicConnectionActor
                     } else {
                         discardOutboundLocked(tag)
                         val replacementOwner = pending.expectedResponse
-                        if (submissionFailure == null &&
+                        if (replacementOwner === PendingResponse.Ping && submissionFailure == null) {
+                            // Local native send pressure has not tested the peer.
+                            // The next bounded retry shares the original round's deadline.
+                        } else if (submissionFailure == null &&
                             (
                                 replacementOwner is PendingResponse.PrepareReplacement ||
                                     replacementOwner is PendingResponse.CommitReplacement ||
@@ -5866,6 +5963,8 @@ internal class StreamingQuicConnectionActor
          * Overwrite every queued or native-accepted Control write at a terminal fence.
          */
         private fun clearOutboundLocked() {
+            controlCheck?.cancel(false)
+            controlCheck = null
             for (pending in outboundSends.values) {
                 Arrays.fill(pending.bytes, 0.toByte())
             }
@@ -5909,6 +6008,9 @@ internal class StreamingQuicConnectionActor
 
         private fun handleSendComplete(event: OwnedTransportEvent.SendComplete) {
             if (event.tag == PROOF_SEND_TAG) {
+                if (event.status == QuicNativeStatus.CANCELLED && !proofSendCompleted &&
+                    (state == State.AWAITING_RESPONSE || state == State.READY)
+                ) return
                 if (event.status != QuicNativeStatus.SUCCESS ||
                     proofSendCompleted ||
                     (state != State.AWAITING_RESPONSE && state != State.READY)
@@ -5927,6 +6029,9 @@ internal class StreamingQuicConnectionActor
                         discardResponse = event.status != QuicNativeStatus.SUCCESS,
                     )
                 }
+            // Destroying the native worker cancels its retained writes before it emits
+            // Closed. Preserve that event's transport, identity or peer close reason.
+            if (pending != null && event.status == QuicNativeStatus.CANCELLED) return
             if (pending == null ||
                 event.status != QuicNativeStatus.SUCCESS ||
                 state != State.READY
@@ -5994,7 +6099,17 @@ internal class StreamingQuicConnectionActor
 
                 NativeCloseDisposition.FAILED -> {
                     finishClaimedFailure(
-                        StreamingConnectionFailure.TRANSPORT_CLOSED,
+                        when {
+                            event.status == QuicNativeStatus.HOST_IDENTITY_MISMATCH ->
+                                StreamingConnectionFailure.HANDSHAKE_FAILED
+                            event.status == QuicNativeStatus.PROTOCOL_FAILURE ||
+                                (event.status == QuicNativeStatus.SUCCESS && event.appCode == PROTOCOL_VIOLATION_CODE) ->
+                                StreamingConnectionFailure.PROTOCOL_FAILED
+                            event.status == QuicNativeStatus.SUCCESS &&
+                                (event.appCode == AUTHENTICATION_FAILURE_CODE || event.appCode == AUTHORIZATION_REVOKED_CODE) ->
+                                StreamingConnectionFailure.CLIENT_PROOF_FAILED
+                            else -> StreamingConnectionFailure.TRANSPORT_CLOSED
+                        },
                         IllegalStateException(
                             "Native transport closed with status ${event.status}, " +
                                 "code ${event.appCode}",
@@ -6399,6 +6514,7 @@ internal class StreamingQuicConnectionActor
 
                 StreamingConnectionFailure.CONNECTION_TIMED_OUT,
                 StreamingConnectionFailure.ADMISSION_TIMED_OUT,
+                StreamingConnectionFailure.CONTROL_TIMED_OUT,
                 -> IDLE_TIMEOUT_CODE
 
                 StreamingConnectionFailure.CALLBACK_MAILBOX_OVERFLOW,
@@ -6476,6 +6592,9 @@ internal class StreamingQuicConnectionActor
             const val NORMAL_CLOSE_CODE = 0x1000L
             const val PROTOCOL_VIOLATION_CODE = 0x1001L
             const val AUTHENTICATION_FAILURE_CODE = 0x1002L
+            const val AUTHORIZATION_REVOKED_CODE = 0x1003L
+            val CONTROL_PROBE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(8)
+            val CONTROL_RESPONSE_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(30)
             const val RESOURCE_LIMIT_CODE = 0x1004L
             const val IDLE_TIMEOUT_CODE = 0x1005L
 

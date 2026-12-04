@@ -1133,8 +1133,10 @@ class StreamingQuicConnectionActorTest {
                     preparation.successor.video.codecConfigurationGeneration,
                 sessionWireId = preparation.successor.sessionWireId,
             )
+            fixture.transport.emitVideoRecoveryRequired()
             fixture.awaitActor()
             assertTrue(fixture.videoAccessUnits.isEmpty())
+            assertEquals(0, fixture.controlCodec.requestIdrRequestCalls.get())
 
             fixture.emitNextDirectControlFrame(
                 controlResponseFrame(0x0325, 6, ByteArray(0)),
@@ -4122,6 +4124,124 @@ class StreamingQuicConnectionActorTest {
         }
     }
 
+    @Test
+    fun healthyStaticSessionRearmsAtTheEchoAndLiveMediaCannotMaskALaterControlStall() {
+        val clock = java.util.concurrent.atomic.AtomicLong()
+        val fixture = Fixture(monotonicNanos = clock::get)
+        try {
+            fixture.becomeDirectStreaming()
+            fixture.runControlTimerAt(clock, 8)
+            assertTrue(waitUntil { fixture.controlCodec.clientPings.size == 1 })
+            fixture.emitNextDirectControlFrame(controlResponseFrame(2, fixture.controlCodec.clientPings.single(), ByteArray(0)))
+            fixture.awaitActor()
+            fixture.runControlTimerAt(clock, 16)
+            assertTrue(waitUntil { fixture.controlCodec.clientPings.size == 2 })
+            fixture.transport.emitVideoAccessUnit(byteArrayOf(1, 2), true, 1, 1)
+            fixture.awaitActor()
+            assertEquals(1, fixture.videoAccessUnits.size)
+            fixture.runControlTimerAt(clock, 45)
+            fixture.awaitActor()
+            assertNull(fixture.failed.get())
+            assertEquals(2, fixture.controlCodec.clientPings.size)
+            fixture.runControlTimerAt(clock, 46)
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(StreamingConnectionFailure.CONTROL_TIMED_OUT, fixture.failed.get()?.reason)
+            assertEquals(1, fixture.transport.closeCalls.get())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun idlePickerStopsProbingAndAStalledCatalogRequestTimesOutBeforeReady() {
+        val clock = java.util.concurrent.atomic.AtomicLong()
+        val fixture = Fixture(monotonicNanos = clock::get)
+        try {
+            fixture.becomeReady()
+            assertTrue(fixture.scheduler.queue.none { !(it as java.util.concurrent.Future<*>).isCancelled })
+            assertEquals(3L, fixture.actor.sendGetDisplayListRequest())
+            assertTrue(waitUntil { fixture.transport.sends.size == 2 })
+            fixture.controlCodec.displayCatalogSnapshot = DisplayCatalogSnapshot(3, 7, emptyList())
+            fixture.emitNextDirectControlFrame(controlResponseFrame(0x0203, 3, byteArrayOf(9)))
+            assertTrue(waitUntil { fixture.displayCatalogs.size == 1 })
+            fixture.runControlTimerAt(clock, 8)
+            fixture.awaitActor()
+            assertTrue(fixture.scheduler.queue.none { !(it as java.util.concurrent.Future<*>).isCancelled })
+            assertEquals(4L, fixture.actor.sendGetDisplayListRequest())
+            assertTrue(waitUntil { fixture.transport.sends.size == 3 })
+            fixture.runControlTimerAt(clock, 16)
+            fixture.awaitActor()
+            fixture.runControlTimerAt(clock, 46)
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(StreamingConnectionFailure.CONTROL_TIMED_OUT, fixture.failed.get()?.reason)
+            assertTrue(fixture.controlCodec.clientPings.isEmpty())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun unansweredRequestDuringReconnectUsesItsOwnResponseAsTheProbe() {
+        val clock = java.util.concurrent.atomic.AtomicLong()
+        val fixture = Fixture(monotonicNanos = clock::get)
+        try {
+            fixture.advanceToSessionReadyResponse()
+            fixture.runControlTimerAt(clock, 8)
+            fixture.awaitActor()
+            assertTrue(fixture.controlCodec.clientPings.isEmpty())
+            fixture.runControlTimerAt(clock, 38)
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(StreamingConnectionFailure.CONTROL_TIMED_OUT, fixture.failed.get()?.reason)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun prolongedLocalControlBackpressureCannotPostponeReconnectIndefinitely() {
+        val clock = java.util.concurrent.atomic.AtomicLong()
+        val fixture = Fixture(monotonicNanos = clock::get)
+        try {
+            fixture.becomeDirectStreaming()
+            fixture.transport.acceptSends.set(false)
+            for (seconds in listOf(8L, 16L, 24L, 32L)) {
+                fixture.runControlTimerAt(clock, seconds)
+                fixture.awaitActor()
+                fixture.awaitActor()
+                assertNull(fixture.failed.get())
+            }
+            assertEquals(4, fixture.controlCodec.clientPings.size)
+            fixture.runControlTimerAt(clock, 38)
+            assertTrue(waitUntil { fixture.failed.get() != null })
+            assertEquals(StreamingConnectionFailure.CONTROL_TIMED_OUT, fixture.failed.get()?.reason)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun cancelledNativeWritesPreserveTheDefinitiveTransportOrAuthorizationCloseReason() {
+        for ((status, code, reason) in listOf(
+            Triple(QuicNativeStatus.TRANSPORT_FAILURE, 0L, StreamingConnectionFailure.TRANSPORT_CLOSED),
+            Triple(QuicNativeStatus.SUCCESS, 0x1003L, StreamingConnectionFailure.CLIENT_PROOF_FAILED),
+        )) {
+            val fixture = Fixture()
+            try {
+                fixture.becomeDirectStreaming()
+                assertNotNull(fixture.actor.sendGetHostInfoRequest())
+                assertTrue(waitUntil { fixture.transport.sends.size == 4 })
+                fixture.transport.emitSendComplete(fixture.transport.sends.last().tag, QuicNativeStatus.CANCELLED)
+                fixture.awaitActor()
+                assertNull(fixture.failed.get())
+                fixture.transport.emitClosed(status, code)
+                assertTrue(waitUntil { fixture.failed.get() != null })
+                assertEquals(reason, fixture.failed.get()?.reason)
+            } finally {
+                fixture.close()
+            }
+        }
+    }
+
     private class Fixture(
         responseHostId: ByteArray? = null,
         maximumControlPayload: Int = 65_536,
@@ -4132,6 +4252,7 @@ class StreamingQuicConnectionActorTest {
         clientCapabilityBits: Long = 0x7f,
         hostCapabilityBits: Long = 0x7f,
         observedAcl: Long = 0x7f,
+        monotonicNanos: () -> Long = System::nanoTime,
         earlyTicketStore: EarlyAdmissionTicketStore =
             UnavailableEarlyAdmissionTicketStore,
     ) {
@@ -4378,7 +4499,15 @@ class StreamingQuicConnectionActorTest {
                         }
                     },
                 scheduler = scheduler,
+                monotonicNanos = monotonicNanos,
             )
+
+        fun runControlTimerAt(clock: java.util.concurrent.atomic.AtomicLong, seconds: Long) {
+            clock.set(TimeUnit.SECONDS.toNanos(seconds))
+            val timer = scheduler.queue.single { !(it as java.util.concurrent.Future<*>).isCancelled }
+            assertTrue(scheduler.remove(timer))
+            timer.run()
+        }
 
         fun startThroughProof() {
             assertTrue(actor.start())
@@ -5138,6 +5267,11 @@ class StreamingQuicConnectionActorTest {
     }
 
     private class FakeControlCodec : StreamingControlCodec {
+        val clientPings = CopyOnWriteArrayList<Long>()
+        override fun encodePingRequest(correlationId: Long): ByteArray {
+            clientPings.add(correlationId)
+            return ByteArray(24)
+        }
         val encodedReferences = CopyOnWriteArrayList<ByteArray>()
         val pingTokens = CopyOnWriteArrayList<ByteArray>()
         val startSessionRequests = CopyOnWriteArrayList<StartSessionRequest>()

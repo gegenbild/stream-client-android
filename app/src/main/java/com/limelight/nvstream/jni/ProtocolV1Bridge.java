@@ -348,6 +348,9 @@ public final class ProtocolV1Bridge {
         return encoded;
     }
 
+    /** Encode an empty client PING in the existing control request namespace. */
+    public static native byte[] encodePostReadyPingRequest(long correlationId);
+
     /**
      * Decode one complete successful post-READY GET_HOST_INFO response.
      *

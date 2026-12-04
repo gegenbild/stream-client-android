@@ -1851,11 +1851,13 @@ class DirectDisplayStreamActivity :
 
 internal fun DirectDisplayStreamModel.canRetryConnection(): Boolean =
     when (failure) {
-        DirectDisplayStreamFailure.CONNECTION_CLOSED -> true
+        DirectDisplayStreamFailure.CONNECTION_CLOSED,
+        DirectDisplayStreamFailure.VIDEO_START_TIMEOUT -> true
         DirectDisplayStreamFailure.CONNECTION_FAILED -> when (transportFailure) {
             StreamingConnectionFailure.START_FAILED,
             StreamingConnectionFailure.TRANSPORT_CLOSED,
             StreamingConnectionFailure.CONNECTION_TIMED_OUT,
+            StreamingConnectionFailure.CONTROL_TIMED_OUT,
             StreamingConnectionFailure.ADMISSION_TIMED_OUT -> true
             else -> false
         }
