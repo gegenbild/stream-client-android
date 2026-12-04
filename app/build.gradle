@@ -12,8 +12,8 @@ android {
         minSdk 23
         targetSdk 34
 
-        versionName "20.2.13"
-        versionCode = 64
+        versionName "20.2.14"
+        versionCode = 65
         buildConfigField "boolean", "CAPTURE_STREAM_POINTER", "true"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
