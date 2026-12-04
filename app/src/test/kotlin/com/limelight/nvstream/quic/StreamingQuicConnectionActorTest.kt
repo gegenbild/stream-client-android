@@ -597,6 +597,14 @@ class StreamingQuicConnectionActorTest {
             assertEquals(6L, catalogEvent.snapshot.correlationId)
             assertTrue(fixture.events.indexOf(shapeUpdate) < fixture.events.indexOf(catalogEvent))
             assertTrue(fixture.events.indexOf(catalogEvent) < fixture.events.indexOf(updates().last()))
+            // The same coordinates on a fresh heartbeat must reach the UI. A replay must not.
+            fixture.transport.emitCursor(position(wire, 401, 400))
+            fixture.awaitActor()
+            fixture.transport.emitCursor(position(wire, 401, 400))
+            fixture.awaitActor()
+            assertEquals(5, updates().size)
+            assertEquals(400, updates().last().cursor.x)
+            assertNull(updates().last().cursor.shape)
             assertNull(fixture.failed.get())
         } finally {
             fixture.close()
