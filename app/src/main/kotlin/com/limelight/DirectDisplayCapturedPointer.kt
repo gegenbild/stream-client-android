@@ -11,6 +11,7 @@ internal const val POINTER_VIEW_UNITS = 65536.0
 /** Manage Android pointer capture and batch its relative motion until the next frame or input edge. */
 internal class DirectDisplayCapturedPointer(
     private val view: View,
+    private val preview: (ViewDelta?) -> Unit,
     private val send: (ViewDelta) -> Unit,
 ) {
     private var captureRequested = false
@@ -95,7 +96,10 @@ internal class DirectDisplayCapturedPointer(
     private fun hasMovement() = x.toInt() != 0 || y.toInt() != 0
 
     private fun schedule() {
-        if (!scheduled && hasMovement()) {
+        if (scheduled) {
+            // Preview the whole unsent batch, including reversal to zero within a frame.
+            preview(currentBatch())
+        } else if (hasMovement()) {
             scheduled = true
             // Start immediately after an idle frame, then send at most once per vsync until idle.
             drain()
@@ -114,15 +118,15 @@ internal class DirectDisplayCapturedPointer(
         drain()
     }
 
+    private fun currentBatch(): ViewDelta? = if (hasMovement()) ViewDelta(x.toInt(), y.toInt()) else null
+
     private fun drain() {
-        val dx = x.toInt()
-        val dy = y.toInt()
+        val batch = currentBatch()
         // Keep subpixel precision but discard excess if a driver exceeds the wire range.
         x %= 1.0
         y %= 1.0
-        if (dx != 0 || dy != 0) {
-            send(ViewDelta(dx, dy))
-        }
+        preview(null)
+        if (batch != null) send(batch)
     }
 
     fun reset() {
@@ -131,5 +135,6 @@ internal class DirectDisplayCapturedPointer(
         x = 0.0
         y = 0.0
         touchscreenMouseX = Float.NaN
+        preview(null)
     }
 }

@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
 import androidx.test.core.app.ApplicationProvider
 import com.limelight.nvstream.quic.RemoteCursorUpdate
@@ -119,6 +121,8 @@ class DirectDisplayCursorViewTest {
             advance(2)
         }
         surface.pixel(160, 64, Color.RED)
+        surface.cursor.previewRelative(ViewDelta(2056, 0)) // preview obeys the existing freeze
+        surface.pixel(168, 64, Color.TRANSPARENT)
         advance(180)
         surface.host(92, 64) // ack report 30 after history filled at 64
         surface.pixel(160, 64, Color.RED)
@@ -130,6 +134,65 @@ class DirectDisplayCursorViewTest {
         surface.pixel(180, 64, Color.RED)
         advance(401) // two missed heartbeats after input stopped
         surface.pixel(172, 64, Color.RED)
+    }
+
+    @Test
+    fun continuousMotionShowsBeforeSendAndOnlyAcceptedBatchesEnterEchoHistory() {
+        val surface = Surface()
+        surface.host(32, 64, shape = true)
+        var accepted = true
+        var sent = 0
+        val mouse = DirectDisplayCapturedPointer(surface.video, surface.cursor::previewRelative) { delta ->
+            sent++
+            if (accepted) surface.cursor.predictRelative(delta)
+        }
+        fun move(dx: Float) {
+            val event = MotionEvent.obtain(10L, 10L, MotionEvent.ACTION_MOVE, dx, 0f, 0)
+            event.source = InputDevice.SOURCE_MOUSE_RELATIVE
+            try {
+                mouse.move(event)
+            } finally {
+                event.recycle()
+            }
+        }
+        move(8f)
+        move(8f)
+        surface.pixel(48, 64, Color.RED)
+        assertEquals(1, sent)
+        move(-8f) // reversing before send removes the preview
+        surface.pixel(40, 64, Color.RED)
+        surface.pixel(48, 64, Color.TRANSPARENT)
+        move(4f)
+        surface.host(40, 64) // first accepted batch is acknowledged while 4px are still local
+        surface.pixel(44, 64, Color.RED)
+        accepted = false
+        mouse.flush()
+        assertEquals(2, sent)
+        surface.pixel(40, 64, Color.RED)
+        surface.pixel(44, 64, Color.TRANSPARENT)
+
+        accepted = true
+        move(8f)
+        surface.pixel(48, 64, Color.RED)
+        surface.host(179, 180) // a warp overrides even a preview with no accepted batch pending
+        surface.pixel(179, 180, Color.RED)
+        surface.pixel(187, 180, Color.TRANSPARENT)
+        mouse.flush()
+        surface.pixel(187, 180, Color.RED)
+        surface.pixel(195, 180, Color.TRANSPARENT)
+        move(8f)
+        surface.pixel(195, 180, Color.RED)
+        mouse.reset()
+        surface.pixel(187, 180, Color.RED)
+
+        surface.host(250, 100)
+        move(2f)
+        move(32f)
+        surface.pixel(255, 100, Color.RED)
+        move(-40f) // apply the whole unsent batch from its original base, even after clamping
+        surface.pixel(244, 100, Color.RED)
+        mouse.flush()
+        surface.pixel(244, 100, Color.RED)
     }
 
     @Test

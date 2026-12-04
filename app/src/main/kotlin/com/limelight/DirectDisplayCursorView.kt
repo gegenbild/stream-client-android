@@ -34,6 +34,9 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
     private val viewport = Rect()
     private data class Step(val dx: Double, val dy: Double, var x: Double, var y: Double, val sentAt: Long)
     private val pending = ArrayDeque<Step>()
+    private var unsent: ViewDelta? = null
+    private var sourceUnitsX = 0.0
+    private var sourceUnitsY = 0.0
     private var lastRelativeInput = 0L
     private var frozen = false
     private var waitingForAnchor = false
@@ -103,26 +106,42 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
         val l = (encodedWidth - w) / 4 * 2
         val t = (encodedHeight - h) / 4 * 2
         viewport.set(l, t, l + w, t + h)
+        // Derivative of the host's absolute mapping, from fractional view units to source pixels.
+        sourceUnitsX = (encodedWidth - 1) / POINTER_VIEW_UNITS / (w - 1) * (cursor.sourceWidth - 1)
+        sourceUnitsY = (encodedHeight - 1) / POINTER_VIEW_UNITS / (h - 1) * (cursor.sourceHeight - 1)
     }
 
-    /** Only submitted view-relative displacements can advance the displayed host pointer. */
+    private fun hasAnchor(cursor: RemoteCursorUpdate) = hostOwnsPosition && !viewport.isEmpty &&
+        !waitingForAnchor && image != null && cursor.x in 0 until cursor.sourceWidth && cursor.y in 0 until cursor.sourceHeight
+
+    private fun reachedHistoryLimit(now: Long) = pending.size >= MAX_PENDING_MOVES ||
+        (pending.isNotEmpty() && now - pending.first().sentAt >= STALL_MS)
+
+    /** The latest batch is displayed immediately and never participates in host echo matching. */
+    internal fun previewRelative(delta: ViewDelta?) {
+        val cursor = position
+        val preview = if (delta != null && cursor != null && hasAnchor(cursor) && !frozen &&
+            !reachedHistoryLimit(SystemClock.uptimeMillis())) delta else null
+        if (preview != unsent) {
+            unsent = preview
+            invalidate()
+        }
+    }
+
+    /** Track accepted batches until the compositor confirms their endpoints. */
     internal fun predictRelative(delta: ViewDelta) {
         val cursor = position ?: return
-        if (!hostOwnsPosition || viewport.isEmpty || waitingForAnchor || image == null ||
-            cursor.x !in 0 until cursor.sourceWidth || cursor.y !in 0 until cursor.sourceHeight) return
+        if (!hasAnchor(cursor)) return
         val now = SystemClock.uptimeMillis()
         lastRelativeInput = now
         if (frozen) return
-        if (pending.size >= MAX_PENDING_MOVES ||
-            (pending.isNotEmpty() && now - pending.first().sentAt >= STALL_MS)
-        ) {
+        if (reachedHistoryLimit(now)) {
             // Keep displaying the last endpoint and its history until the compositor catches up.
             frozen = true
             return
         }
-        // Derivative of the host's absolute mapping from the full encoded view to desktop pixels.
-        val dx = delta.dx / POINTER_VIEW_UNITS * (encodedWidth - 1) / (viewport.width() - 1) * (cursor.sourceWidth - 1)
-        val dy = delta.dy / POINTER_VIEW_UNITS * (encodedHeight - 1) / (viewport.height() - 1) * (cursor.sourceHeight - 1)
+        val dx = delta.dx * sourceUnitsX
+        val dy = delta.dy * sourceUnitsY
         val baseX = pending.lastOrNull()?.x ?: cursor.x.toDouble()
         val baseY = pending.lastOrNull()?.y ?: cursor.y.toDouble()
         val x = (baseX + dx).coerceIn(0.0, cursor.sourceWidth - 1.0)
@@ -135,10 +154,13 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
 
     private fun reconcilePrediction(host: RemoteCursorUpdate) {
         waitingForAnchor = false
-        if (pending.isEmpty()) return
         val old = position
         if (old == null || host.sourceWidth != old.sourceWidth || host.sourceHeight != old.sourceHeight) {
             clearRelativePrediction()
+            return
+        }
+        if (pending.isEmpty()) {
+            if (host.x != old.x || host.y != old.y) previewRelative(null)
             return
         }
         if (host.x == old.x && host.y == old.y) {
@@ -187,6 +209,7 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
     internal fun clearRelativePrediction() {
         removeCallbacks(expire)
         pending.clear()
+        unsent = null
         frozen = false
         waitingForAnchor = false
         invalidate()
@@ -229,8 +252,14 @@ class DirectDisplayCursorView(context: Context, attrs: AttributeSet?) : View(con
         val sy = viewport.height() * vy / cursor.sourceHeight
         if (pending.isNotEmpty() && SystemClock.uptimeMillis() - lastRelativeInput >= HARD_IDLE_MS) expirePrediction()
         val latest = pending.lastOrNull()
-        var x = viewport.left * vx + (latest?.x?.toFloat() ?: cursor.x.toFloat()) * sx
-        var y = viewport.top * vy + (latest?.y?.toFloat() ?: cursor.y.toFloat()) * sy
+        var sourceX = latest?.x ?: cursor.x.toDouble()
+        var sourceY = latest?.y ?: cursor.y.toDouble()
+        unsent?.let { batch ->
+            sourceX = (sourceX + batch.dx * sourceUnitsX).coerceIn(0.0, cursor.sourceWidth - 1.0)
+            sourceY = (sourceY + batch.dy * sourceUnitsY).coerceIn(0.0, cursor.sourceHeight - 1.0)
+        }
+        var x = viewport.left * vx + sourceX.toFloat() * sx
+        var y = viewport.top * vy + sourceY.toFloat() * sy
         if (predictedUntil > SystemClock.uptimeMillis()) {
             if (abs(x - localX) <= 1.5f && abs(y - localY) <= 1.5f) {
                 predictedUntil = 0

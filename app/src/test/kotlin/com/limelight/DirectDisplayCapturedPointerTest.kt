@@ -39,7 +39,11 @@ class DirectDisplayCapturedPointerTest {
         }
     }
     private val sent = mutableListOf<ViewDelta>()
-    private val mouse = DirectDisplayCapturedPointer(view) { sent.add(it) }
+    private var preview: ViewDelta? = null
+    private val mouse = DirectDisplayCapturedPointer(view, { preview = it }) {
+        assertNull(preview)
+        sent.add(it)
+    }
 
     @Test
     fun focusOrMenuReleaseCancelsPendingCaptureAndRejectsItsLateGrant() {
@@ -64,7 +68,9 @@ class DirectDisplayCapturedPointerTest {
         move(InputDevice.SOURCE_MOUSE_RELATIVE, coords(2f, .5f))
         // First report leaves immediately; further reports coalesce until a frame or input edge.
         assertEquals(listOf(ViewDelta(208, -160)), sent)
+        assertEquals(ViewDelta(128, 64), preview)
         mouse.flush()
+        assertNull(preview)
         assertEquals(listOf(ViewDelta(208, -160), ViewDelta(128, 64)), sent)
         move(InputDevice.SOURCE_MOUSE_RELATIVE, coords(.75f, -.25f))
         nextFrame()

@@ -221,7 +221,7 @@ class DirectDisplayStreamActivity :
         switchScreenButton = findViewById(R.id.direct_display_stream_switch_screen)
         videoSurface.holder.addCallback(surfaceCallback)
         inputManager = getSystemService(InputManager::class.java)
-        capturedPointer = DirectDisplayCapturedPointer(videoSurface) { delta ->
+        capturedPointer = DirectDisplayCapturedPointer(videoSurface, cursorView::previewRelative) { delta ->
             if (ownsCapturedInput() && controller?.submitPointerUpdate(delta) == DirectDisplayInputSubmitResult.ACCEPTED) {
                 cursorView.predictRelative(delta)
             }
