@@ -304,7 +304,7 @@ internal data class DirectDisplayStreamModel(
     val replacementScreenLabel: String? = null,
     val replacementFailure: DirectDisplayReplacementFailure? = null,
     val replacementProtocolStatus: ProtocolV1FailureStatus? = null,
-    val relativePointerSupported: Boolean = false,
+    val viewPointerSupported: Boolean = false,
 )
 
 /**
@@ -2227,8 +2227,8 @@ internal class DirectDisplayStreamController(
                         state = DirectDisplayStreamState.NEGOTIATING_SESSION,
                         screenLabel = exactDisplay.label,
                         onDemandDisplay = exactDisplay.onDemand,
-                        relativePointerSupported = event.snapshot.extensionBits and
-                            DisplayCatalogSnapshot.EXT_CAPTURED_POINTER != 0L,
+                        viewPointerSupported = event.snapshot.extensionBits and
+                            DisplayCatalogSnapshot.EXT_VIEW_POINTER_DELTA != 0L,
                     )
                 startRequestPending = true
                 activeStartRequest = request

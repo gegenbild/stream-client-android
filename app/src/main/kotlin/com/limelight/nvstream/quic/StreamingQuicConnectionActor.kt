@@ -2364,6 +2364,8 @@ internal class StreamingQuicConnectionActor
                         !isCapabilityNegotiated(
                             StreamingAdmissionResponse.CAPABILITY_POINTER_INPUT,
                         ) ||
+                        (update is DirectDisplayPointerUpdate.ViewDelta &&
+                            negotiatedDisplayExtensions and DisplayCatalogSnapshot.EXT_VIEW_POINTER_DELTA == 0L) ||
                         (update.position == null &&
                             negotiatedDisplayExtensions and DisplayCatalogSnapshot.EXT_CAPTURED_POINTER == 0L) ||
                         (
@@ -2388,6 +2390,9 @@ internal class StreamingQuicConnectionActor
 
                                 is DirectDisplayPointerUpdate.Delta ->
                                     inputCodec.encodePointerDelta(sequence, update)
+
+                                is DirectDisplayPointerUpdate.ViewDelta ->
+                                    inputCodec.encodeViewPointerDelta(sequence, update)
 
                                 is DirectDisplayPointerUpdate.Button ->
                                     inputCodec.encodeReliablePointerButton(sequence, update)

@@ -1459,6 +1459,19 @@ Java_com_limelight_nvstream_jni_ProtocolV1Bridge_encodeDirectInputPointerDelta(
 }
 
 JNIEXPORT jbyteArray JNICALL
+Java_com_limelight_nvstream_jni_ProtocolV1Bridge_encodeDirectInputViewPointerDelta(
+    JNIEnv *env, jclass clazz, jlong sequence, jint dx, jint dy) {
+  (void)clazz;
+  uint8_t frame[STREAM_WIRE_POINTER_DELTA_SIZE] = {0};
+  if (sequence <= 0 || sequence > UINT32_MAX ||
+      !stream_wire_encode_view_pointer_delta((uint32_t)sequence, dx, dy, frame)) {
+    throw_illegal_argument(env, "Invalid view-relative pointer delta");
+    return NULL;
+  }
+  return create_byte_array(env, frame, sizeof(frame));
+}
+
+JNIEXPORT jbyteArray JNICALL
 Java_com_limelight_nvstream_jni_ProtocolV1Bridge_encodeDirectInputCapturedButton(
     JNIEnv *env, jclass clazz, jlong sequence, jint button, jboolean pressed) {
   (void)clazz;

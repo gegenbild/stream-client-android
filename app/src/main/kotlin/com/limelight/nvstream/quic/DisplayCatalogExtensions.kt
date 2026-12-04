@@ -30,6 +30,8 @@ internal object DisplayCatalogExtensions {
         check(selected and offered.inv() == 0L)
         check(selected and DisplayCatalogSnapshot.EXT_CURSOR_CHANNELS == 0L ||
             selected and DisplayCatalogSnapshot.EXT_CURSOR != 0L)
+        check(selected and DisplayCatalogSnapshot.EXT_VIEW_POINTER_DELTA == 0L ||
+            selected and DisplayCatalogSnapshot.EXT_CAPTURED_POINTER != 0L)
         val baseline = frame.copyOf(frame.size - MASK_TLV_SIZE)
         ByteBuffer.wrap(baseline)
             .putShort(4, ProtocolV1Bridge.MESSAGE_GET_DISPLAY_LIST.toShort())

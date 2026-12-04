@@ -817,6 +817,9 @@ public final class ProtocolV1Bridge {
     /** Relative motion on the same ordered input lane as physical button edges. */
     public static native byte[] encodeDirectInputPointerDelta(long sequence, int dx, int dy);
 
+    /** Captured displacement in signed Q16.16 fractions of the Android video surface. */
+    public static native byte[] encodeDirectInputViewPointerDelta(long sequence, int dx, int dy);
+
     /** Button edge at the compositor's current pointer position. */
     public static native byte[] encodeDirectInputCapturedButton(long sequence, int button, boolean pressed);
 

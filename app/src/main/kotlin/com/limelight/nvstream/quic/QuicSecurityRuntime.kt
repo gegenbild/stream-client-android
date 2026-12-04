@@ -1293,10 +1293,10 @@ class QuicSecurityRuntime private constructor(
                             softwareVersionUtf8,
                             ClientProofQueueScheduler(queue),
                             listener,
-                            offeredDisplayExtensions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            offeredDisplayExtensions = if (BuildConfig.CAPTURE_STREAM_POINTER && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 DisplayCatalogSnapshot.KNOWN_EXTENSIONS
                             } else {
-                                DisplayCatalogSnapshot.KNOWN_EXTENSIONS and DisplayCatalogSnapshot.EXT_CAPTURED_POINTER.inv()
+                                DisplayCatalogSnapshot.KNOWN_EXTENSIONS and DisplayCatalogSnapshot.CAPTURE_EXTENSIONS.inv()
                             },
                             authorizationUpdater =
                                 ObservedAuthorizationUpdater {

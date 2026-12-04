@@ -12,8 +12,9 @@ android {
         minSdk 23
         targetSdk 34
 
-        versionName "20.2.11"
-        versionCode = 62
+        versionName "20.2.12"
+        versionCode = 63
+        buildConfigField "boolean", "CAPTURE_STREAM_POINTER", "true"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
@@ -75,6 +76,13 @@ android {
 
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        uncapturedRelease {
+            initWith release
+            matchingFallbacks = ['release']
+            applicationIdSuffix ".noir.uncaptured"
+            resValue "string", "app_label", "Artemis · 未捕获"
+            buildConfigField "boolean", "CAPTURE_STREAM_POINTER", "false"
         }
     }
 

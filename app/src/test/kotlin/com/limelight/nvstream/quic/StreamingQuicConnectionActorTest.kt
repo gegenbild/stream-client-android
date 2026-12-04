@@ -1007,11 +1007,12 @@ class StreamingQuicConnectionActorTest {
     @Test
     fun capturedMotionAndClicksUseOneOrderedLaneOnlyWithTheSelectedExtension() {
         val capture = DisplayCatalogSnapshot.EXT_CAPTURED_POINTER
-        for (selected in listOf(0L, capture)) {
+        val all = DisplayCatalogSnapshot.CAPTURE_EXTENSIONS
+        for (selected in listOf(0L, capture, all)) {
             val fixture = Fixture(
                 clientCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
                 hostCapabilityBits = StreamingAdmissionResponse.CAPABILITY_MASK,
-                offeredDisplayExtensions = capture,
+                offeredDisplayExtensions = all,
             )
             try {
                 fixture.becomeDirectStreaming(selected)
@@ -1032,6 +1033,16 @@ class StreamingQuicConnectionActorTest {
                 } else {
                     assertTrue(fixture.transport.reliableInputFrames.isEmpty())
                     assertTrue(fixture.inputCodec.deltaCalls.isEmpty())
+                }
+                val viewDelta = DirectDisplayPointerUpdate.ViewDelta(-512, 1024)
+                val expected = if (selected == all) DirectDisplayInputSubmitResult.ACCEPTED
+                    else DirectDisplayInputSubmitResult.NOT_READY
+                assertEquals(expected, fixture.actor.sendDirectDisplayPointer(viewDelta))
+                if (selected == all) {
+                    assertEquals(listOf(4L to viewDelta), fixture.inputCodec.viewDeltaCalls)
+                    assertEquals(4, fixture.transport.reliableInputFrames.size)
+                } else {
+                    assertTrue(fixture.inputCodec.viewDeltaCalls.isEmpty())
                 }
                 assertNull(fixture.failed.get())
             } finally {
@@ -4952,6 +4963,7 @@ class StreamingQuicConnectionActorTest {
         val calls = CopyOnWriteArrayList<Call>()
         val keyCalls = CopyOnWriteArrayList<KeyCall>()
         val scrollCalls = CopyOnWriteArrayList<ScrollCall>()
+        val viewDeltaCalls = CopyOnWriteArrayList<Pair<Long, DirectDisplayPointerUpdate.ViewDelta>>()
         val deltaCalls = CopyOnWriteArrayList<Pair<Long, DirectDisplayPointerUpdate.Delta>>()
         val pointerMoveCalls = CopyOnWriteArrayList<PointerMoveCall>()
         val pointerButtonCalls = CopyOnWriteArrayList<PointerButtonCall>()
@@ -4977,6 +4989,11 @@ class StreamingQuicConnectionActorTest {
         override fun encodePointerDelta(inputSequence: Long, update: DirectDisplayPointerUpdate.Delta): ByteArray {
             deltaCalls.add(inputSequence to update)
             return ByteArray(62) { 0x44 }.also(encodedReferences::add)
+        }
+
+        override fun encodeViewPointerDelta(inputSequence: Long, update: DirectDisplayPointerUpdate.ViewDelta): ByteArray {
+            viewDeltaCalls.add(inputSequence to update)
+            return ByteArray(62) { 0x56 }.also(encodedReferences::add)
         }
 
         override fun encodeReliablePointerButton(

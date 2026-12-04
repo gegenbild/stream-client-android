@@ -62,6 +62,14 @@ sealed interface DirectDisplayPointerUpdate {
         }
     }
 
+    /** Displacement in signed Q16.16 fractions of the full video View on each axis. */
+    data class ViewDelta(val dx: Int, val dy: Int) : DirectDisplayPointerUpdate {
+        override val position: DirectDisplayPointerPosition? get() = null
+        init {
+            require(dx != 0 || dy != 0)
+        }
+    }
+
     /** Reliable physical-button edge. */
     data class Button(
         override val position: DirectDisplayPointerPosition?,
@@ -122,6 +130,8 @@ internal interface DirectDisplayInputCodec {
     ): ByteArray
 
     fun encodePointerDelta(inputSequence: Long, update: DirectDisplayPointerUpdate.Delta): ByteArray
+
+    fun encodeViewPointerDelta(inputSequence: Long, update: DirectDisplayPointerUpdate.ViewDelta): ByteArray
 
     /**
      * Encode one reliable positioned pointer-button edge.
@@ -196,6 +206,9 @@ internal object NativeDirectDisplayInputCodec : DirectDisplayInputCodec {
 
     override fun encodePointerDelta(inputSequence: Long, update: DirectDisplayPointerUpdate.Delta): ByteArray =
         ProtocolV1Bridge.encodeDirectInputPointerDelta(inputSequence, update.dx, update.dy)
+
+    override fun encodeViewPointerDelta(inputSequence: Long, update: DirectDisplayPointerUpdate.ViewDelta): ByteArray =
+        ProtocolV1Bridge.encodeDirectInputViewPointerDelta(inputSequence, update.dx, update.dy)
 
     override fun encodeReliablePointerButton(
         inputSequence: Long,
